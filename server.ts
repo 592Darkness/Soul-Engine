@@ -59,7 +59,15 @@ import {
   synthesizeLockedVoiceWav,
   uploadVoiceNoteWavToSupabaseStorage,
 } from './src/utils/serverVoiceSynthesis';
+import {
+  extractVoiceNoteDirective,
+  getVoiceNoteFrequencyProbability,
+  normalizeVoiceNoteFrequency,
+  stripStreamingVoiceNoteMarker,
+  stripVoiceNoteTags,
+} from './src/utils/voiceNoteTriggers';
 import { startWorkspacePollerLoop } from './src/utils/workspacePoller';
+import type { VoiceNoteAttachment } from './src/types/soul';
 
 dotenv.config();
 
@@ -291,6 +299,12 @@ interface ChatRequestBody {
   replyMessageId?: string;
   timeZone?: string;
   skipExtraction?: boolean;
+  voiceName?: string;
+  ttsModel?: string;
+  allowVoiceNotes?: boolean;
+  voiceNoteFrequency?: string;
+  isOoc?: boolean;
+  skipVoiceNote?: boolean;
 }
 
 function hasMultimodalImageParts(contents: ChatRequestBody['contents']): boolean {
@@ -371,6 +385,12 @@ async function handleChatProxyRequest(
       replyMessageId,
       timeZone,
       skipExtraction,
+      voiceName: reqVoiceName,
+      ttsModel: reqTtsModel,
+      allowVoiceNotes: reqAllowVoiceNotes,
+      voiceNoteFrequency: reqVoiceNoteFrequency,
+      isOoc,
+      skipVoiceNote,
     } = body;
 
     if (!Array.isArray(contents) || contents.length === 0) {
@@ -382,6 +402,23 @@ async function handleChatProxyRequest(
       }
       return;
     }
+
+    const soulMetaPromise =
+      authenticatedUser && soulId && !skipVoiceNote && !isOoc
+        ? Promise.all([
+            authenticatedUser.supabaseAdmin
+              .from('souls')
+              .select('data')
+              .eq('user_id', authenticatedUser.userId)
+              .eq('id', soulId)
+              .maybeSingle(),
+            authenticatedUser.supabaseAdmin
+              .from('user_settings')
+              .select('settings')
+              .eq('user_id', authenticatedUser.userId)
+              .maybeSingle(),
+          ]).catch(() => null)
+        : Promise.resolve(null);
 
     const isMultimodalTurn = hasMultimodalImageParts(contents);
     const requestedModel =
@@ -398,7 +435,22 @@ async function handleChatProxyRequest(
 
     const sourceMap = new Map<string, { title: string; uri: string }>();
     let fullText = '';
+    let emittedVisible = '';
     let finishReason = '';
+
+    const emitSanitizedTextDelta = (accumulatedRaw: string) => {
+      const visible = stripStreamingVoiceNoteMarker(accumulatedRaw);
+      if (visible.startsWith(emittedVisible)) {
+        const delta = visible.slice(emittedVisible.length);
+        if (delta) {
+          emittedVisible = visible;
+          sendEvent({ chunk: delta });
+        }
+      } else if (visible && visible !== emittedVisible) {
+        emittedVisible = visible;
+        sendEvent({ replaceText: visible });
+      }
+    };
 
     const collectGroundingSources = (
       candidates?: Array<{
@@ -450,7 +502,7 @@ async function handleChatProxyRequest(
         }
         if (chunk.text) {
           fullText += chunk.text;
-          sendEvent({ chunk: chunk.text });
+          emitSanitizedTextDelta(fullText);
         }
         collectGroundingSources(chunk.candidates);
       }
@@ -541,7 +593,7 @@ async function handleChatProxyRequest(
       const fallbackText = extractResponseText(fallbackResponse).trim();
       if (fallbackText) {
         fullText = fallbackText;
-        sendEvent({ chunk: fallbackText });
+        emitSanitizedTextDelta(fullText);
         collectGroundingSources(fallbackResponse.candidates);
       } else {
         if (wantsStream) {
@@ -558,15 +610,245 @@ async function handleChatProxyRequest(
       }
     }
 
+    const { isVoiceNote: modelRequestedVoiceNote, cleanText: cleanReply } =
+      extractVoiceNoteDirective(fullText);
+
+    if (!cleanReply && !clientClosed && !abortController.signal.aborted) {
+      if (wantsStream) {
+        sendEvent({
+          error: `Empty response from ${model} (finishReason=${finishReason || 'none'})`,
+        });
+        if (!res.writableEnded) res.end();
+      } else {
+        res.status(502).json({
+          error: `Empty response from ${model} (finishReason=${finishReason || 'none'})`,
+        });
+      }
+      return;
+    }
+
+    const metaRows = await soulMetaPromise;
+    const dbSoulData =
+      metaRows?.[0]?.data?.data && typeof metaRows[0].data.data === 'object'
+        ? (metaRows[0].data.data as {
+            voiceName?: string;
+            voiceStyle?: string;
+            vocalDelivery?: string;
+            clonedVoiceProfile?: string;
+            voiceLanguage?: string;
+            proactive?: {
+              allowVoiceNotes?: boolean;
+              voiceNoteFrequency?: string;
+            };
+          })
+        : undefined;
+    const dbUserSettings =
+      metaRows?.[1]?.data?.settings && typeof metaRows[1].data.settings === 'object'
+        ? (metaRows[1].data.settings as { appSettings?: { ttsModel?: string } })
+        : undefined;
+
+    const effectiveAllowVoiceNotes =
+      typeof dbSoulData?.proactive?.allowVoiceNotes === 'boolean'
+        ? dbSoulData.proactive.allowVoiceNotes
+        : Boolean(reqAllowVoiceNotes);
+    const effectiveVoiceFreq = normalizeVoiceNoteFrequency(
+      dbSoulData?.proactive?.voiceNoteFrequency ?? reqVoiceNoteFrequency,
+      effectiveAllowVoiceNotes ? 'occasional' : 'off'
+    );
+    const voiceProb = getVoiceNoteFrequencyProbability(effectiveVoiceFreq);
+    const shouldTriggerServerTts =
+      !skipVoiceNote &&
+      !isOoc &&
+      Boolean(cleanReply) &&
+      Boolean(ttsAi) &&
+      Boolean(soulId || modelRequestedVoiceNote) &&
+      (modelRequestedVoiceNote ||
+        (effectiveAllowVoiceNotes === true && voiceProb > 0 && Math.random() < voiceProb));
+
+    let voiceNoteAttachment: VoiceNoteAttachment | undefined;
+    let audioUrl: string | undefined;
+    let audioDuration: number | undefined;
+    const persistedMessageId =
+      (typeof replyMessageId === 'string' && replyMessageId.trim()) ||
+      (authenticatedUser && soulId && shouldTriggerServerTts
+        ? `msg-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`
+        : '');
+
+    if (shouldTriggerServerTts && !clientClosed && !abortController.signal.aborted) {
+      try {
+        const synth = await synthesizeLockedVoiceWav({
+          ttsAi,
+          text: cleanReply,
+          voiceName: dbSoulData?.voiceName?.trim() || reqVoiceName?.trim() || 'Aoede',
+          voiceStyle: dbSoulData?.voiceStyle,
+          vocalDelivery: dbSoulData?.vocalDelivery || dbSoulData?.voiceStyle,
+          clonedVoiceProfile: dbSoulData?.clonedVoiceProfile,
+          voiceLanguage: dbSoulData?.voiceLanguage,
+          preferredModel: dbUserSettings?.appSettings?.ttsModel || reqTtsModel,
+          signal: abortController.signal,
+        });
+
+        audioDuration = synth.durationSec;
+        if (authenticatedUser) {
+          const uploadedUrl = await uploadVoiceNoteWavToSupabaseStorage({
+            supabaseAdmin: authenticatedUser.supabaseAdmin,
+            wavBuffer: synth.wavBuffer,
+            soulId: soulId || 'general',
+            fileKey: persistedMessageId || String(Date.now()),
+          });
+          if (uploadedUrl) {
+            audioUrl = uploadedUrl;
+          }
+        }
+
+        voiceNoteAttachment = {
+          ...(audioUrl
+            ? { audioUrl }
+            : { audioDataUrl: `data:audio/wav;base64,${synth.audioBase64}` }),
+          durationSec: synth.durationSec,
+          transcript: cleanReply,
+          voiceName: synth.voiceName,
+        };
+      } catch (ttsErr) {
+        if (!isAbortError(ttsErr)) {
+          console.warn(
+            '[ChatProxy] Server TTS voice note synthesis failed:',
+            ttsErr instanceof Error ? ttsErr.message : String(ttsErr)
+          );
+        }
+      }
+    }
+
+    // Persist clean text & voice-note metadata to public.messages when authenticated & triggered
+    if (
+      authenticatedUser &&
+      soulId &&
+      persistedMessageId &&
+      (voiceNoteAttachment || modelRequestedVoiceNote)
+    ) {
+      try {
+        const nowMs = Date.now();
+        const storedVoiceNote = voiceNoteAttachment
+          ? audioUrl
+            ? {
+                audioUrl,
+                durationSec: voiceNoteAttachment.durationSec,
+                transcript: cleanReply,
+                voiceName: voiceNoteAttachment.voiceName,
+              }
+            : voiceNoteAttachment
+          : null;
+
+        const { data: existingRow } = await authenticatedUser.supabaseAdmin
+          .from('messages')
+          .select('id, data, created_at')
+          .eq('user_id', authenticatedUser.userId)
+          .eq('id', persistedMessageId)
+          .maybeSingle();
+
+        if (existingRow) {
+          const existingData =
+            existingRow.data && typeof existingRow.data === 'object'
+              ? (existingRow.data as Record<string, unknown>)
+              : {};
+          const existingVariants = Array.isArray(existingData.variants)
+            ? existingData.variants.map((v) => stripVoiceNoteTags(String(v ?? '')))
+            : [cleanReply];
+          const updatedData: Record<string, unknown> = {
+            ...existingData,
+            id: persistedMessageId,
+            role: 'soul',
+            speakerSoulId: soulId,
+            variants: existingVariants.length > 0 ? existingVariants : [cleanReply],
+            ...(audioUrl ? { audioUrl } : {}),
+            ...(storedVoiceNote ? { voiceNote: storedVoiceNote } : {}),
+          };
+          const updatePayload: Record<string, unknown> = {
+            content: cleanReply,
+            voice_note: storedVoiceNote,
+            data: updatedData,
+            ...(audioUrl ? { audio_url: audioUrl, audio_duration: audioDuration ?? 0 } : {}),
+          };
+          const { error: updErr } = await authenticatedUser.supabaseAdmin
+            .from('messages')
+            .update(updatePayload)
+            .eq('user_id', authenticatedUser.userId)
+            .eq('id', persistedMessageId);
+          if (updErr && audioUrl) {
+            await authenticatedUser.supabaseAdmin
+              .from('messages')
+              .update({
+                content: cleanReply,
+                voice_note: storedVoiceNote,
+                data: updatedData,
+              })
+              .eq('user_id', authenticatedUser.userId)
+              .eq('id', persistedMessageId);
+          }
+        } else {
+          const baseRow = {
+            id: persistedMessageId,
+            user_id: authenticatedUser.userId,
+            soul_id: soulId,
+            role: 'soul',
+            content: cleanReply,
+            voice_note: storedVoiceNote,
+            data: {
+              id: persistedMessageId,
+              role: 'soul',
+              speakerSoulId: soulId,
+              variants: [cleanReply],
+              activeVariantIndex: 0,
+              createdAt: nowMs,
+              ...(audioUrl ? { audioUrl } : {}),
+              ...(storedVoiceNote ? { voiceNote: storedVoiceNote } : {}),
+            },
+            created_at: new Date(nowMs).toISOString(),
+          };
+          const extRow = audioUrl
+            ? {
+                ...baseRow,
+                audio_url: audioUrl,
+                audio_duration: audioDuration ?? 0,
+              }
+            : baseRow;
+          const { error: insErr } = await authenticatedUser.supabaseAdmin
+            .from('messages')
+            .upsert(extRow, { onConflict: 'user_id,id' });
+          if (insErr && audioUrl) {
+            await authenticatedUser.supabaseAdmin
+              .from('messages')
+              .upsert(baseRow, { onConflict: 'user_id,id' });
+          }
+        }
+      } catch (msgPersistErr) {
+        console.warn(
+          '[ChatProxy] Failed to attach voice note to public.messages:',
+          msgPersistErr instanceof Error ? msgPersistErr.message : String(msgPersistErr)
+        );
+      }
+    }
+
     const sources = Array.from(sourceMap.values()).slice(0, 6);
     if (wantsStream) {
       if (sources.length > 0) {
         sendEvent({ sources });
       }
-      sendEvent({ done: true });
+      sendEvent({
+        done: true,
+        text: cleanReply,
+        ...(voiceNoteAttachment ? { voiceNote: voiceNoteAttachment } : {}),
+        ...(audioUrl ? { audioUrl, audioDuration } : {}),
+      });
       if (!res.writableEnded) res.end();
     } else {
-      res.json({ text: fullText, sources, modelUsed: model });
+      res.json({
+        text: cleanReply,
+        sources,
+        modelUsed: model,
+        ...(voiceNoteAttachment ? { voiceNote: voiceNoteAttachment } : {}),
+        ...(audioUrl ? { audioUrl, audioDuration } : {}),
+      });
     }
 
     // Asynchronous post-turn memory extraction + Mind Map/goal/event cleanup on the server
@@ -575,7 +857,7 @@ async function handleChatProxyRequest(
       authenticatedUser &&
       !skipExtraction &&
       soulId &&
-      fullText.trim()
+      cleanReply
     ) {
       const lastUserTurn = [...contents]
         .reverse()
@@ -593,9 +875,9 @@ async function handleChatProxyRequest(
         supabaseAdmin: authenticatedUser.supabaseAdmin,
         userId: authenticatedUser.userId,
         soulId,
-        replyMessageId,
+        replyMessageId: persistedMessageId || replyMessageId,
         userMessage: derivedUserMsg,
-        assistantReply: fullText.trim(),
+        assistantReply: cleanReply,
         userName,
         timeZone,
       });
@@ -1039,7 +1321,7 @@ app.post('/api/soul/thought', async (req, res) => {
           }),
         { signal: ac.signal }
       );
-      res.json({ thought: (response.text || '').trim() });
+      res.json({ thought: stripVoiceNoteTags((response.text || '').trim()) });
       return;
     }
 
@@ -1055,11 +1337,17 @@ app.post('/api/soul/thought', async (req, res) => {
 
     const resolvedSystemInstruction = systemInstruction?.trim()
       ? systemInstruction.trim()
-      : `You are ${soulName} texting ${userName || 'your friend'} spontaneously on WhatsApp. Obey your persona, formatting rules, and voice completely. Keep it concise, natural, zero asterisks or roleplay, ZERO generic assistant phrasing ("Just a quick reminder", "Thinking of you", "Hope you're doing well"), and NEVER output timestamp brackets like [3:24 PM]. Everything in the schedule or Gmail snapshot belongs strictly to ${userName || 'the user'}, never to you.`;
+      : `You are ${soulName} texting ${userName || 'your friend'} spontaneously on WhatsApp. Obey your persona, formatting rules, and voice completely. Keep it concise, natural, zero asterisks or roleplay, ZERO generic assistant phrasing ("Just a quick reminder", "Thinking of you", "Hope you're doing well"), NEVER output timestamp brackets like [3:24 PM], NEVER open messages by announcing the literal clock time (e.g., never say "it's 3:35 pm" or "it's 4:29 pm"), and vary your phrasing across consecutive check-ins. Everything in the schedule or Gmail snapshot belongs strictly to ${userName || 'the user'}, never to you.`;
+
+    const temporalBlock = timeSummary?.trim()
+      ? timeSummary.includes('Temporal Usage Rule:')
+        ? timeSummary.trim()
+        : `${timeSummary.trim()}\nTemporal Usage Rule: Use the current local time SILENTLY to shape tone, energy, and pacing—NEVER open or pad messages by announcing the literal clock time (e.g., never say "it's 3:35 pm" or "it's 4:29 pm").`
+      : '[LIVE TEMPORAL CONTEXT]\nToday\nTemporal Usage Rule: Use the current local time SILENTLY to shape tone, energy, and pacing—NEVER open or pad messages by announcing the literal clock time (e.g., never say "it\'s 3:35 pm" or "it\'s 4:29 pm").';
 
     const promptSections = [
       `Write ${soulName}'s spontaneous unprompted text message to ${userName || 'the user'} right now.`,
-      timeSummary?.trim() ? timeSummary.trim() : '[LIVE TEMPORAL CONTEXT]\nToday',
+      temporalBlock,
       silenceText && !timeSummary?.includes("Minutes since user's last reply") ? silenceText : '',
       upcomingSchedule?.trim() && !timeSummary?.includes('UPCOMING SCHEDULE')
         ? `[${(userName || 'USER').toUpperCase()}'S PERSONAL UPCOMING SCHEDULE]\n${upcomingSchedule.trim()}`
@@ -1068,9 +1356,15 @@ app.post('/api/soul/thought', async (req, res) => {
         ? `[${(userName || 'USER').toUpperCase()}'S UNREAD GMAIL SNAPSHOT]\n${unreadGmailSnapshot.trim()}`
         : '',
       sharedNotes?.trim() ? `[LIVING TRACKER & SHARED NOTES]\n${sharedNotes.trim()}` : '',
-      activeDirective
-        ? `[PROACTIVE OUTREACH DIRECTIVE — MANDATORY]\n${activeDirective}\nMatch the current local time and silence duration above to any matching time window or condition in this directive.`
-        : '',
+      [
+        '[PROACTIVE OUTREACH DIRECTIVE — MANDATORY]',
+        activeDirective ||
+          'Initiate a brief, natural unprompted text consistent with your persona and current context.',
+        'EXECUTION RULES FOR THIS PROACTIVE CHECK-IN:',
+        '- Match the current local time and silence duration above to any matching time window or condition in this directive.',
+        '- Use the current time SILENTLY to shape tone, energy, and pacing—NEVER open or pad messages by announcing the literal clock time (e.g., never say "it\'s 3:35 pm" or "it\'s 4:29 pm").',
+        '- Vary your opening hook, phrasing, and cadence across consecutive check-ins—never repeat identical catchphrases or openers back-to-back from [RECENT CHAT CONTEXT].',
+      ].join('\n'),
       `[RECENT CHAT CONTEXT]\n${recentTranscript || 'No recent messages.'}`,
     ].filter(Boolean);
 
@@ -1087,7 +1381,11 @@ app.post('/api/soul/thought', async (req, res) => {
       { signal: ac.signal }
     );
 
-    res.json({ message: (response.text || '').trim() });
+    const { isVoiceNote, cleanText } = extractVoiceNoteDirective((response.text || '').trim());
+    res.json({
+      message: cleanText,
+      ...(isVoiceNote ? { requestedVoiceNote: true } : {}),
+    });
   } catch (err) {
     const formatted = formatApiError(err);
     res.status(formatted.status).json({ error: formatted.message });

@@ -8,6 +8,7 @@ import {
   isExplicitVoiceNoteRequest,
   normalizeVoiceNoteFrequency,
   stripStreamingVoiceNoteMarker,
+  stripVoiceNoteTags,
 } from './voiceNoteTriggers';
 
 test('normalizeVoiceNoteFrequency validates presets and defaults safely', () => {
@@ -97,7 +98,7 @@ test('buildVoiceNotePromptDirective handles explicit, autonomous, off, and group
   );
 });
 
-test('extractVoiceNoteDirective & stripStreamingVoiceNoteMarker cleanly strip markers and partial tails', () => {
+test('extractVoiceNoteDirective, stripVoiceNoteTags & stripStreamingVoiceNoteMarker cleanly strip markers and partial tails', () => {
   const parsed = extractVoiceNoteDirective('Hey, just wanted to check in on you. [VOICE_NOTE]');
   assert.equal(parsed.isVoiceNote, true);
   assert.equal(parsed.cleanText, 'Hey, just wanted to check in on you.');
@@ -106,12 +107,21 @@ test('extractVoiceNoteDirective & stripStreamingVoiceNoteMarker cleanly strip ma
   assert.equal(lowercaseParsed.isVoiceNote, true);
   assert.equal(lowercaseParsed.cleanText, 'Miss you');
 
+  const multiLineParsed = extractVoiceNoteDirective('First line [VOICE_NOTE]\nSecond line   [voice_note]   ');
+  assert.equal(multiLineParsed.isVoiceNote, true);
+  assert.equal(multiLineParsed.cleanText, 'First line\nSecond line');
+
+  assert.equal(stripVoiceNoteTags('Historical message [VOICE_NOTE]  '), 'Historical message');
+  assert.equal(stripVoiceNoteTags('[voice_note]'), '');
+  assert.equal(stripVoiceNoteTags('Keep [bracketed] intact [Voice_Note] '), 'Keep [bracketed] intact');
+
   const regular = extractVoiceNoteDirective('Just a regular text message.');
   assert.equal(regular.isVoiceNote, false);
   assert.equal(regular.cleanText, 'Just a regular text message.');
 
   assert.equal(stripStreamingVoiceNoteMarker('Goodnight! [VOICE_NO'), 'Goodnight!');
   assert.equal(stripStreamingVoiceNoteMarker('Goodnight! [VOICE_NOTE]'), 'Goodnight!');
+  assert.equal(stripStreamingVoiceNoteMarker('Hello [VOICE_NOTE] world'), 'Hello world');
   assert.equal(stripStreamingVoiceNoteMarker('Keep [bracketed] text intact'), 'Keep [bracketed] text intact');
 });
 

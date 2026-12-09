@@ -81,6 +81,16 @@ export function buildVoiceNotePromptDirective(params: {
   ].join('\n');
 }
 
+export function stripVoiceNoteTags(rawText: string): string {
+  if (!rawText) return '';
+  return rawText
+    .replace(/[ \t]*\[VOICE_NOTE\][ \t]*/gi, ' ')
+    .replace(/[ \t]+(\r?\n)/g, '$1')
+    .replace(/(\r?\n)[ \t]+/g, '$1')
+    .replace(/[ \t]{2,}/g, ' ')
+    .trim();
+}
+
 export function extractVoiceNoteDirective(rawText: string): {
   isVoiceNote: boolean;
   cleanText: string;
@@ -89,16 +99,17 @@ export function extractVoiceNoteDirective(rawText: string): {
   if (!hasMarker) {
     return { isVoiceNote: false, cleanText: rawText };
   }
-  const cleanText = rawText
-    .replace(/\s*\[VOICE_NOTE\]\s*/gi, ' ')
-    .replace(/\s+\n/g, '\n')
-    .trim();
-  return { isVoiceNote: true, cleanText };
+  return {
+    isVoiceNote: true,
+    cleanText: stripVoiceNoteTags(rawText),
+  };
 }
 
 export function stripStreamingVoiceNoteMarker(partialText: string): string {
   if (!partialText) return '';
-  let cleaned = partialText.replace(/\s*\[VOICE_NOTE\]\s*/gi, '');
+  let cleaned = partialText
+    .replace(/[ \t]*\[VOICE_NOTE\][ \t]*/gi, ' ')
+    .replace(/[ \t]{2,}/g, ' ');
   // Hide partial trailing tag while streaming (e.g. "[VOICE_NO")
   const bracketIdx = cleaned.lastIndexOf('[');
   if (bracketIdx >= 0) {

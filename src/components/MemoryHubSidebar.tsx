@@ -27,6 +27,7 @@ import {
 } from '../types/soul';
 import { resolveSoulPortraitStage } from '../data/starterPortraits';
 import { uploadOrCompressPortrait } from '../utils/assetUpload';
+import { stripVoiceNoteTags } from '../utils/voiceNoteTriggers';
 import { HelpTip } from './HelpTip';
 import { LivingPortraitStage } from './LivingPortraitStage';
 import { MindMapInspector } from './MindMapInspector';
@@ -131,7 +132,7 @@ export const MemoryHubSidebar: React.FC<MemoryHubSidebarProps> = ({
         id: m.id,
         type: m.videoUrl ? ('video' as const) : ('image' as const),
         url: m.videoUrl || m.imageUrl || '',
-        caption: m.variants[m.activeVariantIndex] || 'Captured moment',
+        caption: stripVoiceNoteTags(m.variants[m.activeVariantIndex] || '') || 'Captured moment',
       }))
       .reverse();
     const journalPhotos = journals

@@ -9,6 +9,7 @@ import {
   RotateCcw,
 } from 'lucide-react';
 import { voiceNoteAudio, type VoiceNotePlaybackSnapshot } from '../utils/voiceNoteAudio';
+import { stripVoiceNoteTags } from '../utils/voiceNoteTriggers';
 
 interface VoiceNotePlayerProps {
   id: string;
@@ -137,7 +138,7 @@ export const VoiceNotePlayer: React.FC<VoiceNotePlayerProps> = ({
       ? `${formatDuration(currentTime)} / ${formatDuration(resolvedDuration)}`
       : formatDuration(resolvedDuration);
 
-  const cleanTranscript = (transcript || '').trim();
+  const cleanTranscript = stripVoiceNoteTags(transcript || '');
 
   return (
     <div

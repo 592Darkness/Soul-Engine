@@ -32,6 +32,7 @@ import {
   deserializeSoulRow,
   hydrateBootCloudStateIntoLocal,
   hydrateCloudStateIntoLocal,
+  mergeMetadataPatchWithExistingSoulData,
   planLocalToCloudMigration,
   sanitizeUserSettingsForCloud,
   serializeCalendarEventRow,
@@ -51,6 +52,11 @@ import {
   type CloudStateSnapshot,
   type JoinedSupabaseSoulRow,
 } from './supabaseSyncUtils';
+import {
+  isMergeSoulMetadataRpcMissingError,
+  resetMergeSoulMetadataRpcCacheForTests,
+  upsertSoulMetadataOnly,
+} from '../services/supabaseStorageService';
 
 function makeTestSoul(overrides: Partial<Soul> = {}): Soul {
   const now = 1700000000000;
@@ -840,5 +846,120 @@ test('serializeSoulMetadataPatch excludes avatarUrl, portraitUrl, and mindMap on
   const cfg = patch.metadataPatch.avatarConfig as Record<string, unknown>;
   assert.equal('portraitUrl' in cfg, false);
   assert.equal(cfg.eyeY, 0.39);
+
+  const rowWithAudio = serializeMessageRow('user-vn', 'soul-alpha', {
+    id: 'msg-vn-cols',
+    role: 'soul',
+    speakerSoulId: 'soul-alpha',
+    variants: ['Voice audio saved'],
+    activeVariantIndex: 0,
+    createdAt: 1700000022000,
+    voiceNote: {
+      audioUrl: 'https://cdn.example.com/soul-assets/voice-notes/soul-alpha/msg-vn-cols.wav',
+      durationSec: 5.2,
+      transcript: 'Voice audio saved',
+      voiceName: 'Aoede',
+    },
+  });
+  assert.equal(
+    rowWithAudio.audio_url,
+    'https://cdn.example.com/soul-assets/voice-notes/soul-alpha/msg-vn-cols.wav'
+  );
+  assert.equal(rowWithAudio.audio_duration, 5.2);
 });
 
+test('mergeMetadataPatchWithExistingSoulData preserves avatarUrl, portraitUrl, and mindMap', () => {
+  const soul = makeTestSoul({
+    name: 'Aria Updated',
+    avatarUrl: 'https://cdn.example.com/stale-local.png',
+  });
+  const patch = serializeSoulMetadataPatch(soul, { includePortrait: false });
+  const merged = mergeMetadataPatchWithExistingSoulData(
+    {
+      avatarUrl: 'https://cdn.example.com/server-portrait.png',
+      avatarConfig: { portraitUrl: 'https://cdn.example.com/server-portrait-hd.webp', eyeY: 0.35 },
+      mindMap: { relationshipDynamic: 'Server MindMap Preserved' },
+    },
+    patch.metadataPatch,
+    soul
+  );
+
+  assert.equal(merged.name, 'Aria Updated');
+  assert.equal(merged.avatarUrl, 'https://cdn.example.com/server-portrait.png');
+  assert.equal(
+    (merged.avatarConfig as Record<string, unknown>).portraitUrl,
+    'https://cdn.example.com/server-portrait-hd.webp'
+  );
+  assert.equal((merged.avatarConfig as Record<string, unknown>).eyeY, 0.39);
+  assert.deepEqual(merged.mindMap, { relationshipDynamic: 'Server MindMap Preserved' });
+});
+
+test('upsertSoulMetadataOnly falls back to standard .update() on 404/PGRST202 and avoids repeated RPC 404 calls', async () => {
+  resetMergeSoulMetadataRpcCacheForTests();
+  let rpcCalls = 0;
+  const updatedPayloads: Array<Record<string, unknown>> = [];
+
+  const mockClient = {
+    rpc: async () => {
+      rpcCalls += 1;
+      return {
+        data: null,
+        error: {
+          code: 'PGRST202',
+          status: 404,
+          message: 'Could not find the function public.merge_soul_metadata in the schema cache',
+        },
+      };
+    },
+    from: () => ({
+      select: () => ({
+        eq: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({
+              data: {
+                data: {
+                  avatarUrl: 'https://cdn.example.com/aria.png',
+                  avatarConfig: { portraitUrl: 'https://cdn.example.com/aria-portrait.webp' },
+                  mindMap: createEmptyMindMap(1700000000000),
+                },
+              },
+              error: null,
+            }),
+          }),
+        }),
+      }),
+      update: (payload: Record<string, unknown>) => {
+        updatedPayloads.push(payload);
+        return {
+          eq: () => ({
+            eq: () => ({
+              select: async () => ({ data: [{ id: 'soul-alpha' }], error: null }),
+            }),
+          }),
+        };
+      },
+      upsert: async () => {
+        throw new Error('Should not call upsert when .update() matched an existing row');
+      },
+    }),
+  } as unknown as Parameters<typeof upsertSoulMetadataOnly>[0];
+
+  assert.equal(
+    isMergeSoulMetadataRpcMissingError({ code: 'PGRST202', status: 404 }),
+    true
+  );
+
+  const soul = makeTestSoul({ name: 'Aria Renamed' });
+  await upsertSoulMetadataOnly(mockClient, 'user-123', soul);
+  assert.equal(rpcCalls, 1);
+  assert.equal(updatedPayloads.length, 1);
+  assert.equal(updatedPayloads[0]?.name, 'Aria Renamed');
+
+  // Second call should go straight to .update() without emitting another 404 RPC request
+  await upsertSoulMetadataOnly(mockClient, 'user-123', makeTestSoul({ name: 'Aria Second Save' }));
+  assert.equal(rpcCalls, 1);
+  assert.equal(updatedPayloads.length, 2);
+  assert.equal(updatedPayloads[1]?.name, 'Aria Second Save');
+
+  resetMergeSoulMetadataRpcCacheForTests();
+});

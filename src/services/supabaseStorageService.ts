@@ -30,6 +30,7 @@ import {
   deserializeMindMapRow,
   deserializePersonaRow,
   deserializeSoulRow,
+  mergeMetadataPatchWithExistingSoulData,
   planLocalToCloudMigration,
   sanitizeUserSettingsForCloud,
   serializeCalendarEventRow,
@@ -268,35 +269,40 @@ set search_path = public
 as $$
 declare
   rows_updated integer;
+  v_uid uuid := auth.uid();
 begin
+  if v_uid is null then
+    return false;
+  end if;
+
   update public.souls
   set name = p_name,
       category = p_category,
-      data = (coalesce(public.souls.data, '{}'::jsonb) || p_metadata_patch)
+      data = (coalesce(public.souls.data, '{}'::jsonb) || coalesce(p_metadata_patch, '{}'::jsonb))
         || case
              when public.souls.data ? 'avatarUrl'
-                  and not (p_metadata_patch ? 'avatarUrl')
+                  and not (coalesce(p_metadata_patch, '{}'::jsonb) ? 'avatarUrl')
              then jsonb_build_object('avatarUrl', public.souls.data->'avatarUrl')
              else '{}'::jsonb
            end
         || case
              when (public.souls.data->'avatarConfig') ? 'portraitUrl'
-                  and not ((p_metadata_patch->'avatarConfig') ? 'portraitUrl')
+                  and not (coalesce(p_metadata_patch->'avatarConfig', '{}'::jsonb) ? 'portraitUrl')
              then jsonb_build_object(
                'avatarConfig',
-               coalesce(p_metadata_patch->'avatarConfig', '{}'::jsonb)
+               coalesce(p_metadata_patch->'avatarConfig', public.souls.data->'avatarConfig', '{}'::jsonb)
                || jsonb_build_object('portraitUrl', public.souls.data->'avatarConfig'->'portraitUrl')
              )
              else '{}'::jsonb
            end
         || case
              when public.souls.data ? 'mindMap'
-                  and not (p_metadata_patch ? 'mindMap')
+                  and not (coalesce(p_metadata_patch, '{}'::jsonb) ? 'mindMap')
              then jsonb_build_object('mindMap', public.souls.data->'mindMap')
              else '{}'::jsonb
            end,
       updated_at = p_updated_at
-  where user_id = auth.uid()
+  where user_id = v_uid
     and id = p_id;
   get diagnostics rows_updated = row_count;
   return rows_updated > 0;
@@ -304,6 +310,8 @@ end;
 $$;
 
 grant execute on function public.merge_soul_metadata(text, text, text, jsonb, timestamptz) to authenticated;
+
+notify pgrst, 'reload schema';
 
 -- 3. 1-on-1 Messages (ordered chronologically per soul_id)
 create table if not exists public.messages (
@@ -938,7 +946,9 @@ begin
       alter publication supabase_realtime add table public.messages;
     end if;
   end if;
-end $$;`;
+end $$;
+
+notify pgrst, 'reload schema';`;
 
 async function withSupabaseRetry<T>(operation: () => Promise<T>, maxAttempts = 3): Promise<T> {
   let lastErr: unknown;
@@ -1498,7 +1508,59 @@ export async function runFirstTimeLocalMigration(
   return { snapshot: refreshed, migratedItems: plan.totalItems };
 }
 
+const MERGE_SOUL_METADATA_UNSUPPORTED_STORAGE_KEY =
+  'soul_engine_merge_soul_metadata_rpc_unsupported_v1';
+const MERGE_SOUL_METADATA_RETRY_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 let mergeSoulMetadataRpcSupported: boolean | null = null;
+
+function isMergeRpcDisabledInStorage(): boolean {
+  const storage = getSafeLocalStorage();
+  if (!storage) return false;
+  try {
+    const raw = readSafeStorageItem(storage, MERGE_SOUL_METADATA_UNSUPPORTED_STORAGE_KEY);
+    if (!raw) return false;
+    const ts = Number(raw);
+    if (Number.isFinite(ts) && Date.now() - ts < MERGE_SOUL_METADATA_RETRY_COOLDOWN_MS) {
+      return true;
+    }
+    storage.removeItem(MERGE_SOUL_METADATA_UNSUPPORTED_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+  return false;
+}
+
+export function markMergeSoulMetadataRpcUnsupported(): void {
+  mergeSoulMetadataRpcSupported = false;
+  writeSafeStorageItem(
+    getSafeLocalStorage(),
+    MERGE_SOUL_METADATA_UNSUPPORTED_STORAGE_KEY,
+    String(Date.now())
+  );
+}
+
+export function resetMergeSoulMetadataRpcCacheForTests(): void {
+  mergeSoulMetadataRpcSupported = null;
+  try {
+    getSafeLocalStorage()?.removeItem(MERGE_SOUL_METADATA_UNSUPPORTED_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function isMergeSoulMetadataRpcMissingError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: unknown; status?: unknown; statusCode?: unknown; message?: unknown };
+  const code = String(e.code || '').toUpperCase();
+  const status = Number(e.status ?? e.statusCode ?? 0);
+  const msg = String(e.message || '').toLowerCase();
+  return (
+    code === 'PGRST202' ||
+    code === '42883' ||
+    status === 404 ||
+    (msg.includes('merge_soul_metadata') && (msg.includes('not found') || msg.includes('could not find')))
+  );
+}
 
 export async function upsertSoul(
   client: SupabaseClient,
@@ -1512,11 +1574,67 @@ export async function upsertSoul(
   });
 }
 
+export async function updateSoulMetadataDirect(
+  client: SupabaseClient,
+  userId: string,
+  soul: Soul
+): Promise<void> {
+  const patch = serializeSoulMetadataPatch(soul, { includePortrait: false });
+  const existingRes = await client
+    .from('souls')
+    .select('data')
+    .eq('user_id', userId)
+    .eq('id', soul.id)
+    .maybeSingle();
+
+  const existingData =
+    !existingRes.error &&
+    existingRes.data &&
+    typeof existingRes.data === 'object' &&
+    existingRes.data.data &&
+    typeof existingRes.data.data === 'object'
+      ? (existingRes.data.data as Record<string, unknown>)
+      : undefined;
+
+  const mergedData = mergeMetadataPatchWithExistingSoulData(
+    existingData,
+    patch.metadataPatch,
+    soul
+  );
+
+  const updated = await withSupabaseRetry(async () => {
+    const res = await client
+      .from('souls')
+      .update({
+        name: patch.name,
+        category: patch.category,
+        data: mergedData,
+        updated_at: patch.updatedAtIso,
+      })
+      .eq('user_id', userId)
+      .eq('id', soul.id)
+      .select('id');
+    assertNoError(res);
+    return Array.isArray(res.data) ? res.data : [];
+  });
+
+  if (updated.length > 0) {
+    return;
+  }
+
+  // Row did not exist yet; create it safely
+  await upsertSoul(client, userId, soul);
+}
+
 export async function upsertSoulMetadataOnly(
   client: SupabaseClient,
   userId: string,
   soul: Soul
 ): Promise<void> {
+  if (mergeSoulMetadataRpcSupported === null && isMergeRpcDisabledInStorage()) {
+    mergeSoulMetadataRpcSupported = false;
+  }
+
   if (mergeSoulMetadataRpcSupported !== false) {
     const patch = serializeSoulMetadataPatch(soul, { includePortrait: false });
     const rpcRes = await client.rpc('merge_soul_metadata', {
@@ -1531,19 +1649,20 @@ export async function upsertSoulMetadataOnly(
       if (rpcRes.data === true) {
         return;
       }
-      // Row did not exist yet; fall through to full upsert below
-    } else {
-      const code = String((rpcRes.error as { code?: string }).code || '');
-      const status = (rpcRes.error as { status?: number }).status;
-      if (code === 'PGRST202' || code === '42883' || status === 404) {
-        mergeSoulMetadataRpcSupported = false;
-      } else {
-        throw rpcRes.error;
-      }
+      // Row did not exist yet; fall through to upsert below
+      await upsertSoul(client, userId, soul);
+      return;
     }
+
+    if (isMergeSoulMetadataRpcMissingError(rpcRes.error)) {
+      markMergeSoulMetadataRpcUnsupported();
+      await updateSoulMetadataDirect(client, userId, soul);
+      return;
+    }
+    throw rpcRes.error;
   }
 
-  await upsertSoul(client, userId, soul);
+  await updateSoulMetadataDirect(client, userId, soul);
 }
 
 export async function upsertSoulsBatch(
@@ -1563,7 +1682,17 @@ export async function upsertMessagesBatch(
 ): Promise<void> {
   if (!items.length) return;
   const rows = items.map((item) => serializeMessageRow(userId, item.soulId, item.msg));
-  await upsertInChunks(client, 'messages', rows, 'user_id,id');
+  try {
+    await upsertInChunks(client, 'messages', rows, 'user_id,id');
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+    if (msg.includes('audio_url') || msg.includes('audio_duration') || msg.includes('pgrst204')) {
+      const legacyRows = rows.map(({ audio_url: _u, audio_duration: _d, ...rest }) => rest);
+      await upsertInChunks(client, 'messages', legacyRows, 'user_id,id');
+      return;
+    }
+    throw err;
+  }
 }
 
 export async function upsertGroupsBatch(

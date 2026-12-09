@@ -495,6 +495,57 @@ export function serializeSoulMetadataPatch(
   };
 }
 
+export function mergeMetadataPatchWithExistingSoulData(
+  existingData: Record<string, unknown> | null | undefined,
+  metadataPatch: Record<string, unknown>,
+  fallbackSoul?: Soul
+): Record<string, unknown> {
+  const existing = existingData && typeof existingData === 'object' ? existingData : {};
+  const existingAvatarConfig =
+    existing.avatarConfig && typeof existing.avatarConfig === 'object'
+      ? (existing.avatarConfig as Record<string, unknown>)
+      : {};
+  const patchAvatarConfig =
+    metadataPatch.avatarConfig && typeof metadataPatch.avatarConfig === 'object'
+      ? (metadataPatch.avatarConfig as Record<string, unknown>)
+      : undefined;
+
+  const preservedAvatarUrl =
+    'avatarUrl' in metadataPatch
+      ? metadataPatch.avatarUrl
+      : 'avatarUrl' in existing
+        ? existing.avatarUrl
+        : fallbackSoul?.avatarUrl;
+
+  const preservedPortraitUrl =
+    patchAvatarConfig && 'portraitUrl' in patchAvatarConfig
+      ? patchAvatarConfig.portraitUrl
+      : 'portraitUrl' in existingAvatarConfig
+        ? existingAvatarConfig.portraitUrl
+        : fallbackSoul?.avatarConfig?.portraitUrl;
+
+  const preservedMindMap =
+    'mindMap' in metadataPatch
+      ? metadataPatch.mindMap
+      : 'mindMap' in existing
+        ? existing.mindMap
+        : fallbackSoul?.mindMap;
+
+  const mergedAvatarConfig: Record<string, unknown> = {
+    ...existingAvatarConfig,
+    ...(patchAvatarConfig || {}),
+    ...(preservedPortraitUrl !== undefined ? { portraitUrl: preservedPortraitUrl } : {}),
+  };
+
+  return {
+    ...existing,
+    ...metadataPatch,
+    avatarConfig: mergedAvatarConfig,
+    ...(preservedAvatarUrl !== undefined ? { avatarUrl: preservedAvatarUrl } : {}),
+    ...(preservedMindMap !== undefined ? { mindMap: preservedMindMap } : {}),
+  };
+}
+
 export function serializeMessageRow(
   userId: string,
   soulId: string,
@@ -502,6 +553,10 @@ export function serializeMessageRow(
 ): SupabaseMessageRow {
   const normalizedVoiceNote = normalizeVoiceNote(msg.voiceNote, { preferUrlOnly: true });
   const { voiceNote: _ignoredVoiceNote, ...restMsg } = msg;
+  const resolvedAudioUrl =
+    normalizedVoiceNote?.audioUrl ||
+    (typeof msg.audioUrl === 'string' && msg.audioUrl.trim() ? msg.audioUrl.trim() : '');
+  const resolvedDuration = normalizedVoiceNote?.durationSec;
   return {
     id: msg.id,
     user_id: userId,
@@ -509,6 +564,10 @@ export function serializeMessageRow(
     role: msg.role === 'soul' ? 'soul' : 'user',
     content: getActiveMessageText(msg),
     voice_note: normalizedVoiceNote ?? null,
+    ...(resolvedAudioUrl ? { audio_url: resolvedAudioUrl } : {}),
+    ...(typeof resolvedDuration === 'number' && resolvedDuration > 0
+      ? { audio_duration: resolvedDuration }
+      : {}),
     data: {
       ...restMsg,
       ...(normalizedVoiceNote ? { voiceNote: normalizedVoiceNote } : {}),

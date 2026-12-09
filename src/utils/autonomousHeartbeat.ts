@@ -57,7 +57,10 @@ import {
   serializeMindMapRow,
   type CloudUserSettingsPayload,
 } from './supabaseSyncUtils';
-import { normalizeVoiceNoteFrequency } from './voiceNoteTriggers';
+import {
+  extractVoiceNoteDirective,
+  normalizeVoiceNoteFrequency,
+} from './voiceNoteTriggers';
 import { getCachedWorkspaceSnapshotForUser } from './workspacePoller';
 
 const HEARTBEAT_INTERVAL_MS = 60_000;
@@ -100,6 +103,33 @@ export function getAutonomousVoiceNoteProbability(
     default:
       return 0;
   }
+}
+
+export function resolveAutonomousOutreachTextAndVoiceTrigger(params: {
+  rawText: string;
+  allowVoiceNotes?: boolean;
+  voiceNoteFrequency?: VoiceNoteFrequency | string | null;
+  randomRoll?: number;
+}): {
+  cleanText: string;
+  hasVoiceNoteTag: boolean;
+  shouldSynthesizeVoiceNote: boolean;
+} {
+  const { isVoiceNote: hasVoiceNoteTag, cleanText } = extractVoiceNoteDirective(
+    (params.rawText || '').trim()
+  );
+  const voiceProb = getAutonomousVoiceNoteProbability(params.voiceNoteFrequency);
+  const roll = typeof params.randomRoll === 'number' ? params.randomRoll : Math.random();
+  const shouldSynthesizeVoiceNote =
+    Boolean(cleanText) &&
+    (hasVoiceNoteTag ||
+      (Boolean(params.allowVoiceNotes) && voiceProb > 0 && roll < voiceProb));
+
+  return {
+    cleanText,
+    hasVoiceNoteTag,
+    shouldSynthesizeVoiceNote,
+  };
 }
 
 export function getLocalDateKeyInTimeZone(date: Date, timeZone: string): string {
@@ -590,9 +620,15 @@ export async function runAutonomousHeartbeatCycle(
             soul.sharedNotes?.trim()
               ? `[LIVING TRACKER & SHARED NOTES]\n${soul.sharedNotes.trim()}`
               : '',
-            activeDirective
-              ? `[PROACTIVE OUTREACH DIRECTIVE — MANDATORY]\n${activeDirective}\nMatch ${timeCtx.localTime24h} (${timeCtx.localTime12h}) and silence duration to the exact rule above.`
-              : '',
+            [
+              '[PROACTIVE OUTREACH DIRECTIVE — MANDATORY]',
+              activeDirective ||
+                'Initiate a brief, natural unprompted text consistent with your persona and current context.',
+              'EXECUTION RULES FOR THIS PROACTIVE CHECK-IN:',
+              `- Match ${timeCtx.localTime24h} (${timeCtx.localTime12h}) and silence duration to the exact rule above.`,
+              '- Use the current time SILENTLY to shape tone, energy, and pacing—NEVER open or pad messages by announcing the literal clock time (e.g., never say "it\'s 3:35 pm" or "it\'s 4:29 pm").',
+              '- Vary your opening hook, phrasing, and cadence across consecutive check-ins—never repeat identical catchphrases or openers back-to-back from [RECENT CHAT HISTORY].',
+            ].join('\n'),
             `[RECENT CHAT HISTORY]\n${recentTranscript || 'No recent messages.'}`,
           ]
             .filter(Boolean)
@@ -608,7 +644,12 @@ export async function runAutonomousHeartbeatCycle(
             },
           });
 
-          const messageText = (aiResp.text || '').trim();
+          const { cleanText: messageText, shouldSynthesizeVoiceNote } =
+            resolveAutonomousOutreachTextAndVoiceTrigger({
+              rawText: aiResp.text || '',
+              allowVoiceNotes: soul.proactive.allowVoiceNotes,
+              voiceNoteFrequency: soul.proactive.voiceNoteFrequency,
+            });
           if (!messageText) continue;
 
           // Mark window dispatched right before inserting to avoid duplicate race conditions
@@ -622,18 +663,12 @@ export async function runAutonomousHeartbeatCycle(
           let audioUrl: string | null = null;
           let audioDuration: number | null = null;
 
-          const voiceProb = getAutonomousVoiceNoteProbability(soul.proactive.voiceNoteFrequency);
-          if (
-            soul.proactive.allowVoiceNotes &&
-            voiceProb > 0 &&
-            deps.ttsAi &&
-            Math.random() < voiceProb
-          ) {
+          if (shouldSynthesizeVoiceNote && deps.ttsAi) {
             try {
               const synth = await synthesizeLockedVoiceWav({
                 ttsAi: deps.ttsAi,
                 text: messageText,
-                voiceName: soul.voiceName,
+                voiceName: soul.voiceName?.trim() || 'Aoede',
                 voiceStyle: soul.voiceStyle,
                 vocalDelivery: soul.vocalDelivery || soul.voiceStyle,
                 clonedVoiceProfile: soul.clonedVoiceProfile,

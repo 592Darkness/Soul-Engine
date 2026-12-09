@@ -7,6 +7,7 @@ import type {
   Soul,
   ThinkingMode,
   VoiceName,
+  VoiceNoteAttachment,
 } from '../types/soul';
 import type { MindMapPatch } from '../utils/mindMapEngine';
 import {
@@ -17,7 +18,10 @@ import {
   unwrapApiErrorMessage,
   withAutoRetry,
 } from '../utils/retryEngine';
-import { computeWavDurationSecFromBase64 } from '../utils/voiceNoteTriggers';
+import {
+  computeWavDurationSecFromBase64,
+  stripVoiceNoteTags,
+} from '../utils/voiceNoteTriggers';
 import { getSupabaseClient } from './supabaseClient';
 import {
   fetchCommunitySoulsFromSupabase,
@@ -125,11 +129,23 @@ export async function streamSoulReply(params: {
   replyMessageId?: string;
   timeZone?: string;
   skipExtraction?: boolean;
+  voiceName?: string;
+  ttsModel?: string;
+  allowVoiceNotes?: boolean;
+  voiceNoteFrequency?: string;
+  isOoc?: boolean;
+  skipVoiceNote?: boolean;
   signal?: AbortSignal;
   onChunk: (chunk: string) => void;
   onSources?: (sources: GroundingSource[]) => void;
   onRetryStatus?: (status: RetryStatusInfo | null) => void;
-}): Promise<{ text: string; sources: GroundingSource[] }> {
+}): Promise<{
+  text: string;
+  sources: GroundingSource[];
+  voiceNote?: VoiceNoteAttachment;
+  audioUrl?: string;
+  audioDuration?: number;
+}> {
   let receivedAnyText = false;
 
   return withAutoRetry(
@@ -165,6 +181,14 @@ export async function streamSoulReply(params: {
           ...(params.replyMessageId ? { replyMessageId: params.replyMessageId } : {}),
           ...(params.timeZone ? { timeZone: params.timeZone } : {}),
           ...(params.skipExtraction ? { skipExtraction: true } : {}),
+          ...(params.voiceName ? { voiceName: params.voiceName } : {}),
+          ...(params.ttsModel ? { ttsModel: params.ttsModel } : {}),
+          ...(typeof params.allowVoiceNotes === 'boolean'
+            ? { allowVoiceNotes: params.allowVoiceNotes }
+            : {}),
+          ...(params.voiceNoteFrequency ? { voiceNoteFrequency: params.voiceNoteFrequency } : {}),
+          ...(params.isOoc ? { isOoc: true } : {}),
+          ...(params.skipVoiceNote ? { skipVoiceNote: true } : {}),
         }),
       });
 
@@ -184,6 +208,9 @@ export async function streamSoulReply(params: {
       let buffer = '';
       let fullText = '';
       let sources: GroundingSource[] = [];
+      let serverVoiceNote: VoiceNoteAttachment | undefined;
+      let serverAudioUrl: string | undefined;
+      let serverAudioDuration: number | undefined;
 
       const processBlock = (block: string) => {
         const dataLine = block
@@ -193,7 +220,12 @@ export async function streamSoulReply(params: {
 
         const payload = JSON.parse(dataLine.slice(6)) as {
           chunk?: string;
+          replaceText?: string;
+          text?: string;
           sources?: GroundingSource[];
+          voiceNote?: VoiceNoteAttachment;
+          audioUrl?: string;
+          audioDuration?: number;
           done?: boolean;
           error?: string;
           retrying?: boolean;
@@ -220,7 +252,14 @@ export async function streamSoulReply(params: {
           throw new FatalApiError(cleanError, classified.statusCode);
         }
 
-        if (payload.chunk) {
+        if (typeof payload.replaceText === 'string') {
+          if (!receivedAnyText && payload.replaceText.length > 0) {
+            receivedAnyText = true;
+            params.onRetryStatus?.(null);
+          }
+          fullText = payload.replaceText;
+          params.onChunk(fullText);
+        } else if (payload.chunk) {
           if (!receivedAnyText) {
             receivedAnyText = true;
             params.onRetryStatus?.(null);
@@ -231,6 +270,20 @@ export async function streamSoulReply(params: {
         if (payload.sources && payload.sources.length > 0) {
           sources = payload.sources;
           params.onSources?.(sources);
+        }
+        if (payload.done) {
+          if (typeof payload.text === 'string' && payload.text.trim()) {
+            fullText = stripVoiceNoteTags(payload.text);
+          }
+          if (payload.voiceNote) {
+            serverVoiceNote = payload.voiceNote;
+          }
+          if (typeof payload.audioUrl === 'string' && payload.audioUrl.trim()) {
+            serverAudioUrl = payload.audioUrl.trim();
+          }
+          if (typeof payload.audioDuration === 'number' && Number.isFinite(payload.audioDuration)) {
+            serverAudioDuration = payload.audioDuration;
+          }
         }
       };
 
@@ -256,12 +309,19 @@ export async function streamSoulReply(params: {
         }
       }
 
-      if (!fullText.trim()) {
+      const finalCleanText = stripVoiceNoteTags(fullText);
+      if (!finalCleanText) {
         throw new RetryableError('Upstream stream ended before generating text.');
       }
 
       params.onRetryStatus?.(null);
-      return { text: fullText, sources };
+      return {
+        text: finalCleanText,
+        sources,
+        ...(serverVoiceNote ? { voiceNote: serverVoiceNote } : {}),
+        ...(serverAudioUrl ? { audioUrl: serverAudioUrl } : {}),
+        ...(serverAudioDuration !== undefined ? { audioDuration: serverAudioDuration } : {}),
+      };
     },
     {
       signal: params.signal,
@@ -465,7 +525,7 @@ export async function fetchProactiveThoughtOrOutreach(params: {
   recentTranscript?: string;
   signal?: AbortSignal;
   onRetryStatus?: (status: RetryStatusInfo | null) => void;
-}): Promise<{ thought?: string; message?: string }> {
+}): Promise<{ thought?: string; message?: string; requestedVoiceNote?: boolean }> {
   const { signal, onRetryStatus, ...body } = params;
   return fetchJsonWithRetry(
     '/api/soul/thought',

@@ -4,6 +4,7 @@ import {
   computeFrequencyWindowKey,
   getAutonomousVoiceNoteProbability,
   getLocalDateKeyInTimeZone,
+  resolveAutonomousOutreachTextAndVoiceTrigger,
   resolveServerUserChatModel,
   resolveServerUserTimeZone,
   shouldTriggerAutonomousOutreach,
@@ -139,4 +140,52 @@ test('getAutonomousVoiceNoteProbability maps rare/occasional/frequent/off and ge
   const utcEarlyMorning = new Date('2026-12-10T02:00:00.000Z');
   assert.equal(getLocalDateKeyInTimeZone(utcEarlyMorning, 'America/Guyana'), '2026-12-09');
   assert.equal(getLocalDateKeyInTimeZone(utcEarlyMorning, 'UTC'), '2026-12-10');
+});
+
+test('resolveAutonomousOutreachTextAndVoiceTrigger strips [VOICE_NOTE] and triggers TTS on tag or positive roll', () => {
+  const tagged = resolveAutonomousOutreachTextAndVoiceTrigger({
+    rawText: 'Hey, just checking how your afternoon is going! [VOICE_NOTE]  ',
+    allowVoiceNotes: false,
+    voiceNoteFrequency: 'off',
+    randomRoll: 0.99,
+  });
+  assert.equal(tagged.hasVoiceNoteTag, true);
+  assert.equal(tagged.cleanText, 'Hey, just checking how your afternoon is going!');
+  assert.equal(tagged.shouldSynthesizeVoiceNote, true);
+
+  const lowercaseTagged = resolveAutonomousOutreachTextAndVoiceTrigger({
+    rawText: 'Quick voice note for you [voice_note]\n',
+    allowVoiceNotes: true,
+    voiceNoteFrequency: 'rare',
+    randomRoll: 0.95,
+  });
+  assert.equal(lowercaseTagged.hasVoiceNoteTag, true);
+  assert.equal(lowercaseTagged.cleanText, 'Quick voice note for you');
+  assert.equal(lowercaseTagged.shouldSynthesizeVoiceNote, true);
+
+  const rolledHit = resolveAutonomousOutreachTextAndVoiceTrigger({
+    rawText: 'Thinking about our studio plan earlier.',
+    allowVoiceNotes: true,
+    voiceNoteFrequency: 'occasional',
+    randomRoll: 0.2,
+  });
+  assert.equal(rolledHit.hasVoiceNoteTag, false);
+  assert.equal(rolledHit.shouldSynthesizeVoiceNote, true);
+
+  const rolledMiss = resolveAutonomousOutreachTextAndVoiceTrigger({
+    rawText: 'Thinking about our studio plan earlier.',
+    allowVoiceNotes: true,
+    voiceNoteFrequency: 'occasional',
+    randomRoll: 0.9,
+  });
+  assert.equal(rolledMiss.shouldSynthesizeVoiceNote, false);
+
+  const tagOnly = resolveAutonomousOutreachTextAndVoiceTrigger({
+    rawText: ' [VOICE_NOTE] ',
+    allowVoiceNotes: true,
+    voiceNoteFrequency: 'frequent',
+    randomRoll: 0.01,
+  });
+  assert.equal(tagOnly.cleanText, '');
+  assert.equal(tagOnly.shouldSynthesizeVoiceNote, false);
 });

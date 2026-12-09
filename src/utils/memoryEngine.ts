@@ -449,6 +449,7 @@ export function buildTimeAwarenessContext(params: {
     }`,
     `Time Since Previous Message: ${elapsedLabel}`,
     replySilenceLine,
+    'Temporal Usage Rule: Use the current local time SILENTLY to shape tone, energy, and pacing—NEVER open or pad messages by announcing the literal clock time (e.g., never say "it\'s 3:35 pm", "it\'s 4:29 pm", or "since it\'s 2:10").',
     '[USER\'S PERSONAL UPCOMING SCHEDULE (Today & Tomorrow — belongs to the user, NOT you)]',
     upcomingEventsText,
   ];
@@ -767,7 +768,7 @@ export function buildSoulSystemInstruction(params: {
     lines.push(
       `\n[PROACTIVE OUTREACH DIRECTIVE — MANDATORY]\n${
         outreachRule || 'Initiate a brief, natural unprompted text consistent with your persona and current context.'
-      }\nEXECUTION RULES FOR THIS PROACTIVE CHECK-IN:\n- Match the current local time (${timeInfo.localTime24h} / ${timeInfo.localTime12h}) and silence duration to the exact window and conditions in the directive above.\n- Obey ${soul.name}'s full persona, emotional cadence, formatting rules, and voice—never use generic assistant phrasing ("Just a quick reminder", "Thinking of you", "Hope you're doing well").\n- Any events, tasks, or unread emails listed above belong strictly to ${userName}, never to ${soul.name}.`
+      }\nEXECUTION RULES FOR THIS PROACTIVE CHECK-IN:\n- Match the current local time (${timeInfo.localTime24h} / ${timeInfo.localTime12h}) and silence duration to the exact window and conditions in the directive above.\n- Use the current time SILENTLY to shape your mood, tone, and pacing—NEVER open or pad messages by announcing the literal clock time (e.g., forbidden: "it's 3:35 pm", "it's 4:29 pm", "since it's 2:10").\n- Vary your opening hook, phrasing, and cadence across consecutive check-ins—never repeat identical catchphrases, pet-phrase openers, or greeting templates back-to-back from recent messages.\n- Obey ${soul.name}'s full persona, emotional cadence, formatting rules, and voice—never use generic assistant phrasing ("Just a quick reminder", "Thinking of you", "Hope you're doing well").\n- Any events, tasks, or unread emails listed above belong strictly to ${userName}, never to ${soul.name}.`
     );
   }
 

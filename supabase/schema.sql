@@ -123,35 +123,40 @@ set search_path = public
 as $$
 declare
   rows_updated integer;
+  v_uid uuid := auth.uid();
 begin
+  if v_uid is null then
+    return false;
+  end if;
+
   update public.souls
   set name = p_name,
       category = p_category,
-      data = (coalesce(public.souls.data, '{}'::jsonb) || p_metadata_patch)
+      data = (coalesce(public.souls.data, '{}'::jsonb) || coalesce(p_metadata_patch, '{}'::jsonb))
         || case
              when public.souls.data ? 'avatarUrl'
-                  and not (p_metadata_patch ? 'avatarUrl')
+                  and not (coalesce(p_metadata_patch, '{}'::jsonb) ? 'avatarUrl')
              then jsonb_build_object('avatarUrl', public.souls.data->'avatarUrl')
              else '{}'::jsonb
            end
         || case
              when (public.souls.data->'avatarConfig') ? 'portraitUrl'
-                  and not ((p_metadata_patch->'avatarConfig') ? 'portraitUrl')
+                  and not (coalesce(p_metadata_patch->'avatarConfig', '{}'::jsonb) ? 'portraitUrl')
              then jsonb_build_object(
                'avatarConfig',
-               coalesce(p_metadata_patch->'avatarConfig', '{}'::jsonb)
+               coalesce(p_metadata_patch->'avatarConfig', public.souls.data->'avatarConfig', '{}'::jsonb)
                || jsonb_build_object('portraitUrl', public.souls.data->'avatarConfig'->'portraitUrl')
              )
              else '{}'::jsonb
            end
         || case
              when public.souls.data ? 'mindMap'
-                  and not (p_metadata_patch ? 'mindMap')
+                  and not (coalesce(p_metadata_patch, '{}'::jsonb) ? 'mindMap')
              then jsonb_build_object('mindMap', public.souls.data->'mindMap')
              else '{}'::jsonb
            end,
       updated_at = p_updated_at
-  where user_id = auth.uid()
+  where user_id = v_uid
     and id = p_id;
   get diagnostics rows_updated = row_count;
   return rows_updated > 0;
@@ -159,6 +164,8 @@ end;
 $$;
 
 grant execute on function public.merge_soul_metadata(text, text, text, jsonb, timestamptz) to authenticated;
+
+notify pgrst, 'reload schema';
 
 -- 3. 1-on-1 Messages (ordered chronologically per soul_id)
 create table if not exists public.messages (
@@ -794,5 +801,7 @@ begin
     end if;
   end if;
 end $$;
+
+notify pgrst, 'reload schema';
 
 

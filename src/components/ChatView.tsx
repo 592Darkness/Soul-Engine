@@ -36,6 +36,7 @@ import {
   isExplicitVoiceNoteRequest,
   normalizeVoiceNoteFrequency,
   stripStreamingVoiceNoteMarker,
+  stripVoiceNoteTags,
 } from '../utils/voiceNoteTriggers';
 import type {
   AppSettings,
@@ -574,15 +575,22 @@ export const ChatView: React.FC<ChatViewProps> = ({
         });
 
         if (res.message) {
+          const { isVoiceNote: taggedVoiceNote, cleanText: cleanOutreachMsg } =
+            extractVoiceNoteDirective(res.message);
+          if (!cleanOutreachMsg) return;
           const msgId = uid('msg');
           const voiceProb = getVoiceNoteFrequencyProbability(
             normalizeVoiceNoteFrequency(activeSoul.proactive.voiceNoteFrequency, 'occasional')
           );
           let voiceNote: ChatMessage['voiceNote'] | undefined;
-          if (activeSoul.proactive.allowVoiceNotes && voiceProb > 0 && roll < voiceProb) {
+          if (
+            taggedVoiceNote ||
+            res.requestedVoiceNote ||
+            (activeSoul.proactive.allowVoiceNotes && voiceProb > 0 && roll < voiceProb)
+          ) {
             try {
               const synth = await synthesizeVoiceNote({
-                text: res.message,
+                text: cleanOutreachMsg,
                 voiceName: activeSoul.voiceName,
                 voiceStyle: activeSoul.voiceStyle,
                 vocalDelivery: activeSoul.vocalDelivery || activeSoul.voiceStyle,
@@ -603,7 +611,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 ...(uploaded.audioUrl ? { audioUrl: uploaded.audioUrl } : {}),
                 ...(uploaded.audioDataUrl ? { audioDataUrl: uploaded.audioDataUrl } : {}),
                 durationSec: synth.durationSec,
-                transcript: res.message,
+                transcript: cleanOutreachMsg,
                 voiceName: synth.voiceName,
               };
             } catch {
@@ -614,12 +622,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
             id: msgId,
             role: 'soul',
             speakerSoulId: activeSoul.id,
-            variants: [res.message],
+            variants: [cleanOutreachMsg],
             activeVariantIndex: 0,
             createdAt: Date.now(),
             ...(voiceNote ? { voiceNote } : {}),
           });
-          onOutreachDispatched?.(activeSoul, res.message, msgId);
+          onOutreachDispatched?.(activeSoul, cleanOutreachMsg, msgId);
         }
       } catch {
         // silent background check-in skip on transient error
@@ -805,7 +813,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
       const replyMsgId = options?.regenerateMessageId || uid('msg');
 
-      const { text: finalReply, sources } = await streamSoulReply({
+      const {
+        text: finalReply,
+        sources,
+        voiceNote: serverVoiceNote,
+      } = await streamSoulReply({
         model: settings.model,
         visionModel: settings.visionModel,
         thinkingMode: settings.thinkingMode,
@@ -828,6 +840,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
             options?.regenerateMessageId ||
             speaker.proactive.autoTrackPrune === false
         ),
+        voiceName: speaker.voiceName,
+        ttsModel: settings.ttsModel,
+        allowVoiceNotes: speaker.proactive.allowVoiceNotes,
+        voiceNoteFrequency: speaker.proactive.voiceNoteFrequency,
+        isOoc: Boolean(options?.oocDirective),
+        skipVoiceNote: Boolean(activeGroup || options?.oocDirective),
         signal,
         onChunk: (partial) => {
           setRetryStatus(null);
@@ -864,8 +882,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
             !hasRecentVoiceNote &&
             modelRequestedVoiceNote));
 
-      let voiceNoteAttachment: ChatMessage['voiceNote'] | undefined;
-      if (shouldGenerateVoiceNote && !signal.aborted) {
+      let voiceNoteAttachment: ChatMessage['voiceNote'] | undefined = serverVoiceNote
+        ? {
+            ...serverVoiceNote,
+            transcript: stripVoiceNoteTags(serverVoiceNote.transcript || cleanReply),
+          }
+        : undefined;
+      if (!voiceNoteAttachment && shouldGenerateVoiceNote && !signal.aborted) {
         setStreamingText('');
         setRetryStatus(null);
         setIsGeneratingVoiceNote(true);
@@ -1388,7 +1411,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
           model: settings.model,
           mode: 'thought',
         });
-        if (res.thought) setThoughtBubble(res.thought);
+        if (res.thought) {
+          const cleanThought = stripVoiceNoteTags(res.thought);
+          if (cleanThought) setThoughtBubble(cleanThought);
+        }
       } catch (err) {
         setErrorMsg((err as Error).message);
       }
@@ -1447,15 +1473,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
         recentTranscript,
       });
       if (res.message) {
-        const msgId = uid('msg');
-        onAppendMessage(target, {
-          id: msgId,
-          role: 'soul',
-          speakerSoulId: activeSoul.id,
-          variants: [res.message],
-          activeVariantIndex: 0,
-          createdAt: Date.now(),
-        });
+        const { cleanText: cleanOutreachMsg } = extractVoiceNoteDirective(res.message);
+        if (cleanOutreachMsg) {
+          const msgId = uid('msg');
+          onAppendMessage(target, {
+            id: msgId,
+            role: 'soul',
+            speakerSoulId: activeSoul.id,
+            variants: [cleanOutreachMsg],
+            activeVariantIndex: 0,
+            createdAt: Date.now(),
+          });
+        }
       }
     } catch (err) {
       setErrorMsg((err as Error).message);
@@ -1492,7 +1521,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
         mode: 'outreach',
         recentTranscript: lastUser ? getActiveMessageText(lastUser) : 'Just checking in',
       });
-      const text = res.message || `Hey ${persona.name}, just sending a quick voice note!`;
+      const text =
+        stripVoiceNoteTags(res.message || '') ||
+        `Hey ${persona.name}, just sending a quick voice note!`;
       const msgId = uid('msg');
       const synth = await synthesizeVoiceNote({
         text,
@@ -1715,7 +1746,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   };
 
   const renderWhatsAppText = (raw: string) => {
-    const parts = raw.split(/(https?:\/\/[^\s)>\]"']+)/gi);
+    const sanitized = stripVoiceNoteTags(raw);
+    const parts = sanitized.split(/(https?:\/\/[^\s)>\]"']+)/gi);
     return (
       <p className="text-[15px] leading-[1.55] whitespace-pre-wrap break-words">
         {parts.map((part, i) =>
@@ -2140,7 +2172,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         {messages.map((msg, idx) => {
           const isUser = msg.role === 'user';
           const speaker = (msg.speakerSoulId && soulsById[msg.speakerSoulId]) || fallbackSoul;
-          const activeText = getActiveMessageText(msg);
+          const activeText = stripVoiceNoteTags(getActiveMessageText(msg));
           const isEditing = editingId === msg.id;
           const canRetryMessage = isUser && idx > lastSoulMessageIndex;
           const isActionMenuOpen = actionMenuMsgId === msg.id && canRetryMessage && !isEditing;
@@ -2318,7 +2350,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           isUser ? 'bg-black/15' : 'bg-[#F4F6FB] dark:bg-black/15'
                         }`}
                       >
-                        {getActiveMessageText(quotedMsg)}
+                        {stripVoiceNoteTags(getActiveMessageText(quotedMsg))}
                       </div>
                     )}
 
@@ -2410,7 +2442,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                               id={msg.id}
                               src={voiceNoteSrc}
                               durationSec={voiceNoteData.durationSec}
-                              transcript={voiceNoteData.transcript || activeText}
+                              transcript={stripVoiceNoteTags(voiceNoteData.transcript || activeText)}
                               voiceName={voiceNoteData.voiceName}
                               title={`${speaker?.name || 'Soul'} Voice Note`}
                               isUserBubble={isUser}
@@ -2816,7 +2848,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
               )}
               {replyTo && (
                 <span className="truncate text-[#5F677A] dark:text-[#9898A6]">
-                  Replying to: {getActiveMessageText(replyTo)}
+                  Replying to: {stripVoiceNoteTags(getActiveMessageText(replyTo))}
                 </span>
               )}
               {pendingImageUrl && (

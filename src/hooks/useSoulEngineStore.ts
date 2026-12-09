@@ -43,9 +43,12 @@ import {
   fetchUserCloudBootState,
   fetchUserCloudState,
   hasCompletedCloudMigration,
+  isMergeSoulMetadataRpcMissingError,
+  markMergeSoulMetadataRpcUnsupported,
   replaceGoogleCalendarEventsRemote,
   runFirstTimeLocalMigration,
   syncFullBackupSnapshotToCloud,
+  updateSoulMetadataDirect,
   upsertCalendarEventsBatch,
   upsertChatBranch,
   upsertChatBranchesBatch,
@@ -362,7 +365,16 @@ export function useSoulEngineStore(
           if (item.includePortrait) {
             parentTasks.push(upsertSoul(supabaseClient, activeUid, item.soul));
           } else {
-            parentTasks.push(upsertSoulMetadataOnly(supabaseClient, activeUid, item.soul));
+            parentTasks.push(
+              upsertSoulMetadataOnly(supabaseClient, activeUid, item.soul).catch(async (err) => {
+                if (isMergeSoulMetadataRpcMissingError(err)) {
+                  markMergeSoulMetadataRpcUnsupported();
+                  await updateSoulMetadataDirect(supabaseClient, activeUid, item.soul);
+                  return;
+                }
+                throw err;
+              })
+            );
           }
         }
         if (batch.groups.length > 0) {
