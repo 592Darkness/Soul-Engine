@@ -829,10 +829,7 @@ create policy "Authenticated users can upload own soul assets"
   to authenticated
   with check (
     bucket_id = 'soul-assets'
-    and (
-      (storage.foldername(name))[1] = auth.uid()::text
-      or (storage.foldername(name))[1] in ('portraits', 'voice-notes')
-    )
+    and (storage.foldername(name))[1] = auth.uid()::text
   );
 
 drop policy if exists "Authenticated users can update own soul assets" on storage.objects;
@@ -842,17 +839,11 @@ create policy "Authenticated users can update own soul assets"
   to authenticated
   using (
     bucket_id = 'soul-assets'
-    and (
-      (storage.foldername(name))[1] = auth.uid()::text
-      or (storage.foldername(name))[1] in ('portraits', 'voice-notes')
-    )
+    and (storage.foldername(name))[1] = auth.uid()::text
   )
   with check (
     bucket_id = 'soul-assets'
-    and (
-      (storage.foldername(name))[1] = auth.uid()::text
-      or (storage.foldername(name))[1] in ('portraits', 'voice-notes')
-    )
+    and (storage.foldername(name))[1] = auth.uid()::text
   );
 
 drop policy if exists "Authenticated users can delete own soul assets" on storage.objects;
@@ -862,10 +853,7 @@ create policy "Authenticated users can delete own soul assets"
   to authenticated
   using (
     bucket_id = 'soul-assets'
-    and (
-      (storage.foldername(name))[1] = auth.uid()::text
-      or (storage.foldername(name))[1] in ('portraits', 'voice-notes')
-    )
+    and (storage.foldername(name))[1] = auth.uid()::text
   );
 
 -- 17. Persistent Google Workspace OAuth Tokens (managed server-side; status readable/deletable by owner)

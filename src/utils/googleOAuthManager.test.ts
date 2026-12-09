@@ -129,7 +129,7 @@ test('checkHasGrantedScopes verifies all required scopes accurately', () => {
   assert.equal(checkHasGrantedScopes(tokenResp, []), true);
 });
 
-test('GIS Authorization Code flow uses initCodeClient (popup/offline/consent) and exchanges via /api/google/workspace/exchange', async () => {
+test('GIS Authorization Code flow obtains signed state from /api/google/workspace/oauth/init and exchanges via /api/google/workspace/exchange', async () => {
   const originalWindow = (globalThis as Record<string, unknown>).window;
   const originalFetch = globalThis.fetch;
   const originalClientId = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID;
@@ -150,6 +150,7 @@ test('GIS Authorization Code flow uses initCodeClient (popup/offline/consent) an
             access_type?: string;
             prompt?: string;
             include_granted_scopes?: boolean;
+            state?: string;
             callback: (resp: GoogleCodeResponse) => void;
           }) => {
             capturedConfigs.push(cfg as unknown as Record<string, unknown>);
@@ -158,6 +159,7 @@ test('GIS Authorization Code flow uses initCodeClient (popup/offline/consent) an
                 cfg.callback({
                   code: '4/0AcvDMr-auth-code',
                   scope: 'https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/tasks',
+                  state: cfg.state,
                 });
               },
             };
@@ -177,13 +179,22 @@ test('GIS Authorization Code flow uses initCodeClient (popup/offline/consent) an
   };
 
   globalThis.fetch = (async (url, init) => {
+    if (url === '/api/google/workspace/oauth/init') {
+      assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer supabase-jwt-123');
+      return new Response(
+        JSON.stringify({
+          state: 'signed-state-1',
+          expiresAt: Date.now() + 600_000,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
     assert.equal(url, '/api/google/workspace/exchange');
     exchangeAuthHeader = new Headers(init?.headers).get('Authorization') || '';
     exchangePayload = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
     return new Response(
       JSON.stringify({
         connected: true,
-        access_token: 'tok-exchanged-1',
         expires_at: new Date(Date.now() + 3600_000).toISOString(),
         expires_in: 3600,
         scopes: [
@@ -210,9 +221,11 @@ test('GIS Authorization Code flow uses initCodeClient (popup/offline/consent) an
     assert.equal(capturedConfigs[0]?.access_type, 'offline');
     assert.equal(capturedConfigs[0]?.prompt, 'consent');
     assert.equal(capturedConfigs[0]?.include_granted_scopes, true);
+    assert.equal(capturedConfigs[0]?.state, 'signed-state-1');
     assert.equal(exchangeAuthHeader, 'Bearer supabase-jwt-123');
     assert.equal(exchangePayload.code, '4/0AcvDMr-auth-code');
     assert.equal(exchangePayload.redirectUri, 'postmessage');
+    assert.equal(exchangePayload.state, 'signed-state-1');
 
     assert.equal(checkHasGrantedScopes(resp, GOOGLE_WORKSPACE_SERVICES.tasks.scopes), true);
     assert.equal(checkHasGrantedScopes(resp, GOOGLE_WORKSPACE_SERVICES.gmail.scopes), false);
@@ -220,7 +233,7 @@ test('GIS Authorization Code flow uses initCodeClient (popup/offline/consent) an
     assert.equal(getServiceConnectionStatus('tasks'), 'connected');
     assert.equal(getServiceConnectionStatus('gmail'), 'partial');
     assert.equal(getServiceConnectionStatus('drive'), 'disconnected');
-    assert.equal(getGoogleOAuthState().accessToken, 'tok-exchanged-1');
+    assert.equal(getGoogleOAuthState().accessToken, null);
     assert.equal(getGoogleOAuthState().hasStoredConnection, true);
     assert.equal(getGoogleOAuthState().needsReconnect, false);
   } finally {
@@ -240,7 +253,7 @@ test('GIS Authorization Code flow uses initCodeClient (popup/offline/consent) an
   }
 });
 
-test('hydrateGoogleWorkspaceConnection silently restores token on boot and marks disconnected cleanly on invalid_grant', async () => {
+test('hydrateGoogleWorkspaceConnection silently restores session metadata on boot and marks disconnected cleanly on invalid_grant', async () => {
   const originalFetch = globalThis.fetch;
   const restoreSupabase = setupMockSupabaseSession('user-boot-1', 'supabase-jwt-boot', true);
 
@@ -256,7 +269,6 @@ test('hydrateGoogleWorkspaceConnection silently restores token on boot and marks
         JSON.stringify({
           connected: true,
           refreshed: true,
-          access_token: 'ya29.boot-hydrated',
           expires_at: new Date(Date.now() + 3600_000).toISOString(),
           expires_in: 3600,
           scopes: ['https://www.googleapis.com/auth/tasks'],
@@ -281,7 +293,7 @@ test('hydrateGoogleWorkspaceConnection silently restores token on boot and marks
     const ok = await hydrateGoogleWorkspaceConnection('user-boot-1', 'supabase-jwt-boot');
     assert.equal(ok, true);
     assert.equal(tokenCalls, 1);
-    assert.equal(getGoogleOAuthState().accessToken, 'ya29.boot-hydrated');
+    assert.equal(getGoogleOAuthState().accessToken, null);
     assert.equal(getGoogleOAuthState().hasStoredConnection, true);
     assert.equal(getGoogleOAuthState().needsReconnect, false);
     assert.equal(getServiceConnectionStatus('tasks'), 'connected');
@@ -301,37 +313,22 @@ test('hydrateGoogleWorkspaceConnection silently restores token on boot and marks
   }
 });
 
-test('fetchWithGoogleAuth silently calls /api/google/workspace/token before API call and force-refreshes on HTTP 401 without popup', async () => {
+test('fetchWithGoogleAuth routes Workspace requests through /api/google/workspace/proxy without exposing raw Google tokens', async () => {
   const originalFetch = globalThis.fetch;
   const restoreSupabase = setupMockSupabaseSession('user-fetch-1', 'supabase-jwt-fetch', true);
 
   let backendTokenCalls = 0;
-  let tasksCalls = 0;
+  let proxyCalls = 0;
 
   globalThis.fetch = (async (url, init) => {
     if (url === '/api/google/workspace/token') {
       backendTokenCalls += 1;
       const body = JSON.parse(String(init?.body || '{}')) as { forceRefresh?: boolean };
-      if (backendTokenCalls === 1) {
-        assert.equal(body.forceRefresh, false);
-        return new Response(
-          JSON.stringify({
-            connected: true,
-            refreshed: false,
-            access_token: 'fresh-token-1',
-            expires_at: new Date(Date.now() + 3600_000).toISOString(),
-            expires_in: 3600,
-            scopes: ['https://www.googleapis.com/auth/tasks'],
-          }),
-          { status: 200 }
-        );
-      }
-      assert.equal(body.forceRefresh, true);
+      assert.equal(body.forceRefresh, false);
       return new Response(
         JSON.stringify({
           connected: true,
-          refreshed: true,
-          access_token: 'fresh-token-2',
+          refreshed: false,
           expires_at: new Date(Date.now() + 3600_000).toISOString(),
           expires_in: 3600,
           scopes: ['https://www.googleapis.com/auth/tasks'],
@@ -340,21 +337,24 @@ test('fetchWithGoogleAuth silently calls /api/google/workspace/token before API 
       );
     }
 
-    assert.equal(url, 'https://tasks.googleapis.com/tasks/v1/users/@me/lists');
-    tasksCalls += 1;
-    const authHeader = new Headers(init?.headers).get('Authorization');
-    if (tasksCalls === 1) {
-      assert.equal(authHeader, 'Bearer fresh-token-1');
-      return new Response(JSON.stringify({ error: { code: 401, message: 'Invalid Credentials' } }), {
-        status: 401,
+    assert.equal(url, '/api/google/workspace/proxy');
+    assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer supabase-jwt-fetch');
+    const proxyPayload = JSON.parse(String(init?.body || '{}')) as { url?: string; method?: string };
+    assert.equal(proxyPayload.url, 'https://tasks.googleapis.com/tasks/v1/users/@me/lists');
+    assert.equal(proxyPayload.method, 'GET');
+    proxyCalls += 1;
+
+    return new Response(
+      JSON.stringify({
+        status: 200,
+        ok: true,
+        data: { items: [] },
+      }),
+      {
+        status: 200,
         headers: { 'Content-Type': 'application/json' },
-      });
-    }
-    assert.equal(authHeader, 'Bearer fresh-token-2');
-    return new Response(JSON.stringify({ items: [] }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
+      }
+    );
   }) as typeof fetch;
 
   try {
@@ -366,11 +366,11 @@ test('fetchWithGoogleAuth silently calls /api/google/workspace/token before API 
       ['https://www.googleapis.com/auth/tasks']
     );
     assert.equal(res.status, 200);
-    assert.equal(backendTokenCalls, 2);
-    assert.equal(tasksCalls, 2);
-
-    const logs = getDiagnosticLogs();
-    assert.ok(logs.some((l) => l.statusCode === 401 && l.type === 'api_error'));
+    const body = (await res.json()) as { items?: unknown[] };
+    assert.deepEqual(body.items, []);
+    assert.equal(backendTokenCalls, 1);
+    assert.equal(proxyCalls, 1);
+    assert.equal(getGoogleOAuthState().accessToken, null);
   } finally {
     restoreSupabase();
     clearGoogleTokens();

@@ -183,6 +183,7 @@ export interface Soul {
   avatarConfig: AvatarConfig;
   proactive: ProactiveConfig;
   permissions?: SoulServicePermissions;
+  isImportedCard?: boolean;
   createdAt: number;
   updatedAt: number;
 }

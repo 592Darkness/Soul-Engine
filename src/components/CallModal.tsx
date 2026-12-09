@@ -21,6 +21,7 @@ import { classifyGeminiError, computeRetryDelayMs } from '../utils/retryEngine';
 import { voiceNoteAudio } from '../utils/voiceNoteAudio';
 import { resolveSoulPortraitStage } from '../data/starterPortraits';
 import { LivingPortraitStage } from './LivingPortraitStage';
+import { getSupabaseClient } from '../services/supabaseClient';
 
 interface CallModalProps {
   open: boolean;
@@ -198,11 +199,16 @@ export function CallModal({ open, soul, userName, model, onClose }: CallModalPro
         }
       }, LIVE_CONNECT_TIMEOUT_MS);
 
-      ws.onopen = () => {
+      ws.onopen = async () => {
         if (cancelled || terminalFatal) return;
+        const supabase = getSupabaseClient();
+        const { data } = (await supabase?.auth.getSession()) || { data: { session: null } };
+        const authToken = data?.session?.access_token;
+        if (cancelled || terminalFatal || ws.readyState !== WebSocket.OPEN) return;
         ws.send(
           JSON.stringify({
             type: 'init',
+            ...(authToken ? { authToken } : {}),
             soulName: soul.name,
             userName,
             voiceName: soul.voiceName,

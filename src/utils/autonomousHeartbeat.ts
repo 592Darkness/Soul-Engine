@@ -62,6 +62,10 @@ import {
   normalizeVoiceNoteFrequency,
 } from './voiceNoteTriggers';
 import { getCachedWorkspaceSnapshotForUser } from './workspacePoller';
+import {
+  UNTRUSTED_DATA_SYSTEM_RULE,
+  wrapUntrustedExternalData,
+} from './promptSanitizer';
 
 const HEARTBEAT_INTERVAL_MS = 60_000;
 const NIGHTLY_CHECK_INTERVAL_MS = 5 * 60_000;
@@ -618,7 +622,7 @@ export async function runAutonomousHeartbeatCycle(
             `Send ${soul.name}'s unprompted autonomous WhatsApp message to ${persona.name || 'the user'} right now.`,
             timeCtx.liveTemporalBlock,
             soul.sharedNotes?.trim()
-              ? `[LIVING TRACKER & SHARED NOTES]\n${soul.sharedNotes.trim()}`
+              ? `[LIVING TRACKER & SHARED NOTES]\n${wrapUntrustedExternalData('shared_notes_tracker', soul.sharedNotes.trim())}`
               : '',
             [
               '[PROACTIVE OUTREACH DIRECTIVE — MANDATORY]',
@@ -680,6 +684,7 @@ export async function runAutonomousHeartbeatCycle(
                 supabaseAdmin,
                 wavBuffer: synth.wavBuffer,
                 soulId: soul.id,
+                userId,
                 fileKey: String(now.getTime()),
               });
 
@@ -996,11 +1001,14 @@ export async function runNightlyDiaryConsolidationCycle(params: {
 
       const aiResp = await ai.models.generateContent({
         model: DEFAULT_TEXT_MODEL,
-        contents: `Write a grounded first-person private nightly diary entry for ${baseSoul.name} reflecting on the past 24 hours (${dateKey}) with ${userName}.
-Backstory context: ${baseSoul.backstory}
+        contents: `${UNTRUSTED_DATA_SYSTEM_RULE}
+
+Write a grounded first-person private nightly diary entry for ${baseSoul.name} reflecting on the past 24 hours (${dateKey}) with ${userName}.
+Backstory context:
+${wrapUntrustedExternalData('soul_backstory', baseSoul.backstory)}
 Emotional state: ${currentMindMap.emotionalTrajectory || 'Reflective'} | Active goals: ${currentMindMap.activeGoals.join(', ') || 'Stay present'}
 Past 24h conversation:
-${transcript}
+${wrapUntrustedExternalData('recent_transcript', transcript)}
 
 Also provide a brief 1-sentence evolutionNote summarizing how the day shifted your perspective or connection.`,
         config: {

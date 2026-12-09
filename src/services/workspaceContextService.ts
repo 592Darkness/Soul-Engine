@@ -293,15 +293,10 @@ export async function fetchGmailInbox(maxResults = 10): Promise<GmailMessageSumm
  */
 export async function fetchUrgentUnreadGmailSummary(maxResults = 5): Promise<string> {
   try {
-    const token = await getValidGoogleAccessToken([GMAIL_READ_SCOPE], {
-      allowInteractivePopup: false,
-    });
-    if (!token) return '';
-
     const cap = Math.max(1, Math.min(5, maxResults));
     const listUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${cap}&q=${encodeURIComponent('in:inbox is:unread')}`;
-    const listResp = await fetch(listUrl, {
-      headers: { Authorization: `Bearer ${token}` },
+    const listResp = await fetchWithGoogleAuth(listUrl, {}, [GMAIL_READ_SCOPE], {
+      allowInteractivePopup: false,
     });
     if (!listResp.ok) return '';
 
@@ -314,9 +309,9 @@ export async function fetchUrgentUnreadGmailSummary(maxResults = 5): Promise<str
     const entries = await Promise.all(
       rawList.slice(0, cap).map(async (msg) => {
         try {
-          const itemUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`;
-          const itemResp = await fetch(itemUrl, {
-            headers: { Authorization: `Bearer ${token}` },
+          const itemUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(msg.id)}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`;
+          const itemResp = await fetchWithGoogleAuth(itemUrl, {}, [GMAIL_READ_SCOPE], {
+            allowInteractivePopup: false,
           });
           if (!itemResp.ok) return null;
           const data = (await itemResp.json()) as {

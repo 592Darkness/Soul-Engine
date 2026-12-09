@@ -241,6 +241,16 @@ export async function unregisterPushSubscription(): Promise<void> {
     const supabase = getSupabaseClient();
     const sessionRes = supabase ? await supabase.auth.getSession() : null;
     const session = sessionRes?.data?.session || null;
+    if (session?.access_token && endpoint) {
+      await fetch('/api/push/unsubscribe', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({ endpoint }),
+      }).catch(() => {});
+    }
     if (supabase && session?.user?.id && endpoint) {
       await supabase
         .from('push_subscriptions')

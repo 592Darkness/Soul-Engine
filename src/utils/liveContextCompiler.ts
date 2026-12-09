@@ -12,6 +12,7 @@ import {
   type Soul,
   type SoulServicePermissions,
 } from '../types/soul';
+import { wrapUntrustedExternalData } from './promptSanitizer';
 
 export type ContextSourceKey = keyof SoulServicePermissions;
 
@@ -294,7 +295,9 @@ export function compileLiveSoulContext(params: {
     }
 
     if (sectionBody) {
-      sections.push(`### ${meta.label} (${level === 'propose_actions' ? 'Read & Propose Actions' : 'Read Only'})\n${sectionBody}`);
+      sections.push(
+        `### ${meta.label} (${level === 'propose_actions' ? 'Read & Propose Actions' : 'Read Only'})\n${wrapUntrustedExternalData(meta.key, sectionBody)}`
+      );
       reports.push({
         key: meta.key,
         label: meta.label,

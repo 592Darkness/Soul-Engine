@@ -182,13 +182,15 @@ export const ConnectedAccountsModal: React.FC<ConnectedAccountsModalProps> = ({
         setTimeRemaining('Restoring...');
         return;
       }
-      if (!oauthState.accessToken || !oauthState.expiresAt) {
-        setTimeRemaining(oauthState.hasStoredConnection ? 'Auto-Refresh Ready' : 'No Token');
+      if (!oauthState.hasStoredConnection || oauthState.needsReconnect || !oauthState.expiresAt) {
+        setTimeRemaining(
+          oauthState.hasStoredConnection && !oauthState.needsReconnect ? 'Server Managed' : 'Disconnected'
+        );
         return;
       }
       const diff = oauthState.expiresAt - Date.now();
       if (diff <= 0) {
-        setTimeRemaining(oauthState.hasStoredConnection ? 'Refreshing on Next Call' : 'Expired');
+        setTimeRemaining(oauthState.hasStoredConnection ? 'Auto-Refresh on Call' : 'Expired');
         return;
       }
       const mins = Math.floor(diff / 60000);
@@ -199,7 +201,7 @@ export const ConnectedAccountsModal: React.FC<ConnectedAccountsModalProps> = ({
     updateCountdown();
     const interval = setInterval(updateCountdown, 1000);
     return () => clearInterval(interval);
-  }, [oauthState.accessToken, oauthState.expiresAt, oauthState.hasStoredConnection, oauthState.isHydrating]);
+  }, [oauthState.expiresAt, oauthState.hasStoredConnection, oauthState.needsReconnect, oauthState.isHydrating]);
 
   if (!open) return null;
 
@@ -634,7 +636,7 @@ export const ConnectedAccountsModal: React.FC<ConnectedAccountsModalProps> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {(oauthState.accessToken || oauthState.hasStoredConnection) && (
+                  {oauthState.hasStoredConnection && (
                     <>
                       <button
                         type="button"
@@ -726,12 +728,10 @@ export const ConnectedAccountsModal: React.FC<ConnectedAccountsModalProps> = ({
 
                         <div className="space-y-1">
                           {service.scopes.map((s) => {
-                            const hasTokenOrStored =
-                              (Boolean(oauthState.accessToken) &&
-                                (!oauthState.expiresAt || oauthState.expiresAt > Date.now())) ||
-                              (oauthState.hasStoredConnection && !oauthState.needsReconnect);
+                            const hasActiveSession =
+                              oauthState.hasStoredConnection && !oauthState.needsReconnect;
                             const isGranted =
-                              hasTokenOrStored && oauthState.grantedScopes.includes(s);
+                              hasActiveSession && oauthState.grantedScopes.includes(s);
                             const shortName = s.replace('https://www.googleapis.com/auth/', '');
                             return (
                               <div key={s} className="flex items-center gap-1.5 font-mono text-[10px]" title={s}>
@@ -1240,8 +1240,8 @@ export const ConnectedAccountsModal: React.FC<ConnectedAccountsModalProps> = ({
                       </button>
                       <span className="text-[11px] font-mono-tabular text-[#5F677A] dark:text-[#9898A6]">
                         Token:{' '}
-                        <strong className={oauthState.accessToken ? 'text-emerald-700 dark:text-emerald-400' : oauthState.hasStoredConnection ? 'text-amber-700 dark:text-amber-400' : 'text-[#5F677A] dark:text-[#71717A]'}>
-                          {oauthState.accessToken ? 'Active' : oauthState.hasStoredConnection ? 'Persisted' : 'None'}
+                        <strong className={oauthState.hasStoredConnection && !oauthState.needsReconnect ? 'text-emerald-700 dark:text-emerald-400' : 'text-[#5F677A] dark:text-[#71717A]'}>
+                          {oauthState.hasStoredConnection && !oauthState.needsReconnect ? 'Server Vault' : 'None'}
                         </strong>{' '}
                         · Countdown: <strong className="text-amber-700 dark:text-amber-400">{timeRemaining}</strong>
                       </span>

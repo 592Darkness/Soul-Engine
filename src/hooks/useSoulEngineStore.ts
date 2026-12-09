@@ -953,7 +953,7 @@ export function useSoulEngineStore(
       dirtyTrackerRef.current.markMessageDirty(newId, greetingMsg[0].id);
     }
     dirtyTrackerRef.current.markSettingsDirty();
-    scheduleDebouncedCloudSync();
+    flushDirtyCloudSync();
 
     if (hasLegacyBase64Portrait(savedSoul)) {
       scheduleLegacyPortraitScrubSweep([savedSoul]);

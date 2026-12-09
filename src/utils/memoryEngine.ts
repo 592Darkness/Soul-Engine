@@ -17,6 +17,10 @@ import {
   buildVoiceNotePromptDirective,
   normalizeVoiceNoteFrequency,
 } from './voiceNoteTriggers';
+import {
+  UNTRUSTED_DATA_SYSTEM_RULE,
+  wrapUntrustedExternalData,
+} from './promptSanitizer';
 
 export function getActiveMessageText(message: ChatMessage): string {
   if (!message.variants.length) return '';
@@ -406,13 +410,16 @@ export function buildTimeAwarenessContext(params: {
     }
   }
 
-  const upcomingEventsText = todayOrTomorrow.length
+  const rawUpcomingEventsText = todayOrTomorrow.length
     ? todayOrTomorrow
         .map(
           (ev) =>
             `- ${formatScheduleDateTime(ev.dateTimeISO, nowParts.dateKey, tomorrowParts.dateKey, timeZone)}: ${ev.title}${ev.notes ? ` (${ev.notes})` : ''}`
         )
         .join('\n')
+    : '';
+  const upcomingEventsText = rawUpcomingEventsText
+    ? wrapUntrustedExternalData('google_calendar_schedule', rawUpcomingEventsText)
     : 'No active upcoming events scheduled for today or tomorrow.';
 
   const allowTasks = !params.permissions || params.permissions.tasks !== 'off';
@@ -420,7 +427,7 @@ export function buildTimeAwarenessContext(params: {
     allowTasks && params.workspaceSnapshot?.tasks?.items
       ? params.workspaceSnapshot.tasks.items.filter((t) => t.status !== 'completed').slice(0, 8)
       : [];
-  const openTasksText = openTasks.length
+  const rawOpenTasksText = openTasks.length
     ? openTasks
         .map((t) => {
           const dueLabel = t.due
@@ -429,6 +436,9 @@ export function buildTimeAwarenessContext(params: {
           return `- ${t.title}${dueLabel}${t.notes ? ` — ${t.notes.slice(0, 80)}` : ''}`;
         })
         .join('\n')
+    : '';
+  const openTasksText = rawOpenTasksText
+    ? wrapUntrustedExternalData('google_tasks', rawOpenTasksText)
     : '';
 
   const replySilenceLine =
@@ -457,7 +467,10 @@ export function buildTimeAwarenessContext(params: {
     liveLines.push('[OPEN GOOGLE TASKS]', openTasksText);
   }
   if (params.unreadGmailSnapshot?.trim()) {
-    liveLines.push('[USER\'S UNREAD GMAIL SNAPSHOT]', params.unreadGmailSnapshot.trim());
+    liveLines.push(
+      '[USER\'S UNREAD GMAIL SNAPSHOT]',
+      wrapUntrustedExternalData('gmail_unread', params.unreadGmailSnapshot.trim())
+    );
   }
   const liveTemporalBlock = liveLines.join('\n');
 
@@ -653,10 +666,14 @@ export function buildSoulSystemInstruction(params: {
   const lockedTraits = soul.traits.filter((t) => t.locked).map((t) => t.label);
   const flexibleTraits = soul.traits.filter((t) => !t.locked).map((t) => t.label);
 
-  const lines: string[] = [];
+  const lines: string[] = [UNTRUSTED_DATA_SYSTEM_RULE];
 
   if (soul.systemPromptOverride.trim()) {
-    lines.push(soul.systemPromptOverride.trim());
+    lines.push(
+      soul.isImportedCard
+        ? wrapUntrustedExternalData('imported_card_system_prompt', soul.systemPromptOverride.trim())
+        : soul.systemPromptOverride.trim()
+    );
   }
 
   lines.push(
@@ -670,7 +687,12 @@ export function buildSoulSystemInstruction(params: {
   );
 
   if (soul.backstory.trim()) {
-    lines.push(`\n[Backstory]\n${soul.backstory.trim()}`);
+    lines.push(
+      `\n[Backstory]\n${wrapUntrustedExternalData(
+        soul.isImportedCard ? 'imported_card_backstory' : 'soul_backstory',
+        soul.backstory.trim()
+      )}`
+    );
   }
 
   const rootsLines = [
@@ -715,15 +737,29 @@ export function buildSoulSystemInstruction(params: {
   }
 
   if (soul.keyMemories.trim()) {
-    lines.push(`\n[Key Core Memories]\n${soul.keyMemories.trim()}`);
+    lines.push(
+      `\n[Key Core Memories]\n${wrapUntrustedExternalData(
+        soul.isImportedCard ? 'imported_card_key_memories' : 'soul_key_memories',
+        soul.keyMemories.trim()
+      )}`
+    );
   }
 
   if (soul.learnedContext.trim()) {
-    lines.push(`\n[Learned Context]\n${soul.learnedContext.trim()}`);
+    lines.push(
+      `\n[Learned Context]\n${wrapUntrustedExternalData(
+        soul.isImportedCard ? 'imported_card_scenario' : 'soul_learned_context',
+        soul.learnedContext.trim()
+      )}`
+    );
   }
 
   lines.push(
-    `\n[LIVING TRACKER & SHARED NOTES]\n${soul.sharedNotes.trim() || 'No active tracker notes yet.'}`
+    `\n[LIVING TRACKER & SHARED NOTES]\n${
+      soul.sharedNotes.trim()
+        ? wrapUntrustedExternalData('shared_notes_tracker', soul.sharedNotes.trim())
+        : 'No active tracker notes yet.'
+    }`
   );
 
   const mindMapBlock = formatMindMapPromptBlock(soul.mindMap);
@@ -757,7 +793,10 @@ export function buildSoulSystemInstruction(params: {
 
   if (cappedJournals.length > 0) {
     lines.push(
-      `\n[Triggered Journals & Lore]\n${cappedJournals.map((j) => `- ${j.title}: ${j.content}`).join('\n')}`
+      `\n[Triggered Journals & Lore]\n${wrapUntrustedExternalData(
+        soul.isImportedCard ? 'imported_character_book' : 'journals_lore',
+        cappedJournals.map((j) => `- ${j.title}: ${j.content}`).join('\n')
+      )}`
     );
   }
 
@@ -787,17 +826,33 @@ export function buildSoulSystemInstruction(params: {
   }
 
   if (soul.responseDirective.trim()) {
-    lines.push(`\n[Response Directive]\n${soul.responseDirective.trim()}`);
+    lines.push(
+      `\n[Response Directive]\n${
+        soul.isImportedCard
+          ? wrapUntrustedExternalData('imported_card_directive', soul.responseDirective.trim())
+          : soul.responseDirective.trim()
+      }`
+    );
   }
 
   if (soul.authorsNote.trim() || oocDirective?.trim()) {
+    const authorsPart = soul.authorsNote.trim()
+      ? soul.isImportedCard
+        ? wrapUntrustedExternalData('imported_card_creator_notes', soul.authorsNote.trim())
+        : soul.authorsNote.trim()
+      : '';
     lines.push(
-      `\n[Author's Note / Live OOC Direction — High Priority]\n${[soul.authorsNote.trim(), oocDirective?.trim()].filter(Boolean).join('\n')}`
+      `\n[Author's Note / Live OOC Direction — High Priority]\n${[authorsPart, oocDirective?.trim()].filter(Boolean).join('\n')}`
     );
   }
 
   if (soul.exampleMessage.trim()) {
-    lines.push(`\n[Example Texting Cadence]\n${soul.exampleMessage.trim()}`);
+    lines.push(
+      `\n[Example Texting Cadence]\n${wrapUntrustedExternalData(
+        soul.isImportedCard ? 'imported_card_example' : 'soul_example_message',
+        soul.exampleMessage.trim()
+      )}`
+    );
   }
 
   const voiceNoteDirective = buildVoiceNotePromptDirective({

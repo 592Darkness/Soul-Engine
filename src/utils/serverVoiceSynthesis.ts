@@ -163,12 +163,16 @@ export async function uploadVoiceNoteWavToSupabaseStorage(params: {
   supabaseAdmin: SupabaseClient;
   wavBuffer: Buffer;
   soulId: string;
+  userId?: string;
   fileKey?: string;
 }): Promise<string | null> {
   try {
+    const safeUser = params.userId ? params.userId.replace(/[^a-zA-Z0-9._-]/g, '') : '';
     const safeSoul = params.soulId.replace(/[^a-zA-Z0-9._-]/g, '') || 'soul';
     const safeKey = (params.fileKey || String(Date.now())).replace(/[^a-zA-Z0-9._-]/g, '');
-    const storagePath = `voice-notes/${safeSoul}/${safeKey}.wav`;
+    const storagePath = safeUser
+      ? `${safeUser}/voice-notes/${safeSoul}/${safeKey}.wav`
+      : `voice-notes/${safeSoul}/${safeKey}.wav`;
 
     const { error } = await params.supabaseAdmin.storage
       .from(SOUL_ASSETS_BUCKET)

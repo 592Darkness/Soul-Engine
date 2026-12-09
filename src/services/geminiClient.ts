@@ -69,12 +69,23 @@ async function fetchJsonWithRetry<T>(
   options?: {
     signal?: AbortSignal;
     onRetryStatus?: (status: RetryStatusInfo | null) => void;
+    accessToken?: string;
   }
 ): Promise<T> {
   return withAutoRetry(
     async () => {
+      const headers = new Headers(init.headers || {});
+      if (url.startsWith('/api/') && !headers.has('Authorization')) {
+        const token = options?.accessToken || (await getSupabaseAccessToken());
+        if (!token) {
+          throw new FatalApiError('Please sign in to your Soul Engine account first.', 401);
+        }
+        headers.set('Authorization', `Bearer ${token}`);
+      }
+
       const res = await fetch(url, {
         ...init,
+        headers,
         signal: options?.signal,
       });
 
@@ -155,10 +166,13 @@ export async function streamSoulReply(params: {
       }
 
       const accessToken = await getSupabaseAccessToken();
-      const endpoint = accessToken ? '/api/ai/chat' : '/api/chat/stream';
+      if (!accessToken) {
+        throw new FatalApiError('Please sign in to your Soul Engine account first.', 401);
+      }
+      const endpoint = '/api/ai/chat';
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
-        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        Authorization: `Bearer ${accessToken}`,
       };
 
       const response = await fetch(endpoint, {
@@ -420,19 +434,22 @@ export async function extractPostTurnTracking(params: {
 }): Promise<PostTurnExtractionResult> {
   const { signal, ...body } = params;
   const accessToken = await getSupabaseAccessToken();
-  const endpoint = accessToken ? '/api/ai/extract' : '/api/memory/post-turn-extract';
+  if (!accessToken) {
+    throw new FatalApiError('Please sign in to your Soul Engine account first.', 401);
+  }
+  const endpoint = '/api/ai/extract';
   const res = await fetchJsonWithRetry<Partial<PostTurnExtractionResult>>(
     endpoint,
     {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        Authorization: `Bearer ${accessToken}`,
       },
       body: JSON.stringify(body),
     },
     'Post-turn tracking failed.',
-    { signal }
+    { signal, accessToken }
   );
   return {
     newMemories: Array.isArray(res.newMemories) ? res.newMemories : [],
@@ -562,7 +579,10 @@ export async function synthesizeVoiceNote(params: {
 }): Promise<SynthesizeVoiceNoteResult> {
   const { signal, ...body } = params;
   const accessToken = await getSupabaseAccessToken();
-  const endpoint = accessToken ? '/api/ai/tts' : '/api/tts';
+  if (!accessToken) {
+    throw new FatalApiError('Please sign in to your Soul Engine account first.', 401);
+  }
+  const endpoint = '/api/ai/tts';
   const data = await fetchJsonWithRetry<{
     audioUrl?: string;
     mimeType?: string;
@@ -577,12 +597,12 @@ export async function synthesizeVoiceNote(params: {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        Authorization: `Bearer ${accessToken}`,
       },
       body: JSON.stringify(body),
     },
     'Voice note generation failed.',
-    { signal }
+    { signal, accessToken }
   );
   const mime = data.mimeType || 'audio/wav';
   const durationSec =
@@ -828,10 +848,15 @@ export async function fetchCommunitySouls(q = '', category = 'All'): Promise<Com
       // Fall back cleanly if table hasn't been created yet or offline
     }
   }
+  const accessToken = await getSupabaseAccessToken();
+  if (!accessToken) return [];
   const params = new URLSearchParams();
   if (q) params.set('q', q);
   if (category && category !== 'All') params.set('category', category);
-  const res = await fetch(`/api/community/souls?${params.toString()}`);
+  const res = await fetch(`/api/community/souls?${params.toString()}`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!res.ok) return [];
   const data = await res.json();
   return data.items || [];
 }
@@ -854,9 +879,16 @@ export async function publishSoulToCommunity(
       }
     }
   }
+  const accessToken = await getSupabaseAccessToken();
+  if (!accessToken) {
+    throw new FatalApiError('Please sign in to publish a Soul.', 401);
+  }
   const res = await fetch('/api/community/souls', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
     body: JSON.stringify({ author, soul }),
   });
   const data = await res.json();
@@ -888,9 +920,16 @@ export async function createInviteRoom(
   title: string,
   hostName: string
 ): Promise<{ code: string; title: string }> {
+  const accessToken = await getSupabaseAccessToken();
+  if (!accessToken) {
+    throw new FatalApiError('Please sign in to create an invite room.', 401);
+  }
   const res = await fetch('/api/rooms', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
     body: JSON.stringify({ title, hostName }),
   });
   const data = await res.json();
@@ -905,9 +944,16 @@ export async function fetchUrlPreview(url: string): Promise<{
   image?: string;
   siteName?: string;
 }> {
+  const accessToken = await getSupabaseAccessToken();
+  if (!accessToken) {
+    throw new FatalApiError('Please sign in to preview URLs.', 401);
+  }
   const res = await fetch('/api/url/preview', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+    },
     body: JSON.stringify({ url }),
   });
   return res.json();

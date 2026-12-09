@@ -285,26 +285,13 @@ export async function compressPortraitForLocalStorage(
   };
 }
 
-function isStoragePolicyOrRlsError(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const rec = err as Record<string, unknown>;
-  const msg = String(rec.message || '');
-  const status = Number(rec.statusCode ?? rec.status ?? 0);
-  return (
-    status === 403 ||
-    rec.code === '42501' ||
-    /row-level security|unauthorized|permission|policy/i.test(msg)
-  );
-}
-
 function sanitizePathSegment(value: string, fallback: string): string {
   const clean = value.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
   return clean || fallback;
 }
 
-async function uploadBlobToSoulAssetsWithRlsFallback(
-  primaryPath: string,
-  userScopedPath: string,
+async function uploadBlobToUserSoulAssets(
+  relativePath: string,
   blob: Blob,
   contentType: string
 ): Promise<string | null> {
@@ -314,20 +301,12 @@ async function uploadBlobToSoulAssetsWithRlsFallback(
   const uid = data?.user?.id;
   if (!uid) return null;
 
-  try {
-    return await uploadSoulAssetAtPath(client, primaryPath, blob, {
-      contentType,
-      cacheControl: '31536000',
-    });
-  } catch (err) {
-    if (isStoragePolicyOrRlsError(err) && userScopedPath !== primaryPath) {
-      return await uploadSoulAssetAtPath(client, `${uid}/${userScopedPath}`, blob, {
-        contentType,
-        cacheControl: '31536000',
-      });
-    }
-    throw err;
-  }
+  const cleanRel = relativePath.replace(/^\/+/, '');
+  const userScopedPath = cleanRel.startsWith(`${uid}/`) ? cleanRel : `${uid}/${cleanRel}`;
+  return await uploadSoulAssetAtPath(client, userScopedPath, blob, {
+    contentType,
+    cacheControl: '31536000',
+  });
 }
 
 /**
@@ -351,8 +330,7 @@ export async function uploadOrCompressPortrait(
   const relativePath = `portraits/${safeSoulId}_${Date.now()}.${compressed.ext}`;
 
   try {
-    const publicUrl = await uploadBlobToSoulAssetsWithRlsFallback(
-      relativePath,
+    const publicUrl = await uploadBlobToUserSoulAssets(
       relativePath,
       compressed.blob,
       compressed.mimeType
@@ -402,8 +380,7 @@ export async function uploadVoiceNoteToStorage(
   const relativePath = `voice-notes/${safeSoulId}/${safeMsgId}.wav`;
 
   try {
-    const publicUrl = await uploadBlobToSoulAssetsWithRlsFallback(
-      relativePath,
+    const publicUrl = await uploadBlobToUserSoulAssets(
       relativePath,
       blob,
       blob.type || 'audio/wav'
@@ -456,8 +433,7 @@ export async function scrubLegacyBase64Portrait(
   const compressed = await compressPortraitToBlob(legacySource);
   const safeSoulId = sanitizePathSegment(soul.id, 'soul');
   const relativePath = `portraits/${safeSoulId}_${Date.now()}.${compressed.ext}`;
-  const publicUrl = await uploadBlobToSoulAssetsWithRlsFallback(
-    relativePath,
+  const publicUrl = await uploadBlobToUserSoulAssets(
     relativePath,
     compressed.blob,
     compressed.mimeType

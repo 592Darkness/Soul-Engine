@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Check, Copy, Link2, Send, Sparkles, Users, X } from 'lucide-react';
 import type { Soul } from '../types/soul';
 import { createInviteRoom } from '../services/geminiClient';
+import { getSupabaseClient } from '../services/supabaseClient';
 
 interface RoomParticipant {
   clientId: string;
@@ -77,8 +78,19 @@ export function InviteRoomView({
     const ws = new WebSocket(`${proto}//${window.location.host}/ws/rooms`);
     wsRef.current = ws;
 
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'join', code: clean, name: userName || 'Guest' }));
+    ws.onopen = async () => {
+      const supabase = getSupabaseClient();
+      const { data } = (await supabase?.auth.getSession()) || { data: { session: null } };
+      const authToken = data?.session?.access_token;
+      if (ws.readyState !== WebSocket.OPEN) return;
+      ws.send(
+        JSON.stringify({
+          type: 'join',
+          ...(authToken ? { authToken } : {}),
+          code: clean,
+          name: userName || 'Guest',
+        })
+      );
     };
 
     ws.onmessage = (ev) => {

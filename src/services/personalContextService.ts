@@ -1,6 +1,17 @@
+import { getSupabaseClient } from './supabaseClient';
 import type { LocalNoteFile, ParsedIcsEvent } from '../types/soul';
 import { addDiagnosticLog } from '../utils/googleOAuthManager';
 import { parseIcsEvents } from '../utils/icsParser';
+
+async function getRequiredAccessToken(): Promise<string> {
+  const supabase = getSupabaseClient();
+  const { data } = (await supabase?.auth.getSession()) || { data: { session: null } };
+  const token = data?.session?.access_token;
+  if (!token) {
+    throw new Error('Sign in to your Soul Engine account first to sync external connectors.');
+  }
+  return token;
+}
 
 // ============================================================================
 // 1. External .ics Calendar URL (via backend /api/ics-proxy + RFC 5545 parser)
@@ -19,7 +30,10 @@ export async function fetchIcsCalendar(url: string): Promise<{
     message: `Fetching external .ics feed via /api/ics-proxy: ${cleanUrl}`,
   });
 
-  const resp = await fetch(`/api/ics-proxy?url=${encodeURIComponent(cleanUrl)}`);
+  const jwt = await getRequiredAccessToken();
+  const resp = await fetch(`/api/ics-proxy?url=${encodeURIComponent(cleanUrl)}`, {
+    headers: { Authorization: `Bearer ${jwt}` },
+  });
   const payload = (await resp.json().catch(() => ({}))) as {
     icsText?: string;
     error?: string;
@@ -220,9 +234,13 @@ export async function fetchCustomWebhook(
     message: `Calling custom webhook endpoint via /api/webhook-proxy: ${cleanUrl}`,
   });
 
+  const jwt = await getRequiredAccessToken();
   const resp = await fetch('/api/webhook-proxy', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${jwt}`,
+    },
     body: JSON.stringify({
       url: cleanUrl,
       method: 'GET',

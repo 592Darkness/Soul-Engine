@@ -427,6 +427,7 @@ export function parseImportedCard(rawJson: string): ParsedImportedCardPayload {
           : true,
     },
     permissions: normalizePermissions(pick('permissions')),
+    isImportedCard: true,
   };
 
   const rawJournals = Array.isArray(data.journals)

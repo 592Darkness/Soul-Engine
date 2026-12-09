@@ -12,10 +12,6 @@ const CALENDAR_READ_SCOPE = 'https://www.googleapis.com/auth/calendar.readonly';
 const CALENDAR_WRITE_SCOPE = 'https://www.googleapis.com/auth/calendar.events';
 
 export function getCalendarAccessToken(): string | null {
-  const gisState = getGoogleOAuthState();
-  if (gisState.accessToken && (!gisState.expiresAt || gisState.expiresAt > Date.now())) {
-    return gisState.accessToken;
-  }
   return null;
 }
 

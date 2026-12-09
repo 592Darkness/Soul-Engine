@@ -1,4 +1,9 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { sanitizeOutgoingHeaders } from './ssrfGuard';
+import {
+  sanitizeErrorMessage,
+  validateGoogleWorkspaceProxyUrl,
+} from './serverSecurity';
 
 export const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 export const TOKEN_REFRESH_BUFFER_MS = 60_000;
@@ -524,3 +529,176 @@ export async function getOrRefreshWorkspaceTokenForUser(
     inFlightUserRefreshes.delete(params.userId);
   }
 }
+
+export function stripWorkspaceSecretsFromClientResponse(
+  body: Record<string, unknown>
+): Record<string, unknown> {
+  const sanitized = { ...body };
+  delete sanitized.access_token;
+  delete sanitized.refresh_token;
+  if (typeof sanitized.error === 'string') {
+    sanitized.error = sanitizeErrorMessage(sanitized.error);
+  }
+  return sanitized;
+}
+
+export async function revokeWorkspaceTokensForUser(
+  deps: WorkspaceServerDeps,
+  userId: string
+): Promise<{ disconnected: boolean; error?: string }> {
+  const fetchFn = deps.fetchImpl || fetch;
+
+  const { data: rowData } = await deps.supabaseAdmin
+    .from('google_workspace_tokens')
+    .select('refresh_token, access_token')
+    .eq('user_id', userId)
+    .maybeSingle();
+
+  const row = rowData as Pick<GoogleWorkspaceTokenRow, 'refresh_token' | 'access_token'> | null;
+  const tokenToRevoke = row?.refresh_token || row?.access_token;
+
+  if (tokenToRevoke) {
+    try {
+      await fetchFn('https://oauth2.googleapis.com/revoke', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ token: tokenToRevoke }).toString(),
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch {
+      // Best-effort upstream revocation; still delete local row
+    }
+  }
+
+  const { error } = await deps.supabaseAdmin
+    .from('google_workspace_tokens')
+    .delete()
+    .eq('user_id', userId);
+
+  if (error) {
+    return {
+      disconnected: false,
+      error: sanitizeErrorMessage(error.message, 'Failed to disconnect Workspace tokens.'),
+    };
+  }
+
+  return { disconnected: true };
+}
+
+export async function proxyWorkspaceApiForUser(
+  deps: WorkspaceServerDeps,
+  params: {
+    userId: string;
+    url: string;
+    method?: string;
+    headers?: Record<string, string>;
+    body?: unknown;
+  }
+): Promise<WorkspaceRouteResult> {
+  const urlCheck = validateGoogleWorkspaceProxyUrl(params.url);
+  if (!urlCheck.valid) {
+    return { status: 400, body: { error: urlCheck.error } };
+  }
+
+  const allowedMethods = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
+  const normalizedMethod = String(params.method || 'GET').trim().toUpperCase();
+  if (!allowedMethods.has(normalizedMethod)) {
+    return { status: 400, body: { error: `Unsupported HTTP method: ${normalizedMethod}` } };
+  }
+
+  let cleanHeaders: Record<string, string>;
+  try {
+    cleanHeaders = sanitizeOutgoingHeaders(params.headers || {});
+  } catch (err) {
+    return { status: 400, body: { error: sanitizeErrorMessage(err, 'Invalid request headers.') } };
+  }
+  delete cleanHeaders.Authorization;
+  delete cleanHeaders.authorization;
+
+  const fetchFn = deps.fetchImpl || fetch;
+
+  const performUpstreamCall = async (accessToken: string) => {
+    const requestInit: RequestInit = {
+      method: normalizedMethod,
+      headers: {
+        ...cleanHeaders,
+        Authorization: `Bearer ${accessToken}`,
+        Accept: cleanHeaders.Accept || 'application/json',
+      },
+      signal: AbortSignal.timeout(15000),
+    };
+
+    if (params.body !== undefined && ['POST', 'PUT', 'PATCH'].includes(normalizedMethod)) {
+      if (typeof params.body === 'string') {
+        requestInit.body = params.body;
+      } else {
+        requestInit.body = JSON.stringify(params.body);
+        if (!cleanHeaders['Content-Type'] && !cleanHeaders['content-type']) {
+          (requestInit.headers as Record<string, string>)['Content-Type'] = 'application/json';
+        }
+      }
+    }
+
+    return fetchFn(urlCheck.url.toString(), requestInit);
+  };
+
+  let tokenRes = await getOrRefreshWorkspaceTokenForUser(deps, {
+    userId: params.userId,
+    forceRefresh: false,
+  });
+  if (tokenRes.status !== 200 || typeof tokenRes.body.access_token !== 'string') {
+    return {
+      status: tokenRes.status,
+      body: stripWorkspaceSecretsFromClientResponse(tokenRes.body),
+    };
+  }
+
+  let upstreamResp: Response;
+  try {
+    upstreamResp = await performUpstreamCall(tokenRes.body.access_token);
+  } catch (err) {
+    return {
+      status: 502,
+      body: { error: sanitizeErrorMessage(err, 'Failed to contact Google Workspace API.') },
+    };
+  }
+
+  if (upstreamResp.status === 401) {
+    tokenRes = await getOrRefreshWorkspaceTokenForUser(deps, {
+      userId: params.userId,
+      forceRefresh: true,
+    });
+    if (tokenRes.status !== 200 || typeof tokenRes.body.access_token !== 'string') {
+      return {
+        status: tokenRes.status,
+        body: stripWorkspaceSecretsFromClientResponse(tokenRes.body),
+      };
+    }
+    try {
+      upstreamResp = await performUpstreamCall(tokenRes.body.access_token);
+    } catch (err) {
+      return {
+        status: 502,
+        body: { error: sanitizeErrorMessage(err, 'Failed to contact Google Workspace API.') },
+      };
+    }
+  }
+
+  const contentType = upstreamResp.headers.get('content-type') || '';
+  let data: unknown = null;
+  if (contentType.includes('application/json')) {
+    data = await upstreamResp.json().catch(() => null);
+  } else {
+    data = (await upstreamResp.text().catch(() => '')).slice(0, 200000);
+  }
+
+  return {
+    status: upstreamResp.status,
+    body: {
+      status: upstreamResp.status,
+      ok: upstreamResp.ok,
+      data,
+    },
+  };
+}
+
