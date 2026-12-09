@@ -313,6 +313,8 @@ create table if not exists public.messages (
   role text not null check (role in ('user', 'soul')),
   content text not null default '',
   voice_note jsonb,
+  audio_url text,
+  audio_duration double precision,
   data jsonb not null default '{}'::jsonb,
   created_at timestamptz not null default now(),
   primary key (user_id, id),
@@ -324,6 +326,12 @@ create table if not exists public.messages (
 
 alter table public.messages
   add column if not exists voice_note jsonb;
+
+alter table public.messages
+  add column if not exists audio_url text;
+
+alter table public.messages
+  add column if not exists audio_duration double precision;
 
 create index if not exists messages_user_soul_created_idx
   on public.messages (user_id, soul_id, created_at asc);
@@ -511,6 +519,7 @@ create table if not exists public.diaries (
   user_id uuid not null references auth.users(id) on delete cascade,
   soul_id text not null,
   date_str text not null,
+  date_key text,
   title text not null,
   entry text not null default '',
   mood text not null default '',
@@ -523,11 +532,18 @@ create table if not exists public.diaries (
     on delete cascade
 );
 
+alter table public.diaries
+  add column if not exists date_key text;
+
 create index if not exists diaries_user_soul_created_idx
   on public.diaries (user_id, soul_id, created_at desc);
 
 create index if not exists diaries_soul_id_idx
   on public.diaries (soul_id);
+
+create unique index if not exists diaries_user_soul_date_key_uniq
+  on public.diaries (user_id, soul_id, date_key)
+  where date_key is not null;
 
 alter table public.diaries enable row level security;
 

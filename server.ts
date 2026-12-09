@@ -47,10 +47,19 @@ import {
   verifySupabaseUserJwt,
 } from './src/utils/googleWorkspaceServer';
 import { startAutonomousHeartbeatLoop } from './src/utils/autonomousHeartbeat';
+import { isRateLimitOrQuotaError } from './src/utils/ttsModelFallback';
 import {
-  executeLockedVoiceTtsWithFallback,
-  isRateLimitOrQuotaError,
-} from './src/utils/ttsModelFallback';
+  getOrRunTurnExtraction,
+  persistPostTurnExtractionToSupabase,
+  runPostTurnExtractionModel,
+  triggerServerAsyncPostTurnExtraction,
+  type PostTurnExtractionPayload,
+} from './src/utils/serverPostTurnExtractor';
+import {
+  synthesizeLockedVoiceWav,
+  uploadVoiceNoteWavToSupabaseStorage,
+} from './src/utils/serverVoiceSynthesis';
+import { startWorkspacePollerLoop } from './src/utils/workspacePoller';
 
 dotenv.config();
 
@@ -64,61 +73,6 @@ const PORT = IS_PRODUCTION ? Number(process.env.PORT || 3000) : 3000;
 const DEFAULT_CHAT_MODEL = DEFAULT_TEXT_MODEL;
 const ALLOWED_CHAT_MODELS = new Set<string>(TEXT_GENERATION_MODELS.map((m) => m.id));
 const VALID_VOICES = ALL_VOICE_IDS;
-
-function ensureWavBuffer(
-  base64Data: string,
-  sampleRate = 24000
-): { buffer: Buffer; rawPcmBase64: string; mimeType: string } {
-  const rawBuf = Buffer.from(base64Data, 'base64');
-  if (rawBuf.length >= 44 && rawBuf.subarray(0, 4).toString('ascii') === 'RIFF') {
-    const pcmBuf = rawBuf.subarray(44);
-    return {
-      buffer: rawBuf,
-      rawPcmBase64: pcmBuf.toString('base64'),
-      mimeType: 'audio/wav',
-    };
-  }
-  const header = Buffer.alloc(44);
-  const dataLen = rawBuf.length;
-  header.write('RIFF', 0);
-  header.writeUInt32LE(36 + dataLen, 4);
-  header.write('WAVE', 8);
-  header.write('fmt ', 12);
-  header.writeUInt32LE(16, 16);
-  header.writeUInt16LE(1, 20); // PCM format
-  header.writeUInt16LE(1, 22); // mono
-  header.writeUInt32LE(sampleRate, 24); // 24kHz
-  header.writeUInt32LE(sampleRate * 2, 28); // byte rate
-  header.writeUInt16LE(2, 32); // block align
-  header.writeUInt16LE(16, 34); // 16-bit
-  header.write('data', 36);
-  header.writeUInt32LE(dataLen, 40);
-
-  return {
-    buffer: Buffer.concat([header, rawBuf]),
-    rawPcmBase64: base64Data,
-    mimeType: 'audio/wav',
-  };
-}
-
-function buildTtsStylePrompt(params: {
-  voiceStyle?: string;
-  vocalDelivery?: string;
-  clonedVoiceProfile?: string;
-  voiceLanguage?: string;
-}): string {
-  const parts = [
-    params.vocalDelivery?.trim(),
-    params.voiceStyle?.trim(),
-    params.clonedVoiceProfile?.trim(),
-    params.voiceLanguage && params.voiceLanguage !== 'en-US'
-      ? `Spoken language: ${params.voiceLanguage}`
-      : '',
-  ].filter(Boolean);
-  // Deduplicate identical strings (e.g. when vocalDelivery === voiceStyle)
-  const unique = Array.from(new Set(parts));
-  return unique.join('. ');
-}
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
@@ -159,12 +113,44 @@ function resolveThinkingLevel(
   model: string,
   requested?: string
 ): ThinkingLevel | undefined {
-  if (model === 'gemini-3.1-flash-lite') {
+  if (model.startsWith('gemma-')) {
+    return undefined;
+  }
+  if (model === 'gemini-3.1-flash-lite' || model === 'gemini-3.5-flash-lite') {
     return ThinkingLevel.MINIMAL;
   }
   if (requested === 'HIGH') return ThinkingLevel.HIGH;
   if (requested === 'MEDIUM') return ThinkingLevel.MEDIUM;
   return ThinkingLevel.LOW;
+}
+
+async function requireAuthenticatedSupabaseUser(
+  req: express.Request,
+  res: express.Response
+): Promise<{ userId: string; email?: string; supabaseAdmin: NonNullable<ReturnType<typeof getSupabaseAdminClient>> } | null> {
+  const jwt = extractBearerJwt(req.headers.authorization);
+  if (!jwt) {
+    res.status(401).json({ error: 'Missing Supabase Authorization Bearer token.' });
+    return null;
+  }
+
+  const supabaseAdmin = getSupabaseAdminClient();
+  if (!supabaseAdmin) {
+    res.status(503).json({ error: 'Server Supabase admin client is not configured.' });
+    return null;
+  }
+
+  const verified = await verifySupabaseUserJwt(supabaseAdmin, jwt);
+  if (!verified) {
+    res.status(401).json({ error: 'Invalid or expired Supabase user session.' });
+    return null;
+  }
+
+  return {
+    userId: verified.userId,
+    email: verified.email,
+    supabaseAdmin,
+  };
 }
 
 // ============================================================================
@@ -285,11 +271,57 @@ function extractResponseText(response: {
     .join('');
 }
 
-// 1. Streaming Chat (supports Multimodal Image Vision + Google Search + URL Context + Resilient Retry)
-app.post('/api/chat/stream', async (req, res) => {
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
+interface ChatRequestBody {
+  model?: string;
+  chatModel?: string;
+  visionModel?: string;
+  thinkingMode?: string;
+  systemInstruction?: string;
+  contents?: Array<{
+    role: 'user' | 'model';
+    parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
+  }>;
+  webSearchEnabled?: boolean;
+  hasUrls?: boolean;
+  stream?: boolean;
+  soulId?: string;
+  soulName?: string;
+  userName?: string;
+  userMessage?: string;
+  replyMessageId?: string;
+  timeZone?: string;
+  skipExtraction?: boolean;
+}
+
+function hasMultimodalImageParts(contents: ChatRequestBody['contents']): boolean {
+  if (!Array.isArray(contents)) return false;
+  return contents.some(
+    (turn) =>
+      Array.isArray(turn?.parts) &&
+      turn.parts.some(
+        (p) =>
+          Boolean(p?.inlineData?.data) &&
+          String(p?.inlineData?.mimeType || '').toLowerCase().startsWith('image/')
+      )
+  );
+}
+
+async function handleChatProxyRequest(
+  req: express.Request,
+  res: express.Response,
+  authenticatedUser?: {
+    userId: string;
+    supabaseAdmin: NonNullable<ReturnType<typeof getSupabaseAdminClient>>;
+  } | null
+) {
+  const body = (req.body || {}) as ChatRequestBody;
+  const wantsStream = body.stream !== false;
+
+  if (wantsStream) {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+  }
 
   const abortController = new AbortController();
   let clientClosed = false;
@@ -301,7 +333,7 @@ app.post('/api/chat/stream', async (req, res) => {
   });
 
   const sendEvent = (payload: Record<string, unknown>) => {
-    if (!clientClosed && !res.writableEnded) {
+    if (wantsStream && !clientClosed && !res.writableEnded) {
       res.write(`data: ${JSON.stringify(payload)}\n\n`);
     }
   };
@@ -309,34 +341,55 @@ app.post('/api/chat/stream', async (req, res) => {
   try {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
-      sendEvent({
-        error:
-          'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets to chat with Souls.',
-      });
-      res.end();
+      if (wantsStream) {
+        sendEvent({
+          error:
+            'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets to chat with Souls.',
+        });
+        res.end();
+      } else {
+        res.status(500).json({
+          error:
+            'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets to chat with Souls.',
+        });
+      }
       return;
     }
 
-    const { model: reqModel, thinkingMode, systemInstruction, contents, webSearchEnabled, hasUrls } =
-      req.body as {
-        model?: string;
-        thinkingMode?: string;
-        systemInstruction?: string;
-        contents?: Array<{
-          role: 'user' | 'model';
-          parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
-        }>;
-        webSearchEnabled?: boolean;
-        hasUrls?: boolean;
-      };
+    const {
+      model: reqModel,
+      chatModel: reqChatModel,
+      visionModel: reqVisionModel,
+      thinkingMode,
+      systemInstruction,
+      contents,
+      webSearchEnabled,
+      hasUrls,
+      soulId,
+      userName,
+      userMessage,
+      replyMessageId,
+      timeZone,
+      skipExtraction,
+    } = body;
 
     if (!Array.isArray(contents) || contents.length === 0) {
-      sendEvent({ error: 'Conversation contents are required.' });
-      res.end();
+      if (wantsStream) {
+        sendEvent({ error: 'Conversation contents are required.' });
+        res.end();
+      } else {
+        res.status(400).json({ error: 'Conversation contents are required.' });
+      }
       return;
     }
 
-    const model = ALLOWED_CHAT_MODELS.has(reqModel || '') ? reqModel! : DEFAULT_CHAT_MODEL;
+    const isMultimodalTurn = hasMultimodalImageParts(contents);
+    const requestedModel =
+      isMultimodalTurn && reqVisionModel && ALLOWED_CHAT_MODELS.has(reqVisionModel)
+        ? reqVisionModel
+        : reqModel || reqChatModel || '';
+    const model = ALLOWED_CHAT_MODELS.has(requestedModel) ? requestedModel : DEFAULT_CHAT_MODEL;
+
     const baseTools: Array<Record<string, Record<string, never>>> = [];
     if (hasUrls) baseTools.push({ urlContext: {} });
     const tools: Array<Record<string, Record<string, never>>> = webSearchEnabled
@@ -491,27 +544,85 @@ app.post('/api/chat/stream', async (req, res) => {
         sendEvent({ chunk: fallbackText });
         collectGroundingSources(fallbackResponse.candidates);
       } else {
-        sendEvent({
-          error: `Empty response from ${model} (finishReason=${finishReason || 'none'})`,
-        });
-        if (!res.writableEnded) res.end();
+        if (wantsStream) {
+          sendEvent({
+            error: `Empty response from ${model} (finishReason=${finishReason || 'none'})`,
+          });
+          if (!res.writableEnded) res.end();
+        } else {
+          res.status(502).json({
+            error: `Empty response from ${model} (finishReason=${finishReason || 'none'})`,
+          });
+        }
         return;
       }
     }
 
-    if (sourceMap.size > 0) {
-      sendEvent({ sources: Array.from(sourceMap.values()).slice(0, 6) });
+    const sources = Array.from(sourceMap.values()).slice(0, 6);
+    if (wantsStream) {
+      if (sources.length > 0) {
+        sendEvent({ sources });
+      }
+      sendEvent({ done: true });
+      if (!res.writableEnded) res.end();
+    } else {
+      res.json({ text: fullText, sources, modelUsed: model });
     }
 
-    sendEvent({ done: true });
-    if (!res.writableEnded) res.end();
+    // Asynchronous post-turn memory extraction + Mind Map/goal/event cleanup on the server
+    // Runs independently of mobile client connection lifecycle.
+    if (
+      authenticatedUser &&
+      !skipExtraction &&
+      soulId &&
+      fullText.trim()
+    ) {
+      const lastUserTurn = [...contents]
+        .reverse()
+        .find((c) => c.role === 'user');
+      const derivedUserMsg =
+        (typeof userMessage === 'string' && userMessage.trim()) ||
+        (lastUserTurn?.parts || [])
+          .map((p) => p.text || '')
+          .filter(Boolean)
+          .join(' ')
+          .trim();
+
+      void triggerServerAsyncPostTurnExtraction({
+        ai,
+        supabaseAdmin: authenticatedUser.supabaseAdmin,
+        userId: authenticatedUser.userId,
+        soulId,
+        replyMessageId,
+        userMessage: derivedUserMsg,
+        assistantReply: fullText.trim(),
+        userName,
+        timeZone,
+      });
+    }
   } catch (err) {
     if (!isAbortError(err) && !clientClosed) {
       const formatted = formatApiError(err);
-      sendEvent({ error: formatted.message });
+      if (wantsStream) {
+        sendEvent({ error: formatted.message });
+      } else {
+        res.status(formatted.status).json({ error: formatted.message });
+      }
     }
-    if (!res.writableEnded) res.end();
+    if (wantsStream && !res.writableEnded) res.end();
   }
+}
+
+// 1a. Authenticated Production Server Proxy for Text & Multimodal Screenshot Vision Chat
+app.post('/api/ai/chat', async (req, res) => {
+  const verified = await requireAuthenticatedSupabaseUser(req, res);
+  if (!verified) return;
+  await handleChatProxyRequest(req, res, verified);
+});
+
+// 1b. Standalone Streaming Chat fallback (when unauthenticated/local-only)
+app.post('/api/chat/stream', async (req, res) => {
+  await handleChatProxyRequest(req, res, null);
 });
 
 // 2. Multi-Tier Memory Consolidation & Cumulative 6-Layer Mind Map Synthesis
@@ -648,49 +759,19 @@ function parseLooseJsonObject(rawText: string): Record<string, unknown> {
   }
 }
 
-// 2b. Autonomous Post-Turn Living Tracker, Mind Map & Event Pruning (High-RPD Lite Model)
-app.post('/api/memory/post-turn-extract', async (req, res) => {
+// 2b. Authenticated Server Proxy for Post-Turn Memory, Mind Map & Event Pruning
+app.post('/api/ai/extract', async (req, res) => {
+  const verified = await requireAuthenticatedSupabaseUser(req, res);
+  if (!verified) return;
+
   try {
     if (!process.env.GEMINI_API_KEY) {
       res.status(500).json({ error: 'GEMINI_API_KEY is missing.' });
       return;
     }
 
-    const {
-      soulName,
-      userName,
-      userMessage,
-      assistantReply,
-      currentDateTimeISO,
-      timeZone,
-      existingMemories,
-      activeGoals,
-      openThreads,
-      learnedFacts,
-      sharedNotes,
-      activeEvents,
-    } = req.body as {
-      soulName: string;
-      userName: string;
-      userMessage: string;
-      assistantReply: string;
-      currentDateTimeISO?: string;
-      timeZone?: string;
-      existingMemories?: string[];
-      activeGoals?: string[];
-      openThreads?: string[];
-      learnedFacts?: string[];
-      sharedNotes?: string;
-      activeEvents?: Array<{
-        id: string;
-        title: string;
-        dateTimeISO: string;
-        notes?: string;
-        source?: string;
-      }>;
-    };
-
-    if (!assistantReply?.trim() && !userMessage?.trim()) {
+    const body = (req.body || {}) as PostTurnExtractionPayload & { persist?: boolean };
+    if (!body.assistantReply?.trim() && !body.userMessage?.trim()) {
       res.status(400).json({ error: 'User message or assistant reply is required.' });
       return;
     }
@@ -700,147 +781,61 @@ app.post('/api/memory/post-turn-extract', async (req, res) => {
       if (!res.writableEnded) ac.abort();
     });
 
-    const eventsList =
-      (activeEvents || [])
-        .slice(0, 15)
-        .map(
-          (ev) =>
-            `- [id=${ev.id}] (${ev.source || 'local'}) "${ev.title}" @ ${ev.dateTimeISO}${ev.notes ? ` — ${ev.notes}` : ''}`
-        )
-        .join('\n') || 'None';
+    const turnKey =
+      body.soulId && body.replyMessageId
+        ? `${verified.userId}:${body.soulId}:${body.replyMessageId}`
+        : undefined;
 
-    const promptText = `You are a quiet background memory & task lifecycle extractor for "${soulName}" chatting with "${userName || 'User'}".
-Current local reference time: ${currentDateTimeISO || new Date().toISOString()} (${timeZone || 'America/Guyana'}).
+    const { result, cached } = await getOrRunTurnExtraction({
+      turnKey,
+      ai,
+      input: body,
+      signal: ac.signal,
+    });
 
-Current Active State:
-- Active Goals: ${(activeGoals || []).join(' | ') || 'None'}
-- Open Threads: ${(openThreads || []).join(' | ') || 'None'}
-- Learned Facts: ${(learnedFacts || []).slice(0, 20).join(' | ') || 'None'}
-- Living Tracker (sharedNotes):
-${sharedNotes?.trim() || '(empty)'}
-- Active Schedule Events:
-${eventsList}
-- Existing Memories (DO NOT duplicate):
-${(existingMemories || []).slice(0, 24).map((m) => `- ${m}`).join('\n') || 'None'}
-
-Latest Exchange to Analyze:
-${userName || 'User'}: ${userMessage || '(no text)'}
-${soulName}: ${assistantReply || '(no text)'}
-
-Instructions:
-1. Extract ONLY genuinely new durable facts, preferences, commitments, reminders, or milestone episodes into newMemories (0-3 items), newGoals (0-2), newThreads (0-2), learnedFacts (0-3). Skip trivial chitchat and avoid duplicates of any existing item above.
-2. Only add newCalendarEvents (0-2) if a concrete future commitment/reminder/appointment has a clear date/time that you can resolve to an ISO 8601 timestamp relative to ${currentDateTimeISO || new Date().toISOString()} (${timeZone || 'America/Guyana'}).
-3. COMPLETION & PRUNING (Critical): Detect BOTH:
-   - Explicit confirmation ("I finished that", "done with the ceiling repair", "sent the invoice", "checked it off")
-   - Implicit contextual completion ("just got back from Zoe's event", "client loved the site we just launched", discussing a newly uploaded portrait that resolves a portrait/setup thread).
-   List finished items in completedGoals (matching Active Goals), resolvedThreads (matching Open Threads), and completedEventIds (exact event "id" from Active Schedule Events, primarily local events).
-4. LIVING TRACKER (sharedNotes): Set sharedNotesChanged=true ONLY if a new ongoing tracker/reminder should be added OR completed/done bullets/lines should be stripped from sharedNotes. When sharedNotesChanged=true, output the clean complete updatedSharedNotes keeping remaining active items intact and removing finished ones cleanly (output "" if all notes are now cleared). If nothing changed in sharedNotes, set sharedNotesChanged=false and updatedSharedNotes="".
-5. Set evolutionSummary to a brief 1-sentence log note if any item was added or pruned, else "".`;
-
-    const runWithLite = async () => {
-      const response = await withAutoRetry(
-        () =>
-          ai.models.generateContent({
-            model: DEFAULT_CHAT_MODEL,
-            contents: promptText,
-            config: {
-              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  newMemories: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        summary: { type: Type.STRING },
-                        category: { type: Type.STRING },
-                        tier: { type: Type.STRING },
-                        importance: { type: Type.INTEGER },
-                      },
-                      required: ['summary', 'category', 'tier', 'importance'],
-                    },
-                  },
-                  newGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  newThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  learnedFacts: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  newCalendarEvents: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        title: { type: Type.STRING },
-                        dateTimeISO: { type: Type.STRING },
-                        endDateTimeISO: { type: Type.STRING },
-                        notes: { type: Type.STRING },
-                      },
-                      required: ['title', 'dateTimeISO'],
-                    },
-                  },
-                  completedGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  resolvedThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  completedEventIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  sharedNotesChanged: { type: Type.BOOLEAN },
-                  updatedSharedNotes: { type: Type.STRING },
-                  evolutionSummary: { type: Type.STRING },
-                },
-                required: [
-                  'newMemories',
-                  'newGoals',
-                  'newThreads',
-                  'learnedFacts',
-                  'newCalendarEvents',
-                  'completedGoals',
-                  'resolvedThreads',
-                  'completedEventIds',
-                  'sharedNotesChanged',
-                  'updatedSharedNotes',
-                  'evolutionSummary',
-                ],
-              },
-            },
-          }),
-        { signal: ac.signal, maxRetries: 1 }
-      );
-      return parseLooseJsonObject(response.text || '{}');
-    };
-
-    const runWithGemmaFallback = async () => {
-      const response = await ai.models.generateContent({
-        model: 'gemma-4-31b',
-        contents: `${promptText}
-
-Return ONLY valid JSON with keys:
-{
-  "newMemories": [{"summary": string, "category": "fact"|"episode"|"preference"|"relationship", "tier": "medium"|"long", "importance": 1|2|3}],
-  "newGoals": string[],
-  "newThreads": string[],
-  "learnedFacts": string[],
-  "newCalendarEvents": [{"title": string, "dateTimeISO": string, "endDateTimeISO"?: string, "notes"?: string}],
-  "completedGoals": string[],
-  "resolvedThreads": string[],
-  "completedEventIds": string[],
-  "sharedNotesChanged": boolean,
-  "updatedSharedNotes": string,
-  "evolutionSummary": string
-}`,
+    if (body.persist !== false && body.soulId && !cached) {
+      void persistPostTurnExtractionToSupabase({
+        supabaseAdmin: verified.supabaseAdmin,
+        userId: verified.userId,
+        soulId: body.soulId,
+        replyMessageId: body.replyMessageId,
+        extraction: result,
       });
-      return parseLooseJsonObject(response.text || '{}');
-    };
-
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = await runWithLite();
-    } catch (liteErr) {
-      if (isRateLimitOrQuotaError(liteErr) && !ac.signal.aborted) {
-        parsed = await runWithGemmaFallback();
-      } else {
-        throw liteErr;
-      }
     }
 
-    res.json(parsed);
+    res.json(result);
+  } catch (err) {
+    const formatted = formatApiError(err);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// 2c. Standalone Post-Turn Extraction fallback (gemini-3.1-flash-lite + gemma-4-31b fallback)
+app.post('/api/memory/post-turn-extract', async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({ error: 'GEMINI_API_KEY is missing.' });
+      return;
+    }
+
+    const body = (req.body || {}) as PostTurnExtractionPayload;
+    if (!body.assistantReply?.trim() && !body.userMessage?.trim()) {
+      res.status(400).json({ error: 'User message or assistant reply is required.' });
+      return;
+    }
+
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+
+    const result = await runPostTurnExtractionModel({
+      ai,
+      input: body,
+      signal: ac.signal,
+    });
+
+    res.json(result);
   } catch (err) {
     const formatted = formatApiError(err);
     res.status(formatted.status).json({ error: formatted.message });
@@ -1099,8 +1094,14 @@ app.post('/api/soul/thought', async (req, res) => {
   }
 });
 
-// 7. TTS Unary (Single-Call Locked-Voice Voice Note Synthesis: gemini-3.8-flash-lite-tts -> gemini-2.5-flash-tts on 429)
-app.post('/api/tts', async (req, res) => {
+async function handleTtsRequest(
+  req: express.Request,
+  res: express.Response,
+  authenticatedUser?: {
+    userId: string;
+    supabaseAdmin: NonNullable<ReturnType<typeof getSupabaseAdminClient>>;
+  } | null
+) {
   try {
     if (!process.env.GEMINI_API_KEY) {
       res.status(500).json({
@@ -1117,7 +1118,11 @@ app.post('/api/tts', async (req, res) => {
       clonedVoiceProfile,
       voiceLanguage,
       model,
-    } = req.body as {
+      soulId,
+      messageId,
+      uploadToStorage,
+      format,
+    } = (req.body || {}) as {
       text?: string;
       voiceName?: string;
       voiceStyle?: string;
@@ -1126,6 +1131,10 @@ app.post('/api/tts', async (req, res) => {
       clonedVoiceProfile?: string;
       voiceLanguage?: string;
       model?: string;
+      soulId?: string;
+      messageId?: string;
+      uploadToStorage?: boolean;
+      format?: 'json' | 'audio';
     };
 
     if (!text || !text.trim()) {
@@ -1133,62 +1142,24 @@ app.post('/api/tts', async (req, res) => {
       return;
     }
 
-    const spokenText = text.replace(/\s+/g, ' ').trim().slice(0, 1800);
-    const chosenVoice = normalizeCoreVoice(voiceName);
-    const combinedStyle = buildTtsStylePrompt({
-      voiceStyle,
-      vocalDelivery,
-      clonedVoiceProfile,
-      voiceLanguage,
-    });
-
     const ac = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded) ac.abort();
     });
 
-    let synthResult: Awaited<ReturnType<typeof executeLockedVoiceTtsWithFallback<any>>>;
+    let synth: Awaited<ReturnType<typeof synthesizeLockedVoiceWav>>;
     try {
-      synthResult = await executeLockedVoiceTtsWithFallback(
-        {
-          voiceName: chosenVoice,
-          speechStyle: combinedStyle || undefined,
-          spokenText,
-          preferredModel: typeof model === 'string' && model.trim() ? model.trim() : undefined,
-        },
-        async ({ model: chosenModel, voiceName: lockedVoice, speechStyle, spokenText: promptText }) => {
-          const timeoutSignal = AbortSignal.timeout(25000);
-          const requestSignal = AbortSignal.any
-            ? AbortSignal.any([ac.signal, timeoutSignal])
-            : timeoutSignal;
-
-          return ttsAi.models.generateContent({
-            model: chosenModel,
-            contents: [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    text: promptText,
-                    ...(speechStyle ? { speechMetadata: { style: speechStyle } } : {}),
-                  },
-                ],
-              },
-            ],
-            config: {
-              abortSignal: requestSignal,
-              responseModalities: ['AUDIO'],
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: { voiceName: lockedVoice },
-                },
-              },
-            },
-          });
-        },
-        (resp) => Boolean(resp?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data),
-        { signal: ac.signal }
-      );
+      synth = await synthesizeLockedVoiceWav({
+        ttsAi,
+        text,
+        voiceName,
+        voiceStyle,
+        vocalDelivery,
+        clonedVoiceProfile,
+        voiceLanguage,
+        preferredModel: model,
+        signal: ac.signal,
+      });
     } catch (synthErr) {
       if (ac.signal.aborted || isAbortError(synthErr)) {
         if (!res.writableEnded) res.status(499).json({ error: 'Request aborted.' });
@@ -1196,7 +1167,8 @@ app.post('/api/tts', async (req, res) => {
       }
       if (isRateLimitOrQuotaError(synthErr)) {
         res.status(429).json({
-          error: 'Gemini TTS rate limit reached on both primary and fallback models. Please try again shortly.',
+          error:
+            'Gemini TTS rate limit reached on both primary and fallback models. Please try again shortly.',
         });
         return;
       }
@@ -1205,34 +1177,55 @@ app.post('/api/tts', async (req, res) => {
       return;
     }
 
-    const candidate = synthResult.response?.candidates?.[0];
-    const finishReason = candidate?.finishReason;
-    const part = candidate?.content?.parts?.[0];
-    const base64Audio = part?.inlineData?.data;
-
-    if (!base64Audio) {
-      res.status(502).json({
-        error: `TTS generation failed (finishReason=${finishReason || 'unknown'}).`,
+    let audioUrl: string | undefined;
+    if (
+      authenticatedUser &&
+      soulId &&
+      uploadToStorage !== false
+    ) {
+      const uploaded = await uploadVoiceNoteWavToSupabaseStorage({
+        supabaseAdmin: authenticatedUser.supabaseAdmin,
+        wavBuffer: synth.wavBuffer,
+        soulId,
+        fileKey: messageId || String(Date.now()),
       });
+      if (uploaded) audioUrl = uploaded;
+    }
+
+    if (format === 'audio' || req.query.format === 'audio') {
+      res.setHeader('Content-Type', synth.mimeType);
+      if (audioUrl) res.setHeader('X-Audio-Url', audioUrl);
+      res.setHeader('X-Audio-Duration', String(synth.durationSec));
+      res.send(synth.wavBuffer);
       return;
     }
 
-    const { buffer: wavBuffer, rawPcmBase64 } = ensureWavBuffer(base64Audio, 24000);
-    const pcmBytes = Math.max(0, wavBuffer.length - 44);
-    const durationSec = Math.round((pcmBytes / (24000 * 2)) * 10) / 10;
     res.json({
-      audioBase64: wavBuffer.toString('base64'),
-      rawPcmBase64,
-      mimeType: 'audio/wav',
-      sampleRate: 24000,
-      durationSec,
-      voiceName: synthResult.voiceName,
-      modelUsed: synthResult.modelUsed,
+      ...(audioUrl ? { audioUrl } : {}),
+      audioBase64: synth.audioBase64,
+      rawPcmBase64: synth.rawPcmBase64,
+      mimeType: synth.mimeType,
+      sampleRate: synth.sampleRate,
+      durationSec: synth.durationSec,
+      voiceName: synth.voiceName,
+      modelUsed: synth.modelUsed,
     });
   } catch (err) {
     const formatted = formatApiError(err);
     res.status(formatted.status).json({ error: formatted.message });
   }
+}
+
+// 7a. Authenticated Server TTS Proxy (Gemini 3.8 TTS + optional Supabase Storage upload)
+app.post('/api/ai/tts', async (req, res) => {
+  const verified = await requireAuthenticatedSupabaseUser(req, res);
+  if (!verified) return;
+  await handleTtsRequest(req, res, verified);
+});
+
+// 7b. Standalone TTS Unary fallback (Single-Call Locked-Voice Voice Note Synthesis)
+app.post('/api/tts', async (req, res) => {
+  await handleTtsRequest(req, res, null);
 });
 
 // 8. Real-time Voice Audition Preview (locked voice with gemini-3.8-flash-lite-tts -> gemini-2.5-flash-tts 429 fallback)
@@ -1257,72 +1250,29 @@ app.post('/api/voice-preview', async (req, res) => {
       (text && text.trim()) ||
       getVoiceMeta(chosenVoice).sampleLine
     ).slice(0, 400);
-    const combinedStyle = buildTtsStylePrompt({ vocalDelivery, voiceStyle });
 
     const ac = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded) ac.abort();
     });
 
-    const synthResult = await executeLockedVoiceTtsWithFallback(
-      {
-        voiceName: chosenVoice,
-        speechStyle: combinedStyle || 'Warm, natural, expressive voice',
-        spokenText,
-      },
-      async ({ model, voiceName: lockedVoice, speechStyle, spokenText: promptText }) => {
-        const timeoutSignal = AbortSignal.timeout(25000);
-        const requestSignal = AbortSignal.any
-          ? AbortSignal.any([ac.signal, timeoutSignal])
-          : timeoutSignal;
+    const synth = await synthesizeLockedVoiceWav({
+      ttsAi,
+      text: spokenText,
+      voiceName: chosenVoice,
+      vocalDelivery: vocalDelivery || 'Warm, natural, expressive voice',
+      voiceStyle,
+      signal: ac.signal,
+    });
 
-        return ttsAi.models.generateContent({
-          model,
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: promptText,
-                  speechMetadata: {
-                    style: speechStyle || 'Warm, natural, expressive voice',
-                  },
-                },
-              ],
-            },
-          ],
-          config: {
-            abortSignal: requestSignal,
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: lockedVoice },
-              },
-            },
-          },
-        });
-      },
-      (resp) => Boolean(resp?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data),
-      { signal: ac.signal }
-    );
-
-    const base64Audio = synthResult.response?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-    if (!base64Audio) {
-      res.status(502).json({ error: 'No audio data was generated by Gemini TTS.' });
-      return;
-    }
-
-    const { buffer: wavBuffer, rawPcmBase64 } = ensureWavBuffer(base64Audio, 24000);
-    const pcmBytes = Math.max(0, wavBuffer.length - 44);
-    const durationSec = Math.round((pcmBytes / (24000 * 2)) * 10) / 10;
     res.json({
-      audioBase64: wavBuffer.toString('base64'),
-      rawPcmBase64,
-      mimeType: 'audio/wav',
-      sampleRate: 24000,
-      durationSec,
-      voiceName: synthResult.voiceName,
-      modelUsed: synthResult.modelUsed,
+      audioBase64: synth.audioBase64,
+      rawPcmBase64: synth.rawPcmBase64,
+      mimeType: synth.mimeType,
+      sampleRate: synth.sampleRate,
+      durationSec: synth.durationSec,
+      voiceName: synth.voiceName,
+      modelUsed: synth.modelUsed,
     });
   } catch (err) {
     const formatted = formatApiError(err);
@@ -3129,10 +3079,16 @@ async function startServer() {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Soul Engine server running on http://0.0.0.0:${PORT}`);
+    const vapidConfigured = Boolean(vapidKeys.publicKey && vapidKeys.privateKey);
+    startWorkspacePollerLoop({
+      webPushModule: webPush,
+      vapidConfigured,
+    });
     startAutonomousHeartbeatLoop({
       ai,
+      ttsAi,
       webPushModule: webPush,
-      vapidConfigured: Boolean(vapidKeys.publicKey && vapidKeys.privateKey),
+      vapidConfigured,
     });
   });
 }

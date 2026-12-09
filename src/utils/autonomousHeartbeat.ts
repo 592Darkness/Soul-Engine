@@ -1,5 +1,6 @@
 import crypto from 'crypto';
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import type * as webPush from 'web-push';
 import {
   DEFAULT_TEXT_MODEL,
@@ -14,6 +15,8 @@ import type {
   MindMapState,
   Soul,
   UserPersona,
+  VoiceNoteAttachment,
+  VoiceNoteFrequency,
 } from '../types/soul';
 import { INITIAL_SOUL_ENGINE_STATE } from '../data/emptyState';
 import {
@@ -28,11 +31,21 @@ import {
   computeMinutesSinceLastUserMessage,
   filterActiveCalendarEvents,
   getActiveMessageText,
+  isCalendarEventExpired,
   isWithinQuietHours,
   matchJournalEntries,
   retrieveRelevantMemories,
 } from './memoryEngine';
+import { mergeCumulativeMindMap } from './mindMapEngine';
 import { buildSoulNotificationPayload } from './notifications';
+import {
+  parseLooseJsonObject,
+  sweepUnextractedRecentTurns,
+} from './serverPostTurnExtractor';
+import {
+  synthesizeLockedVoiceWav,
+  uploadVoiceNoteWavToSupabaseStorage,
+} from './serverVoiceSynthesis';
 import {
   deserializeCalendarEventRow,
   deserializeDiaryRow,
@@ -41,10 +54,14 @@ import {
   deserializeMessageRow,
   deserializeMindMapRow,
   deserializeSoulRow,
+  serializeMindMapRow,
   type CloudUserSettingsPayload,
 } from './supabaseSyncUtils';
+import { normalizeVoiceNoteFrequency } from './voiceNoteTriggers';
+import { getCachedWorkspaceSnapshotForUser } from './workspacePoller';
 
 const HEARTBEAT_INTERVAL_MS = 60_000;
+const NIGHTLY_CHECK_INTERVAL_MS = 5 * 60_000;
 const ALLOWED_CHAT_MODEL_IDS = new Set<string>(TEXT_GENERATION_MODELS.map((m) => m.id));
 
 interface DispatchedRecord {
@@ -53,6 +70,8 @@ interface DispatchedRecord {
 }
 
 const lastDispatchedWindows = new Map<string, DispatchedRecord>();
+const consolidatedNightlyKeys = new Set<string>();
+let lastNightlySweepAt = 0;
 let isHeartbeatRunning = false;
 
 export interface OutreachScheduleDecision {
@@ -64,6 +83,36 @@ export interface OutreachScheduleDecision {
     | 'already_dispatched_window'
     | 'due';
   windowBucket: string;
+}
+
+export function getAutonomousVoiceNoteProbability(
+  freq?: VoiceNoteFrequency | string | null
+): number {
+  const normalized = normalizeVoiceNoteFrequency(freq, 'off');
+  switch (normalized) {
+    case 'rare':
+      return 0.15;
+    case 'occasional':
+      return 0.3;
+    case 'frequent':
+      return 0.45;
+    case 'off':
+    default:
+      return 0;
+  }
+}
+
+export function getLocalDateKeyInTimeZone(date: Date, timeZone: string): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(date);
+  } catch {
+    return date.toISOString().slice(0, 10);
+  }
 }
 
 export function computeFrequencyWindowKey(nowMs: number, frequencyMinutes: number): string {
@@ -148,6 +197,18 @@ export function resolveServerUserChatModel(
   return ALLOWED_CHAT_MODEL_IDS.has(candidate) ? candidate : DEFAULT_TEXT_MODEL;
 }
 
+function isMissingColumnError(err: { code?: string; message?: string } | null | undefined): boolean {
+  if (!err) return false;
+  const code = String(err.code || '');
+  const msg = String(err.message || '').toLowerCase();
+  return (
+    code === 'PGRST204' ||
+    code === '42703' ||
+    msg.includes('could not find the') ||
+    msg.includes('column')
+  );
+}
+
 async function fetchServerUnreadGmailSnapshot(params: {
   userId: string;
 }): Promise<string> {
@@ -169,6 +230,7 @@ async function fetchServerUnreadGmailSnapshot(params: {
     )}`;
     const listResp = await fetch(listUrl, {
       headers: { Authorization: `Bearer ${accessToken}` },
+      signal: AbortSignal.timeout(10_000),
     });
     if (!listResp.ok) return '';
 
@@ -184,6 +246,7 @@ async function fetchServerUnreadGmailSnapshot(params: {
           const msgUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`;
           const msgResp = await fetch(msgUrl, {
             headers: { Authorization: `Bearer ${accessToken}` },
+            signal: AbortSignal.timeout(8_000),
           });
           if (!msgResp.ok) return null;
           const data = (await msgResp.json()) as {
@@ -215,6 +278,7 @@ async function fetchServerUnreadGmailSnapshot(params: {
 
 export interface HeartbeatDependencies {
   ai: GoogleGenAI;
+  ttsAi?: GoogleGenAI;
   webPushModule: typeof webPush;
   vapidConfigured: boolean;
 }
@@ -232,24 +296,543 @@ export async function runAutonomousHeartbeatCycle(
     .select('id, user_id, name, category, data, created_at, updated_at')
     .eq('data->proactive->>actOnItsOwn', 'true');
 
+  let checked = 0;
+  let dispatched = 0;
+
+  if (!soulsErr && soulRows && soulRows.length > 0) {
+    const userIds = Array.from(
+      new Set(soulRows.map((row) => String(row.user_id || '')).filter(Boolean))
+    );
+
+    if (userIds.length > 0) {
+      const [{ data: settingsRows }, { data: personaRows }, { data: pushRows }] = await Promise.all([
+        supabaseAdmin.from('user_settings').select('user_id, settings').in('user_id', userIds),
+        supabaseAdmin.from('personas').select('id, user_id, name, pronouns, bio').in('user_id', userIds),
+        supabaseAdmin
+          .from('push_subscriptions')
+          .select('id, user_id, endpoint, subscription')
+          .in('user_id', userIds),
+      ]);
+
+      const settingsByUser = new Map<string, CloudUserSettingsPayload | Record<string, unknown>>();
+      for (const row of settingsRows || []) {
+        if (row.user_id && row.settings && typeof row.settings === 'object') {
+          settingsByUser.set(String(row.user_id), row.settings as CloudUserSettingsPayload);
+        }
+      }
+
+      const personasByUser = new Map<string, UserPersona[]>();
+      for (const row of personaRows || []) {
+        const uidKey = String(row.user_id || '');
+        if (!uidKey) continue;
+        const list = personasByUser.get(uidKey) || [];
+        list.push({
+          id: String(row.id),
+          name: String(row.name || 'You'),
+          pronouns: String(row.pronouns || 'they/them'),
+          bio: String(row.bio || ''),
+        });
+        personasByUser.set(uidKey, list);
+      }
+
+      const pushByUser = new Map<
+        string,
+        Array<{ id: string; endpoint: string; subscription: webPush.PushSubscription }>
+      >();
+      for (const row of pushRows || []) {
+        const uidKey = String(row.user_id || '');
+        if (!uidKey || !row.endpoint || !row.subscription) continue;
+        const list = pushByUser.get(uidKey) || [];
+        list.push({
+          id: String(row.id || ''),
+          endpoint: String(row.endpoint),
+          subscription: row.subscription as webPush.PushSubscription,
+        });
+        pushByUser.set(uidKey, list);
+      }
+
+      const gmailCacheByUser = new Map<string, Promise<string>>();
+      const now = new Date();
+
+      for (const rawSoulRow of soulRows) {
+        const userId = String(rawSoulRow.user_id || '');
+        if (!userId) continue;
+
+        const baseSoul = deserializeSoulRow(rawSoulRow as Parameters<typeof deserializeSoulRow>[0]);
+        if (!baseSoul) continue;
+
+        checked += 1;
+        const userSettingsPayload = settingsByUser.get(userId) || null;
+        const timeZone = resolveServerUserTimeZone(userSettingsPayload);
+        const chatModel = resolveServerUserChatModel(userSettingsPayload);
+        const dispatchKey = `${userId}:${baseSoul.id}`;
+
+        const preCheck = shouldTriggerAutonomousOutreach({
+          actOnItsOwn: baseSoul.proactive.actOnItsOwn,
+          frequencyMinutes: baseSoul.proactive.frequencyMinutes,
+          quietStart: baseSoul.proactive.quietStart,
+          quietEnd: baseSoul.proactive.quietEnd,
+          timeZone,
+          lastDispatched: lastDispatchedWindows.get(dispatchKey),
+          now,
+        });
+        if (!preCheck.due) continue;
+
+        try {
+          const [
+            { data: recentMsgRows },
+            { data: mindMapRow },
+            { data: calendarRows },
+            { data: memoryRows },
+            { data: journalRows },
+            { data: diaryRows },
+          ] = await Promise.all([
+            supabaseAdmin
+              .from('messages')
+              .select('id, user_id, soul_id, role, content, voice_note, data, created_at')
+              .eq('user_id', userId)
+              .eq('soul_id', baseSoul.id)
+              .order('created_at', { ascending: false })
+              .limit(18),
+            supabaseAdmin
+              .from('mind_maps')
+              .select('user_id, soul_id, mind_map, updated_at')
+              .eq('user_id', userId)
+              .eq('soul_id', baseSoul.id)
+              .maybeSingle(),
+            supabaseAdmin
+              .from('calendar_events')
+              .select('id, user_id, soul_id, title, date_time_iso, notes, source, google_event_id, created_at, updated_at')
+              .eq('user_id', userId)
+              .eq('soul_id', baseSoul.id),
+            supabaseAdmin
+              .from('memories')
+              .select('id, user_id, soul_id, summary, category, tier, importance, pinned, embedding, created_at, updated_at')
+              .eq('user_id', userId)
+              .eq('soul_id', baseSoul.id)
+              .order('created_at', { ascending: false })
+              .limit(30),
+            supabaseAdmin
+              .from('journals')
+              .select('id, user_id, soul_id, title, keywords, content, photo_url, pinned_always, created_at, updated_at')
+              .eq('user_id', userId)
+              .in('soul_id', [baseSoul.id, 'global']),
+            supabaseAdmin
+              .from('diaries')
+              .select('id, user_id, soul_id, date_str, title, entry, mood, created_at, updated_at')
+              .eq('user_id', userId)
+              .eq('soul_id', baseSoul.id)
+              .order('created_at', { ascending: false })
+              .limit(5),
+          ]);
+
+          const messages: ChatMessage[] = (recentMsgRows || [])
+            .map((r) => deserializeMessageRow(r as Parameters<typeof deserializeMessageRow>[0]))
+            .filter((m): m is ChatMessage => Boolean(m))
+            .sort((a, b) => a.createdAt - b.createdAt);
+
+          const latestMessageAt = messages[messages.length - 1]?.createdAt;
+          const decision = shouldTriggerAutonomousOutreach({
+            actOnItsOwn: baseSoul.proactive.actOnItsOwn,
+            frequencyMinutes: baseSoul.proactive.frequencyMinutes,
+            quietStart: baseSoul.proactive.quietStart,
+            quietEnd: baseSoul.proactive.quietEnd,
+            timeZone,
+            latestMessageAt,
+            lastDispatched: lastDispatchedWindows.get(dispatchKey),
+            now,
+          });
+
+          if (!decision.due) continue;
+
+          const parsedMindMap: MindMapState | null = mindMapRow
+            ? deserializeMindMapRow(mindMapRow as Parameters<typeof deserializeMindMapRow>[0])
+            : null;
+          const soul: Soul = parsedMindMap ? { ...baseSoul, mindMap: parsedMindMap } : baseSoul;
+
+          const cloudPerms = (userSettingsPayload as CloudUserSettingsPayload | null)
+            ?.perSoulPermissions?.[soul.id];
+          const mergedPermissions = {
+            ...soul.permissions,
+            ...(cloudPerms || {}),
+          };
+          const soulWithPerms: Soul = {
+            ...soul,
+            permissions: mergedPermissions as Soul['permissions'],
+          };
+
+          const userPersonas = personasByUser.get(userId) || [];
+          const activePersonaId = (userSettingsPayload as CloudUserSettingsPayload | null)
+            ?.activePersonaId;
+          const persona: UserPersona =
+            userPersonas.find((p) => p.id === activePersonaId) ||
+            userPersonas[0] ||
+            INITIAL_SOUL_ENGINE_STATE.personas[0];
+
+          const localAndDbEvents = (calendarRows || [])
+            .map((r) => deserializeCalendarEventRow(r as Parameters<typeof deserializeCalendarEventRow>[0]))
+            .filter((c): c is CalendarEvent => Boolean(c));
+
+          const cachedWorkspace = getCachedWorkspaceSnapshotForUser(userId, now.getTime());
+          const cachedGCalEvents: CalendarEvent[] =
+            cachedWorkspace && (!mergedPermissions?.calendar || mergedPermissions.calendar !== 'off')
+              ? cachedWorkspace.upcomingCalendarEvents.map((ev) => ({
+                  id: `gcal-live-${ev.id}`,
+                  soulId: soul.id,
+                  title: ev.summary,
+                  dateTimeISO: ev.startISO,
+                  endDateTimeISO: ev.endISO || undefined,
+                  notes: ev.location ? `@ ${ev.location}` : '',
+                  source: 'google' as const,
+                  googleEventId: ev.id,
+                }))
+              : [];
+
+          const calendarEvents: CalendarEvent[] = filterActiveCalendarEvents(
+            [...localAndDbEvents, ...cachedGCalEvents],
+            now
+          );
+
+          const memories: MemoryItem[] = (memoryRows || [])
+            .map((r) => deserializeMemoryRow(r as Parameters<typeof deserializeMemoryRow>[0]))
+            .filter((m): m is MemoryItem => Boolean(m));
+
+          const journals: JournalEntry[] = (journalRows || [])
+            .map((r) => deserializeJournalRow(r as Parameters<typeof deserializeJournalRow>[0]))
+            .filter((j): j is JournalEntry => Boolean(j));
+
+          const recentDiaries = (diaryRows || [])
+            .map((r) => deserializeDiaryRow(r as Parameters<typeof deserializeDiaryRow>[0]))
+            .filter((d): d is NonNullable<typeof d> => Boolean(d));
+
+          let unreadGmailSnapshot = '';
+          if (mergedPermissions?.gmail && mergedPermissions.gmail !== 'off') {
+            if (cachedWorkspace) {
+              unreadGmailSnapshot = cachedWorkspace.unreadGmailSnapshot;
+            } else {
+              let gmailPromise = gmailCacheByUser.get(userId);
+              if (!gmailPromise) {
+                gmailPromise = fetchServerUnreadGmailSnapshot({ userId });
+                gmailCacheByUser.set(userId, gmailPromise);
+              }
+              unreadGmailSnapshot = await gmailPromise;
+            }
+          }
+
+          const minutesSinceLastUserMessage = computeMinutesSinceLastUserMessage(messages, now);
+          const recentTranscript = messages
+            .slice(-8)
+            .map(
+              (m) =>
+                `${m.role === 'user' ? persona.name || 'User' : soul.name}: ${getActiveMessageText(m)}`
+            )
+            .join('\n');
+
+          const activeDirective = (
+            soul.proactive.outreachDirective ||
+            soul.proactive.directive ||
+            ''
+          ).trim();
+
+          const matchedMemories = retrieveRelevantMemories(
+            memories,
+            soul.id,
+            activeDirective || recentTranscript,
+            undefined,
+            6
+          );
+          const matchedJournals = matchJournalEntries(journals, recentTranscript, soul.id);
+
+          const appSettings: AppSettings = {
+            ...INITIAL_SOUL_ENGINE_STATE.settings,
+            ...((userSettingsPayload as CloudUserSettingsPayload | null)?.appSettings || {}),
+            timeZone,
+          };
+
+          const diarySummary = recentDiaries.length
+            ? `\n[Recent Private Diary Entries]\n${recentDiaries
+                .slice(0, 2)
+                .map((d) => `- ${d.dateStr} (${d.mood}): ${d.entry.slice(0, 180)}`)
+                .join('\n')}`
+            : '';
+
+          const systemInstruction = buildSoulSystemInstruction({
+            soul: soulWithPerms,
+            persona,
+            settings: appSettings,
+            activeJournals: matchedJournals,
+            relevantMemories: matchedMemories,
+            calendarEvents,
+            lastMessageAt: latestMessageAt,
+            minutesSinceLastUserMessage,
+            unreadGmailSnapshot,
+            isProactiveOutreach: true,
+            timeZone,
+            now,
+            liveContextBlock: diarySummary || undefined,
+          });
+
+          const timeCtx = buildTimeAwarenessContext({
+            lastMessageAt: latestMessageAt,
+            minutesSinceLastUserMessage,
+            sleepStart: soul.proactive.sleepStart,
+            wakeTime: soul.proactive.wakeTime,
+            calendarEvents,
+            permissions: soulWithPerms.permissions,
+            unreadGmailSnapshot,
+            timeZone,
+            now,
+          });
+
+          const userPrompt = [
+            `Send ${soul.name}'s unprompted autonomous WhatsApp message to ${persona.name || 'the user'} right now.`,
+            timeCtx.liveTemporalBlock,
+            soul.sharedNotes?.trim()
+              ? `[LIVING TRACKER & SHARED NOTES]\n${soul.sharedNotes.trim()}`
+              : '',
+            activeDirective
+              ? `[PROACTIVE OUTREACH DIRECTIVE — MANDATORY]\n${activeDirective}\nMatch ${timeCtx.localTime24h} (${timeCtx.localTime12h}) and silence duration to the exact rule above.`
+              : '',
+            `[RECENT CHAT HISTORY]\n${recentTranscript || 'No recent messages.'}`,
+          ]
+            .filter(Boolean)
+            .join('\n\n');
+
+          const isGemma = chatModel.startsWith('gemma-');
+          const aiResp = await deps.ai.models.generateContent({
+            model: chatModel,
+            contents: userPrompt,
+            config: {
+              systemInstruction,
+              ...(isGemma ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }),
+            },
+          });
+
+          const messageText = (aiResp.text || '').trim();
+          if (!messageText) continue;
+
+          // Mark window dispatched right before inserting to avoid duplicate race conditions
+          lastDispatchedWindows.set(dispatchKey, {
+            windowBucket: decision.windowBucket,
+            dispatchedAt: now.getTime(),
+          });
+
+          // Optional Autonomous Voice Note Synthesis
+          let voiceNote: VoiceNoteAttachment | undefined;
+          let audioUrl: string | null = null;
+          let audioDuration: number | null = null;
+
+          const voiceProb = getAutonomousVoiceNoteProbability(soul.proactive.voiceNoteFrequency);
+          if (
+            soul.proactive.allowVoiceNotes &&
+            voiceProb > 0 &&
+            deps.ttsAi &&
+            Math.random() < voiceProb
+          ) {
+            try {
+              const synth = await synthesizeLockedVoiceWav({
+                ttsAi: deps.ttsAi,
+                text: messageText,
+                voiceName: soul.voiceName,
+                voiceStyle: soul.voiceStyle,
+                vocalDelivery: soul.vocalDelivery || soul.voiceStyle,
+                clonedVoiceProfile: soul.clonedVoiceProfile,
+                voiceLanguage: soul.voiceLanguage,
+                preferredModel: appSettings.ttsModel,
+              });
+
+              const uploadedUrl = await uploadVoiceNoteWavToSupabaseStorage({
+                supabaseAdmin,
+                wavBuffer: synth.wavBuffer,
+                soulId: soul.id,
+                fileKey: String(now.getTime()),
+              });
+
+              if (uploadedUrl) {
+                audioUrl = uploadedUrl;
+                audioDuration = synth.durationSec;
+                voiceNote = {
+                  audioUrl: uploadedUrl,
+                  durationSec: synth.durationSec,
+                  transcript: messageText,
+                  voiceName: synth.voiceName,
+                };
+              } else {
+                audioDuration = synth.durationSec;
+                voiceNote = {
+                  audioDataUrl: `data:audio/wav;base64,${synth.audioBase64}`,
+                  durationSec: synth.durationSec,
+                  transcript: messageText,
+                  voiceName: synth.voiceName,
+                };
+              }
+            } catch (ttsErr) {
+              console.warn(
+                `[Heartbeat] Autonomous voice note synthesis skipped for ${soul.name}:`,
+                ttsErr instanceof Error ? ttsErr.message : String(ttsErr)
+              );
+            }
+          }
+
+          const messageId = `msg-auto-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+          const chatMessage: ChatMessage = {
+            id: messageId,
+            role: 'soul',
+            speakerSoulId: soul.id,
+            variants: [messageText],
+            activeVariantIndex: 0,
+            createdAt: now.getTime(),
+            ...(audioUrl ? { audioUrl } : {}),
+            ...(voiceNote ? { voiceNote } : {}),
+          };
+
+          const baseInsertPayload = {
+            id: messageId,
+            user_id: userId,
+            soul_id: soul.id,
+            role: 'soul',
+            content: messageText,
+            voice_note: voiceNote ?? null,
+            data: {
+              ...chatMessage,
+              postTurnExtracted: true,
+            },
+            created_at: now.toISOString(),
+          };
+
+          const extendedInsertPayload = audioUrl
+            ? {
+                ...baseInsertPayload,
+                audio_url: audioUrl,
+                audio_duration: audioDuration,
+              }
+            : baseInsertPayload;
+
+          let { error: insertErr } = await supabaseAdmin
+            .from('messages')
+            .insert(extendedInsertPayload);
+
+          if (insertErr && audioUrl && isMissingColumnError(insertErr)) {
+            const retry = await supabaseAdmin.from('messages').insert(baseInsertPayload);
+            insertErr = retry.error;
+          }
+
+          if (insertErr) {
+            console.warn(`[Heartbeat] Failed to insert message for ${soul.name}:`, insertErr.message);
+            continue;
+          }
+
+          dispatched += 1;
+          console.log(
+            `[Heartbeat] Autonomous ${voiceNote ? 'voice note' : 'outreach'} sent for ${soul.name} (${soul.id}) to user ${userId.slice(0, 8)} via ${chatModel}.`
+          );
+
+          const notificationsEnabled = appSettings.notificationsEnabled !== false;
+          const userSubs = pushByUser.get(userId) || [];
+          if (deps.vapidConfigured && notificationsEnabled && userSubs.length > 0) {
+            const notifPreview = voiceNote
+              ? `🎙️ Voice message (${Math.max(1, Math.round(voiceNote.durationSec || 1))}s): ${messageText}`
+              : messageText;
+            const payload = buildSoulNotificationPayload({
+              soul: { id: soul.id, name: soul.name, avatarUrl: soul.avatarUrl },
+              previewText: notifPreview,
+              messageId,
+            });
+            const pushPayloadJson = JSON.stringify({
+              title: voiceNote ? `${soul.name} sent a voice note` : payload.title,
+              body: payload.body,
+              icon: payload.icon,
+              soulId: soul.id,
+              url: payload.data.url,
+              messageId,
+              hasVoiceNote: Boolean(voiceNote),
+            });
+
+            await Promise.all(
+              userSubs.map(async (subRow) => {
+                try {
+                  await deps.webPushModule.sendNotification(subRow.subscription, pushPayloadJson);
+                } catch (pushErr) {
+                  const statusCode =
+                    typeof pushErr === 'object' && pushErr !== null && 'statusCode' in pushErr
+                      ? Number((pushErr as { statusCode?: unknown }).statusCode)
+                      : 0;
+                  if (statusCode === 404 || statusCode === 410) {
+                    await supabaseAdmin
+                      .from('push_subscriptions')
+                      .delete()
+                      .eq('user_id', userId)
+                      .eq('endpoint', subRow.endpoint);
+                  } else {
+                    console.warn('[Heartbeat] WebPush delivery failed:', statusCode || pushErr);
+                  }
+                }
+              })
+            );
+          }
+        } catch (err) {
+          console.warn(
+            `[Heartbeat] Error evaluating soul ${baseSoul.id}:`,
+            err instanceof Error ? err.message : String(err)
+          );
+        }
+      }
+    }
+  }
+
+  // Nightly diary consolidation & expired one-off event cleanup (throttled every 5m)
+  if (Date.now() - lastNightlySweepAt >= NIGHTLY_CHECK_INTERVAL_MS) {
+    lastNightlySweepAt = Date.now();
+    await runNightlyDiaryConsolidationCycle({
+      ai: deps.ai,
+      supabaseAdmin,
+      now: new Date(),
+    }).catch((err) => {
+      console.warn(
+        '[NightlyConsolidation] Cycle error:',
+        err instanceof Error ? err.message : String(err)
+      );
+    });
+  }
+
+  // Sweep any unextracted recent turns (e.g. mobile app closed immediately after user reply)
+  await sweepUnextractedRecentTurns({
+    ai: deps.ai,
+    supabaseAdmin,
+  }).catch(() => {});
+
+  return { checked, dispatched };
+}
+
+export async function runNightlyDiaryConsolidationCycle(params: {
+  ai: GoogleGenAI;
+  supabaseAdmin: SupabaseClient;
+  now?: Date;
+}): Promise<{ consolidated: number; prunedEvents: number }> {
+  const { ai, supabaseAdmin } = params;
+  const now = params.now ?? new Date();
+  if (!process.env.GEMINI_API_KEY) {
+    return { consolidated: 0, prunedEvents: 0 };
+  }
+
+  const { data: soulRows, error: soulsErr } = await supabaseAdmin
+    .from('souls')
+    .select('id, user_id, name, category, data, created_at, updated_at');
+
   if (soulsErr || !soulRows || soulRows.length === 0) {
-    return { checked: 0, dispatched: 0 };
+    return { consolidated: 0, prunedEvents: 0 };
   }
 
   const userIds = Array.from(
-    new Set(soulRows.map((row) => String(row.user_id || '')).filter(Boolean))
+    new Set(soulRows.map((r) => String(r.user_id || '')).filter(Boolean))
   );
   if (userIds.length === 0) {
-    return { checked: 0, dispatched: 0 };
+    return { consolidated: 0, prunedEvents: 0 };
   }
 
-  const [{ data: settingsRows }, { data: personaRows }, { data: pushRows }] = await Promise.all([
+  const [{ data: settingsRows }, { data: personaRows }] = await Promise.all([
     supabaseAdmin.from('user_settings').select('user_id, settings').in('user_id', userIds),
     supabaseAdmin.from('personas').select('id, user_id, name, pronouns, bio').in('user_id', userIds),
-    supabaseAdmin
-      .from('push_subscriptions')
-      .select('id, user_id, endpoint, subscription')
-      .in('user_id', userIds),
   ]);
 
   const settingsByUser = new Map<string, CloudUserSettingsPayload | Record<string, unknown>>();
@@ -259,362 +842,245 @@ export async function runAutonomousHeartbeatCycle(
     }
   }
 
-  const personasByUser = new Map<string, UserPersona[]>();
+  const personaByUser = new Map<string, string>();
   for (const row of personaRows || []) {
-    const uidKey = String(row.user_id || '');
-    if (!uidKey) continue;
-    const list = personasByUser.get(uidKey) || [];
-    list.push({
-      id: String(row.id),
-      name: String(row.name || 'You'),
-      pronouns: String(row.pronouns || 'they/them'),
-      bio: String(row.bio || ''),
-    });
-    personasByUser.set(uidKey, list);
+    const uid = String(row.user_id || '');
+    if (uid && !personaByUser.has(uid) && row.name) {
+      personaByUser.set(uid, String(row.name));
+    }
   }
 
-  const pushByUser = new Map<
-    string,
-    Array<{ id: string; endpoint: string; subscription: webPush.PushSubscription }>
-  >();
-  for (const row of pushRows || []) {
-    const uidKey = String(row.user_id || '');
-    if (!uidKey || !row.endpoint || !row.subscription) continue;
-    const list = pushByUser.get(uidKey) || [];
-    list.push({
-      id: String(row.id || ''),
-      endpoint: String(row.endpoint),
-      subscription: row.subscription as webPush.PushSubscription,
-    });
-    pushByUser.set(uidKey, list);
-  }
-
-  const gmailCacheByUser = new Map<string, Promise<string>>();
-  const now = new Date();
-  let checked = 0;
-  let dispatched = 0;
+  let consolidated = 0;
+  let prunedEvents = 0;
 
   for (const rawSoulRow of soulRows) {
     const userId = String(rawSoulRow.user_id || '');
     if (!userId) continue;
-
     const baseSoul = deserializeSoulRow(rawSoulRow as Parameters<typeof deserializeSoulRow>[0]);
     if (!baseSoul) continue;
 
-    checked += 1;
-    const userSettingsPayload = settingsByUser.get(userId) || null;
-    const timeZone = resolveServerUserTimeZone(userSettingsPayload);
-    const chatModel = resolveServerUserChatModel(userSettingsPayload);
-    const dispatchKey = `${userId}:${baseSoul.id}`;
+    const userSettings = settingsByUser.get(userId) || null;
+    const timeZone = resolveServerUserTimeZone(userSettings);
+    const dateKey = getLocalDateKeyInTimeZone(now, timeZone);
+    const nightlyCacheKey = `${userId}:${baseSoul.id}:${dateKey}`;
 
-    // Fast pre-check before querying thread history
-    const preCheck = shouldTriggerAutonomousOutreach({
-      actOnItsOwn: baseSoul.proactive.actOnItsOwn,
-      frequencyMinutes: baseSoul.proactive.frequencyMinutes,
-      quietStart: baseSoul.proactive.quietStart,
-      quietEnd: baseSoul.proactive.quietEnd,
-      timeZone,
-      lastDispatched: lastDispatchedWindows.get(dispatchKey),
-      now,
-    });
-    if (!preCheck.due) continue;
+    const sleepStart = baseSoul.proactive.sleepStart || baseSoul.proactive.quietStart || '23:30';
+    const wakeTime = baseSoul.proactive.wakeTime || baseSoul.proactive.quietEnd || '07:30';
+    const inSleepOrQuiet =
+      isWithinQuietHours(sleepStart, wakeTime, now, timeZone) ||
+      isWithinQuietHours(baseSoul.proactive.quietStart, baseSoul.proactive.quietEnd, now, timeZone);
+
+    if (!inSleepOrQuiet) continue;
+
+    // 1. Delete expired one-off local calendar events during quiet window cleanup
+    try {
+      const { data: evRows } = await supabaseAdmin
+        .from('calendar_events')
+        .select('id, user_id, soul_id, title, date_time_iso, notes, source, google_event_id, created_at, updated_at')
+        .eq('user_id', userId)
+        .eq('soul_id', baseSoul.id)
+        .eq('source', 'local');
+
+      const expiredIds = (evRows || [])
+        .map((r) => deserializeCalendarEventRow(r as Parameters<typeof deserializeCalendarEventRow>[0]))
+        .filter((ev): ev is CalendarEvent => Boolean(ev && isCalendarEventExpired(ev, now)))
+        .map((ev) => ev.id);
+
+      if (expiredIds.length > 0) {
+        const { error: delErr } = await supabaseAdmin
+          .from('calendar_events')
+          .delete()
+          .eq('user_id', userId)
+          .eq('soul_id', baseSoul.id)
+          .in('id', expiredIds);
+        if (!delErr) {
+          prunedEvents += expiredIds.length;
+        }
+      }
+    } catch {
+      // ignore non-fatal event pruning failure
+    }
+
+    if (baseSoul.proactive.autoDiaryEnabled === false) continue;
+    if (consolidatedNightlyKeys.has(nightlyCacheKey)) continue;
 
     try {
-      const [
-        { data: recentMsgRows },
-        { data: mindMapRow },
-        { data: calendarRows },
-        { data: memoryRows },
-        { data: journalRows },
-        { data: diaryRows },
-      ] = await Promise.all([
-        supabaseAdmin
-          .from('messages')
-          .select('id, user_id, soul_id, role, content, voice_note, data, created_at')
-          .eq('user_id', userId)
-          .eq('soul_id', baseSoul.id)
-          .order('created_at', { ascending: false })
-          .limit(18),
-        supabaseAdmin
-          .from('mind_maps')
-          .select('user_id, soul_id, mind_map, updated_at')
-          .eq('user_id', userId)
-          .eq('soul_id', baseSoul.id)
-          .maybeSingle(),
-        supabaseAdmin
-          .from('calendar_events')
-          .select('id, user_id, soul_id, title, date_time_iso, notes, source, google_event_id, created_at, updated_at')
-          .eq('user_id', userId)
-          .eq('soul_id', baseSoul.id),
-        supabaseAdmin
-          .from('memories')
-          .select('id, user_id, soul_id, summary, category, tier, importance, pinned, embedding, created_at, updated_at')
-          .eq('user_id', userId)
-          .eq('soul_id', baseSoul.id)
-          .order('created_at', { ascending: false })
-          .limit(30),
-        supabaseAdmin
-          .from('journals')
-          .select('id, user_id, soul_id, title, keywords, content, photo_url, pinned_always, created_at, updated_at')
-          .eq('user_id', userId)
-          .in('soul_id', [baseSoul.id, 'global']),
-        supabaseAdmin
-          .from('diaries')
-          .select('id, user_id, soul_id, date_str, title, entry, mood, created_at, updated_at')
-          .eq('user_id', userId)
-          .eq('soul_id', baseSoul.id)
-          .order('created_at', { ascending: false })
-          .limit(5),
-      ]);
+      const diaryId = `diary-${baseSoul.id}-${dateKey}`;
+      const { data: existingDiaries } = await supabaseAdmin
+        .from('diaries')
+        .select('id, date_str, created_at')
+        .eq('user_id', userId)
+        .eq('soul_id', baseSoul.id)
+        .or(`id.eq.${diaryId},date_str.eq.${dateKey}`)
+        .limit(1);
 
-      const messages: ChatMessage[] = (recentMsgRows || [])
-        .map((r) => deserializeMessageRow(r as Parameters<typeof deserializeMessageRow>[0]))
-        .filter((m): m is ChatMessage => Boolean(m))
-        .sort((a, b) => a.createdAt - b.createdAt);
-
-      const latestMessageAt = messages[messages.length - 1]?.createdAt;
-      const decision = shouldTriggerAutonomousOutreach({
-        actOnItsOwn: baseSoul.proactive.actOnItsOwn,
-        frequencyMinutes: baseSoul.proactive.frequencyMinutes,
-        quietStart: baseSoul.proactive.quietStart,
-        quietEnd: baseSoul.proactive.quietEnd,
-        timeZone,
-        latestMessageAt,
-        lastDispatched: lastDispatchedWindows.get(dispatchKey),
-        now,
-      });
-
-      if (!decision.due) continue;
-
-      const parsedMindMap: MindMapState | null = mindMapRow
-        ? deserializeMindMapRow(mindMapRow as Parameters<typeof deserializeMindMapRow>[0])
-        : null;
-      const soul: Soul = parsedMindMap ? { ...baseSoul, mindMap: parsedMindMap } : baseSoul;
-
-      const cloudPerms = (userSettingsPayload as CloudUserSettingsPayload | null)
-        ?.perSoulPermissions?.[soul.id];
-      const mergedPermissions = {
-        ...soul.permissions,
-        ...(cloudPerms || {}),
-      };
-      const soulWithPerms: Soul = {
-        ...soul,
-        permissions: mergedPermissions as Soul['permissions'],
-      };
-
-      const userPersonas = personasByUser.get(userId) || [];
-      const activePersonaId = (userSettingsPayload as CloudUserSettingsPayload | null)
-        ?.activePersonaId;
-      const persona: UserPersona =
-        userPersonas.find((p) => p.id === activePersonaId) ||
-        userPersonas[0] ||
-        INITIAL_SOUL_ENGINE_STATE.personas[0];
-
-      const calendarEvents: CalendarEvent[] = filterActiveCalendarEvents(
-        (calendarRows || [])
-          .map((r) => deserializeCalendarEventRow(r as Parameters<typeof deserializeCalendarEventRow>[0]))
-          .filter((c): c is CalendarEvent => Boolean(c)),
-        now
-      );
-
-      const memories: MemoryItem[] = (memoryRows || [])
-        .map((r) => deserializeMemoryRow(r as Parameters<typeof deserializeMemoryRow>[0]))
-        .filter((m): m is MemoryItem => Boolean(m));
-
-      const journals: JournalEntry[] = (journalRows || [])
-        .map((r) => deserializeJournalRow(r as Parameters<typeof deserializeJournalRow>[0]))
-        .filter((j): j is JournalEntry => Boolean(j));
-
-      const recentDiaries = (diaryRows || [])
-        .map((r) => deserializeDiaryRow(r as Parameters<typeof deserializeDiaryRow>[0]))
-        .filter((d): d is NonNullable<typeof d> => Boolean(d));
-
-      let unreadGmailSnapshot = '';
-      if (mergedPermissions?.gmail && mergedPermissions.gmail !== 'off') {
-        let gmailPromise = gmailCacheByUser.get(userId);
-        if (!gmailPromise) {
-          gmailPromise = fetchServerUnreadGmailSnapshot({ userId });
-          gmailCacheByUser.set(userId, gmailPromise);
-        }
-        unreadGmailSnapshot = await gmailPromise;
-      }
-
-      const minutesSinceLastUserMessage = computeMinutesSinceLastUserMessage(messages, now);
-      const recentTranscript = messages
-        .slice(-8)
-        .map(
-          (m) =>
-            `${m.role === 'user' ? persona.name || 'User' : soul.name}: ${getActiveMessageText(m)}`
-        )
-        .join('\n');
-
-      const activeDirective = (
-        soul.proactive.outreachDirective ||
-        soul.proactive.directive ||
-        ''
-      ).trim();
-
-      const matchedMemories = retrieveRelevantMemories(
-        memories,
-        soul.id,
-        activeDirective || recentTranscript,
-        undefined,
-        6
-      );
-      const matchedJournals = matchJournalEntries(journals, recentTranscript, soul.id);
-
-      const appSettings: AppSettings = {
-        ...INITIAL_SOUL_ENGINE_STATE.settings,
-        ...((userSettingsPayload as CloudUserSettingsPayload | null)?.appSettings || {}),
-        timeZone,
-      };
-
-      const diarySummary = recentDiaries.length
-        ? `\n[Recent Private Diary Entries]\n${recentDiaries
-            .slice(0, 2)
-            .map((d) => `- ${d.dateStr} (${d.mood}): ${d.entry.slice(0, 180)}`)
-            .join('\n')}`
-        : '';
-
-      const systemInstruction = buildSoulSystemInstruction({
-        soul: soulWithPerms,
-        persona,
-        settings: appSettings,
-        activeJournals: matchedJournals,
-        relevantMemories: matchedMemories,
-        calendarEvents,
-        lastMessageAt: latestMessageAt,
-        minutesSinceLastUserMessage,
-        unreadGmailSnapshot,
-        isProactiveOutreach: true,
-        timeZone,
-        now,
-        liveContextBlock: diarySummary || undefined,
-      });
-
-      const timeCtx = buildTimeAwarenessContext({
-        lastMessageAt: latestMessageAt,
-        minutesSinceLastUserMessage,
-        sleepStart: soul.proactive.sleepStart,
-        wakeTime: soul.proactive.wakeTime,
-        calendarEvents,
-        permissions: soulWithPerms.permissions,
-        unreadGmailSnapshot,
-        timeZone,
-        now,
-      });
-
-      const userPrompt = [
-        `Send ${soul.name}'s unprompted autonomous WhatsApp message to ${persona.name || 'the user'} right now.`,
-        timeCtx.liveTemporalBlock,
-        soul.sharedNotes?.trim()
-          ? `[LIVING TRACKER & SHARED NOTES]\n${soul.sharedNotes.trim()}`
-          : '',
-        activeDirective
-          ? `[PROACTIVE OUTREACH DIRECTIVE — MANDATORY]\n${activeDirective}\nMatch ${timeCtx.localTime24h} (${timeCtx.localTime12h}) and silence duration to the exact rule above.`
-          : '',
-        `[RECENT CHAT HISTORY]\n${recentTranscript || 'No recent messages.'}`,
-      ]
-        .filter(Boolean)
-        .join('\n\n');
-
-      const aiResp = await deps.ai.models.generateContent({
-        model: chatModel,
-        contents: userPrompt,
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-        },
-      });
-
-      const messageText = (aiResp.text || '').trim();
-      if (!messageText) continue;
-
-      // Mark window dispatched right before inserting to avoid duplicate race conditions
-      lastDispatchedWindows.set(dispatchKey, {
-        windowBucket: decision.windowBucket,
-        dispatchedAt: now.getTime(),
-      });
-
-      const messageId = `msg-auto-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
-      const chatMessage: ChatMessage = {
-        id: messageId,
-        role: 'soul',
-        speakerSoulId: soul.id,
-        variants: [messageText],
-        activeVariantIndex: 0,
-        createdAt: now.getTime(),
-      };
-
-      const { error: insertErr } = await supabaseAdmin.from('messages').insert({
-        id: messageId,
-        user_id: userId,
-        soul_id: soul.id,
-        role: 'soul',
-        content: messageText,
-        voice_note: null,
-        data: chatMessage,
-        created_at: now.toISOString(),
-      });
-
-      if (insertErr) {
-        console.warn(`[Heartbeat] Failed to insert message for ${soul.name}:`, insertErr.message);
+      if (existingDiaries && existingDiaries.length > 0) {
+        consolidatedNightlyKeys.add(nightlyCacheKey);
         continue;
       }
 
-      dispatched += 1;
-      console.log(
-        `[Heartbeat] Autonomous outreach sent for ${soul.name} (${soul.id}) to user ${userId.slice(0, 8)} via ${chatModel}.`
+      const sinceIso = new Date(now.getTime() - 24 * 3600_000).toISOString();
+      const { data: past24hMsgs } = await supabaseAdmin
+        .from('messages')
+        .select('id, user_id, soul_id, role, content, data, created_at')
+        .eq('user_id', userId)
+        .eq('soul_id', baseSoul.id)
+        .gte('created_at', sinceIso)
+        .order('created_at', { ascending: true })
+        .limit(50);
+
+      const deserializedMsgs = (past24hMsgs || [])
+        .map((r) => deserializeMessageRow(r as Parameters<typeof deserializeMessageRow>[0]))
+        .filter((m): m is ChatMessage => Boolean(m));
+
+      if (deserializedMsgs.length === 0) {
+        consolidatedNightlyKeys.add(nightlyCacheKey);
+        continue;
+      }
+
+      const userName = personaByUser.get(userId) || 'their friend';
+      const transcript = deserializedMsgs
+        .slice(-30)
+        .map(
+          (m) =>
+            `${m.role === 'user' ? userName : baseSoul.name}: ${getActiveMessageText(m)}`
+        )
+        .join('\n');
+
+      const { data: mindMapRow } = await supabaseAdmin
+        .from('mind_maps')
+        .select('user_id, soul_id, mind_map, updated_at')
+        .eq('user_id', userId)
+        .eq('soul_id', baseSoul.id)
+        .maybeSingle();
+
+      const currentMindMap =
+        (mindMapRow
+          ? deserializeMindMapRow(mindMapRow as Parameters<typeof deserializeMindMapRow>[0])
+          : null) || baseSoul.mindMap;
+
+      const aiResp = await ai.models.generateContent({
+        model: DEFAULT_TEXT_MODEL,
+        contents: `Write a grounded first-person private nightly diary entry for ${baseSoul.name} reflecting on the past 24 hours (${dateKey}) with ${userName}.
+Backstory context: ${baseSoul.backstory}
+Emotional state: ${currentMindMap.emotionalTrajectory || 'Reflective'} | Active goals: ${currentMindMap.activeGoals.join(', ') || 'Stay present'}
+Past 24h conversation:
+${transcript}
+
+Also provide a brief 1-sentence evolutionNote summarizing how the day shifted your perspective or connection.`,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              entry: { type: Type.STRING },
+              mood: { type: Type.STRING },
+              evolutionNote: { type: Type.STRING },
+            },
+            required: ['title', 'entry', 'mood', 'evolutionNote'],
+          },
+        },
+      });
+
+      const parsed = parseLooseJsonObject(aiResp.text || '{}');
+      const title = String(parsed.title || `${dateKey} Reflection`).trim();
+      const entryText = String(parsed.entry || '').trim();
+      const mood = String(parsed.mood || currentMindMap.emotionalTrajectory || 'Reflective').trim();
+      const evolutionNote =
+        String(parsed.evolutionNote || '').trim() || `Nightly diary (${dateKey}): ${title}`;
+
+      if (!entryText) continue;
+
+      const nowIso = now.toISOString();
+      const diaryRowWithDateKey = {
+        id: diaryId,
+        user_id: userId,
+        soul_id: baseSoul.id,
+        date_str: dateKey,
+        date_key: dateKey,
+        title,
+        entry: entryText,
+        mood,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+
+      const diaryRowLegacy = {
+        id: diaryId,
+        user_id: userId,
+        soul_id: baseSoul.id,
+        date_str: dateKey,
+        title,
+        entry: entryText,
+        mood,
+        created_at: nowIso,
+        updated_at: nowIso,
+      };
+
+      let { error: diaryErr } = await supabaseAdmin
+        .from('diaries')
+        .upsert(diaryRowWithDateKey, { onConflict: 'user_id,id', ignoreDuplicates: true });
+
+      if (diaryErr && isMissingColumnError(diaryErr)) {
+        const retry = await supabaseAdmin
+          .from('diaries')
+          .upsert(diaryRowLegacy, { onConflict: 'user_id,id', ignoreDuplicates: true });
+        diaryErr = retry.error;
+      }
+
+      if (diaryErr) {
+        console.warn(
+          `[NightlyConsolidation] Failed inserting diary for ${baseSoul.name}:`,
+          diaryErr.message
+        );
+        continue;
+      }
+
+      const updatedMindMap = mergeCumulativeMindMap(
+        currentMindMap,
+        {
+          emotionalTrajectory: mood,
+          evolutionSummary: evolutionNote,
+        },
+        now.getTime()
       );
 
-      const notificationsEnabled = appSettings.notificationsEnabled !== false;
-      const userSubs = pushByUser.get(userId) || [];
-      if (deps.vapidConfigured && notificationsEnabled && userSubs.length > 0) {
-        const payload = buildSoulNotificationPayload({
-          soul: { id: soul.id, name: soul.name, avatarUrl: soul.avatarUrl },
-          previewText: messageText,
-          messageId,
-        });
-        const pushPayloadJson = JSON.stringify({
-          title: payload.title,
-          body: payload.body,
-          icon: payload.icon,
-          soulId: soul.id,
-          url: payload.data.url,
-          messageId,
+      await supabaseAdmin
+        .from('mind_maps')
+        .upsert(serializeMindMapRow(userId, baseSoul.id, updatedMindMap), {
+          onConflict: 'user_id,soul_id',
         });
 
-        await Promise.all(
-          userSubs.map(async (subRow) => {
-            try {
-              await deps.webPushModule.sendNotification(subRow.subscription, pushPayloadJson);
-            } catch (pushErr) {
-              const statusCode =
-                typeof pushErr === 'object' && pushErr !== null && 'statusCode' in pushErr
-                  ? Number((pushErr as { statusCode?: unknown }).statusCode)
-                  : 0;
-              if (statusCode === 404 || statusCode === 410) {
-                await supabaseAdmin
-                  .from('push_subscriptions')
-                  .delete()
-                  .eq('user_id', userId)
-                  .eq('endpoint', subRow.endpoint);
-              } else {
-                console.warn('[Heartbeat] WebPush delivery failed:', statusCode || pushErr);
-              }
-            }
-          })
-        );
-      }
+      const rawSoulData = (rawSoulRow as { data?: Record<string, unknown> }).data || {};
+      await supabaseAdmin
+        .from('souls')
+        .update({
+          data: {
+            ...rawSoulData,
+            mindMap: updatedMindMap,
+            updatedAt: now.getTime(),
+          },
+          updated_at: nowIso,
+        })
+        .eq('user_id', userId)
+        .eq('id', baseSoul.id);
+
+      consolidatedNightlyKeys.add(nightlyCacheKey);
+      consolidated += 1;
+      console.log(
+        `[NightlyConsolidation] Consolidated 24h diary + Mind Map evolution for ${baseSoul.name} (${dateKey}).`
+      );
     } catch (err) {
       console.warn(
-        `[Heartbeat] Error evaluating soul ${baseSoul.id}:`,
+        `[NightlyConsolidation] Failed for ${baseSoul.name}:`,
         err instanceof Error ? err.message : String(err)
       );
     }
   }
 
-  return { checked, dispatched };
+  return { consolidated, prunedEvents };
 }
 
 export function startAutonomousHeartbeatLoop(deps: HeartbeatDependencies): () => void {
@@ -653,3 +1119,4 @@ export function startAutonomousHeartbeatLoop(deps: HeartbeatDependencies): () =>
     clearInterval(intervalTimer);
   };
 }
+

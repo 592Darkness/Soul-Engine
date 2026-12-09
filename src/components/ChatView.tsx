@@ -589,12 +589,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 clonedVoiceProfile: activeSoul.clonedVoiceProfile,
                 voiceLanguage: activeSoul.voiceLanguage,
                 model: settings.ttsModel,
+                soulId: activeSoul.id,
+                messageId: msgId,
               });
-              const uploaded = await uploadVoiceNoteToStorage(
-                synth.audioDataUrl,
-                activeSoul.id,
-                msgId
-              );
+              const uploaded = synth.audioUrl
+                ? { audioUrl: synth.audioUrl, audioDataUrl: undefined }
+                : await uploadVoiceNoteToStorage(
+                    synth.audioDataUrl,
+                    activeSoul.id,
+                    msgId
+                  );
               voiceNote = {
                 ...(uploaded.audioUrl ? { audioUrl: uploaded.audioUrl } : {}),
                 ...(uploaded.audioDataUrl ? { audioDataUrl: uploaded.audioDataUrl } : {}),
@@ -803,6 +807,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
       const { text: finalReply, sources } = await streamSoulReply({
         model: settings.model,
+        visionModel: settings.visionModel,
         thinkingMode: settings.thinkingMode,
         systemInstruction,
         contents:
@@ -811,6 +816,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
             : [{ role: 'user', parts: [{ text: queryHint || 'Hey!' }] }],
         webSearchEnabled: settings.webSearchEnabled,
         hasUrls: urls.length > 0,
+        soulId: activeGroup ? undefined : speaker.id,
+        soulName: speaker.name,
+        userName: persona.name.trim() || 'User',
+        userMessage: queryHint,
+        replyMessageId: replyMsgId,
+        timeZone: resolveLocalTimeZone(),
+        skipExtraction: Boolean(
+          activeGroup ||
+            options?.oocDirective ||
+            options?.regenerateMessageId ||
+            speaker.proactive.autoTrackPrune === false
+        ),
         signal,
         onChunk: (partial) => {
           setRetryStatus(null);
@@ -853,6 +870,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         setRetryStatus(null);
         setIsGeneratingVoiceNote(true);
         try {
+          const targetVoiceMsgId = options?.regenerateMessageId || replyMsgId;
           const synth = await synthesizeVoiceNote({
             text: cleanReply,
             voiceName: speaker.voiceName,
@@ -861,14 +879,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
             clonedVoiceProfile: speaker.clonedVoiceProfile,
             voiceLanguage: speaker.voiceLanguage,
             model: settings.ttsModel,
+            soulId: speaker.id,
+            messageId: targetVoiceMsgId,
             signal,
           });
-          const targetVoiceMsgId = options?.regenerateMessageId || replyMsgId;
-          const uploaded = await uploadVoiceNoteToStorage(
-            synth.audioDataUrl,
-            speaker.id,
-            targetVoiceMsgId
-          );
+          const uploaded = synth.audioUrl
+            ? { audioUrl: synth.audioUrl, audioDataUrl: undefined }
+            : await uploadVoiceNoteToStorage(
+                synth.audioDataUrl,
+                speaker.id,
+                targetVoiceMsgId
+              );
           voiceNoteAttachment = {
             ...(uploaded.audioUrl ? { audioUrl: uploaded.audioUrl } : {}),
             ...(uploaded.audioDataUrl ? { audioDataUrl: uploaded.audioDataUrl } : {}),
@@ -939,6 +960,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
           source: ev.source || 'local',
         }));
         void extractPostTurnTracking({
+          soulId: speaker.id,
+          replyMessageId: replyMsg.id,
+          persist: true,
           soulName: speaker.name,
           userName: persona.name.trim() || 'User',
           userMessage: queryHint,
@@ -1478,12 +1502,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
         clonedVoiceProfile: activeSoul.clonedVoiceProfile,
         voiceLanguage: activeSoul.voiceLanguage,
         model: settings.ttsModel,
+        soulId: activeSoul.id,
+        messageId: msgId,
       });
-      const uploaded = await uploadVoiceNoteToStorage(
-        synth.audioDataUrl,
-        activeSoul.id,
-        msgId
-      );
+      const uploaded = synth.audioUrl
+        ? { audioUrl: synth.audioUrl, audioDataUrl: undefined }
+        : await uploadVoiceNoteToStorage(
+            synth.audioDataUrl,
+            activeSoul.id,
+            msgId
+          );
       onAppendMessage(target, {
         id: msgId,
         role: 'soul',

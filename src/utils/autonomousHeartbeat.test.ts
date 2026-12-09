@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   computeFrequencyWindowKey,
+  getAutonomousVoiceNoteProbability,
+  getLocalDateKeyInTimeZone,
   resolveServerUserChatModel,
   resolveServerUserTimeZone,
   shouldTriggerAutonomousOutreach,
@@ -124,4 +126,17 @@ test('resolveServerUserTimeZone, resolveServerUserChatModel, and sync serializat
     created_at: new Date().toISOString(),
   });
   assert.equal(msg?.role, 'soul');
+});
+
+test('getAutonomousVoiceNoteProbability maps rare/occasional/frequent/off and getLocalDateKeyInTimeZone formats local YYYY-MM-DD', () => {
+  assert.equal(getAutonomousVoiceNoteProbability('rare'), 0.15);
+  assert.equal(getAutonomousVoiceNoteProbability('occasional'), 0.3);
+  assert.equal(getAutonomousVoiceNoteProbability('frequent'), 0.45);
+  assert.equal(getAutonomousVoiceNoteProbability('off'), 0);
+  assert.equal(getAutonomousVoiceNoteProbability(undefined), 0);
+
+  // 2026-12-10T02:00:00Z is still 2026-12-09 22:00 in America/Guyana (UTC-4)
+  const utcEarlyMorning = new Date('2026-12-10T02:00:00.000Z');
+  assert.equal(getLocalDateKeyInTimeZone(utcEarlyMorning, 'America/Guyana'), '2026-12-09');
+  assert.equal(getLocalDateKeyInTimeZone(utcEarlyMorning, 'UTC'), '2026-12-10');
 });

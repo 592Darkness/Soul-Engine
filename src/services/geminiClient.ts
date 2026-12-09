@@ -37,6 +37,18 @@ export interface RetryStatusInfo {
   reason: string;
 }
 
+async function getSupabaseAccessToken(): Promise<string | null> {
+  const supabase = getSupabaseClient();
+  if (!supabase) return null;
+  try {
+    const { data } = await supabase.auth.getSession();
+    const token = data?.session?.access_token;
+    return typeof token === 'string' && token.trim() ? token.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 function throwClassifiedHttpError(res: Response, fallbackMsg: string, payloadError?: string): never {
   const msg = payloadError || fallbackMsg || `Server error (${res.status})`;
   if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 404) {
@@ -97,6 +109,7 @@ async function fetchJsonWithRetry<T>(
 
 export async function streamSoulReply(params: {
   model: GeminiModelId;
+  visionModel?: GeminiModelId;
   thinkingMode: ThinkingMode;
   systemInstruction: string;
   contents: Array<{
@@ -105,6 +118,13 @@ export async function streamSoulReply(params: {
   }>;
   webSearchEnabled?: boolean;
   hasUrls?: boolean;
+  soulId?: string;
+  soulName?: string;
+  userName?: string;
+  userMessage?: string;
+  replyMessageId?: string;
+  timeZone?: string;
+  skipExtraction?: boolean;
   signal?: AbortSignal;
   onChunk: (chunk: string) => void;
   onSources?: (sources: GroundingSource[]) => void;
@@ -118,17 +138,33 @@ export async function streamSoulReply(params: {
         throw new FatalApiError('Connection interrupted mid-reply.');
       }
 
-      const response = await fetch('/api/chat/stream', {
+      const accessToken = await getSupabaseAccessToken();
+      const endpoint = accessToken ? '/api/ai/chat' : '/api/chat/stream';
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+      };
+
+      const response = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         signal: params.signal,
         body: JSON.stringify({
           model: params.model,
+          ...(params.visionModel ? { visionModel: params.visionModel } : {}),
           thinkingMode: params.thinkingMode,
           systemInstruction: params.systemInstruction,
           contents: params.contents,
           webSearchEnabled: params.webSearchEnabled,
           hasUrls: params.hasUrls,
+          stream: true,
+          ...(params.soulId ? { soulId: params.soulId } : {}),
+          ...(params.soulName ? { soulName: params.soulName } : {}),
+          ...(params.userName ? { userName: params.userName } : {}),
+          ...(params.userMessage ? { userMessage: params.userMessage } : {}),
+          ...(params.replyMessageId ? { replyMessageId: params.replyMessageId } : {}),
+          ...(params.timeZone ? { timeZone: params.timeZone } : {}),
+          ...(params.skipExtraction ? { skipExtraction: true } : {}),
         }),
       });
 
@@ -299,6 +335,9 @@ export interface PostTurnExtractionResult {
 }
 
 export async function extractPostTurnTracking(params: {
+  soulId?: string;
+  replyMessageId?: string;
+  persist?: boolean;
   soulName: string;
   userName: string;
   userMessage: string;
@@ -320,11 +359,16 @@ export async function extractPostTurnTracking(params: {
   signal?: AbortSignal;
 }): Promise<PostTurnExtractionResult> {
   const { signal, ...body } = params;
+  const accessToken = await getSupabaseAccessToken();
+  const endpoint = accessToken ? '/api/ai/extract' : '/api/memory/post-turn-extract';
   const res = await fetchJsonWithRetry<Partial<PostTurnExtractionResult>>(
-    '/api/memory/post-turn-extract',
+    endpoint,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+      },
       body: JSON.stringify(body),
     },
     'Post-turn tracking failed.',
@@ -436,6 +480,7 @@ export async function fetchProactiveThoughtOrOutreach(params: {
 }
 
 export interface SynthesizeVoiceNoteResult {
+  audioUrl?: string;
   audioDataUrl: string;
   durationSec: number;
   voiceName: string;
@@ -450,10 +495,16 @@ export async function synthesizeVoiceNote(params: {
   clonedVoiceProfile?: string;
   voiceLanguage?: string;
   model?: string;
+  soulId?: string;
+  messageId?: string;
+  uploadToStorage?: boolean;
   signal?: AbortSignal;
 }): Promise<SynthesizeVoiceNoteResult> {
   const { signal, ...body } = params;
+  const accessToken = await getSupabaseAccessToken();
+  const endpoint = accessToken ? '/api/ai/tts' : '/api/tts';
   const data = await fetchJsonWithRetry<{
+    audioUrl?: string;
     mimeType?: string;
     audioBase64: string;
     sampleRate?: number;
@@ -461,10 +512,13 @@ export async function synthesizeVoiceNote(params: {
     voiceName?: string;
     modelUsed?: string;
   }>(
-    '/api/tts',
+    endpoint,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+      },
       body: JSON.stringify(body),
     },
     'Voice note generation failed.',
@@ -476,6 +530,9 @@ export async function synthesizeVoiceNote(params: {
       ? data.durationSec
       : computeWavDurationSecFromBase64(data.audioBase64, data.sampleRate || 24000);
   return {
+    ...(typeof data.audioUrl === 'string' && data.audioUrl.trim()
+      ? { audioUrl: data.audioUrl.trim() }
+      : {}),
     audioDataUrl: `data:${mime};base64,${data.audioBase64}`,
     durationSec,
     voiceName: data.voiceName || params.voiceName,

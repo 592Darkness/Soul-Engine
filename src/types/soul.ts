@@ -342,6 +342,7 @@ export interface ChatShortcut {
 
 export interface AppSettings {
   model: GeminiModelId;
+  visionModel?: GeminiModelId;
   ttsModel?: string;
   liveCallModel?: string;
   embeddingModel?: string;

@@ -11,7 +11,6 @@ export interface SupabaseAuthConfig {
   supabaseUrl: string;
   supabaseAnonKey: string;
   googleClientId: string;
-  geminiApiKey?: string;
 }
 
 const CONFIG_STORAGE_KEY = 'soul_engine_supabase_auth_config';
@@ -31,14 +30,12 @@ function readBuildEnv(): {
   supabaseUrl: string;
   supabaseAnonKey: string;
   googleClientId: string;
-  geminiApiKey: string;
 } {
   const procEnv = typeof process !== 'undefined' && process.env ? process.env : undefined;
 
   let viteSupabaseUrl = '';
   let viteSupabaseAnonKey = '';
   let viteGoogleClientId = '';
-  let viteGeminiApiKey = '';
   try {
     viteSupabaseUrl =
       import.meta.env?.NEXT_PUBLIC_SUPABASE_URL ||
@@ -51,10 +48,6 @@ function readBuildEnv(): {
     viteGoogleClientId =
       import.meta.env?.NEXT_PUBLIC_GOOGLE_CLIENT_ID ||
       import.meta.env?.VITE_GOOGLE_CLIENT_ID ||
-      '';
-    viteGeminiApiKey =
-      import.meta.env?.VITE_GEMINI_API_KEY ||
-      import.meta.env?.NEXT_PUBLIC_GEMINI_API_KEY ||
       '';
   } catch {
     // ignore in non-Vite runtimes (e.g. tsx unit tests)
@@ -79,18 +72,10 @@ function readBuildEnv(): {
       ''
   );
 
-  const geminiApiKey =
-    viteGeminiApiKey ||
-    procEnv?.VITE_GEMINI_API_KEY ||
-    procEnv?.NEXT_PUBLIC_GEMINI_API_KEY ||
-    procEnv?.GEMINI_API_KEY ||
-    '';
-
   return {
     supabaseUrl: String(supabaseUrl).trim(),
     supabaseAnonKey: String(supabaseAnonKey).trim(),
     googleClientId: envGoogleClientId || DEFAULT_GOOGLE_CLIENT_ID,
-    geminiApiKey: String(geminiApiKey).trim(),
   };
 }
 
@@ -101,25 +86,28 @@ export function getEnvAuthConfig(): SupabaseAuthConfig {
 export function loadAuthConfig(): SupabaseAuthConfig {
   const envCfg = readBuildEnv();
 
-  let localConfig: Partial<SupabaseAuthConfig> = {};
+  let localConfig: Partial<SupabaseAuthConfig> & { geminiApiKey?: unknown } = {};
   const storage = getSafeLocalStorage();
   const stored = readSafeStorageItem(storage, CONFIG_STORAGE_KEY);
   if (stored) {
     try {
-      localConfig = JSON.parse(stored) as Partial<SupabaseAuthConfig>;
+      localConfig = JSON.parse(stored) as Partial<SupabaseAuthConfig> & { geminiApiKey?: unknown };
+      // Automatically scrub legacy client-stored Gemini API keys if any existed from older builds
+      if ('geminiApiKey' in localConfig) {
+        const { geminiApiKey: _scrubbed, ...clean } = localConfig;
+        writeSafeStorageItem(storage, CONFIG_STORAGE_KEY, JSON.stringify(clean));
+      }
     } catch {
       // ignore malformed JSON
     }
   }
 
   const localGoogleClientId = sanitizeGoogleClientId(localConfig.googleClientId);
-  const localGeminiApiKey = String(localConfig.geminiApiKey || '').trim();
 
   return {
     supabaseUrl: localConfig.supabaseUrl?.trim() || envCfg.supabaseUrl,
     supabaseAnonKey: localConfig.supabaseAnonKey?.trim() || envCfg.supabaseAnonKey,
     googleClientId: localGoogleClientId || envCfg.googleClientId,
-    geminiApiKey: localGeminiApiKey || envCfg.geminiApiKey,
   };
 }
 
@@ -131,8 +119,6 @@ export function saveAuthConfig(config: Partial<SupabaseAuthConfig>): SupabaseAut
       config.supabaseAnonKey !== undefined ? config.supabaseAnonKey.trim() : current.supabaseAnonKey,
     googleClientId:
       config.googleClientId !== undefined ? config.googleClientId.trim() : current.googleClientId,
-    geminiApiKey:
-      config.geminiApiKey !== undefined ? config.geminiApiKey.trim() : current.geminiApiKey,
   };
 
   writeSafeStorageItem(getSafeLocalStorage(), CONFIG_STORAGE_KEY, JSON.stringify(next));

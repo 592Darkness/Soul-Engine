@@ -783,7 +783,7 @@ export const StudioSettingsView: React.FC<StudioSettingsViewProps> = ({
                 </button>
               ))}
             </div>
-            <div className="mt-3 flex items-center gap-2">
+            <div className="mt-3 flex flex-wrap items-center gap-2.5">
               <input
                 type="text"
                 placeholder="Custom model ID override (e.g. custom-text-model)"
@@ -794,6 +794,26 @@ export const StudioSettingsView: React.FC<StudioSettingsViewProps> = ({
                 }}
                 className="w-full sm:max-w-md min-h-[38px] rounded-xl border border-[#E1E6F0] dark:border-[#2C2C36] bg-[#F4F6FB] dark:bg-[#0E0E11] px-3 text-xs"
               />
+              <div className="flex items-center gap-2">
+                <label htmlFor="vision-model-select" className="text-[11px] font-medium text-[#5F677A] dark:text-[#9898A6] whitespace-nowrap">
+                  Vision / Screenshot Model:
+                </label>
+                <select
+                  id="vision-model-select"
+                  value={settings.visionModel || ''}
+                  onChange={(e) =>
+                    onUpdateSettings({ visionModel: e.target.value ? e.target.value : undefined })
+                  }
+                  className="min-h-[38px] rounded-xl border border-[#E1E6F0] dark:border-[#2C2C36] bg-[#F4F6FB] dark:bg-[#0E0E11] px-2.5 text-xs"
+                >
+                  <option value="">Same as active text model</option>
+                  {TEXT_GENERATION_MODELS.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
           </div>
 

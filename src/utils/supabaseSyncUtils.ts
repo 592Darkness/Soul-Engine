@@ -49,6 +49,8 @@ export interface SupabaseMessageRow {
   role: 'user' | 'soul';
   content: string;
   voice_note?: VoiceNoteAttachment | null;
+  audio_url?: string | null;
+  audio_duration?: number | null;
   data: ChatMessage & { voice_note?: VoiceNoteAttachment };
   created_at: string;
 }
@@ -112,6 +114,7 @@ export interface SupabaseDiaryRow {
   user_id: string;
   soul_id: string;
   date_str: string;
+  date_key?: string | null;
   title: string;
   entry: string;
   mood: string;
@@ -515,6 +518,13 @@ export function serializeMessageRow(
 }
 
 export function deserializeMessageRow(row: Partial<SupabaseMessageRow>): ChatMessage | null {
+  const colAudioUrl =
+    typeof row.audio_url === 'string' && row.audio_url.trim() ? row.audio_url.trim() : '';
+  const colDuration =
+    typeof row.audio_duration === 'number' && Number.isFinite(row.audio_duration)
+      ? row.audio_duration
+      : undefined;
+
   if (row.data && typeof row.data === 'object') {
     const raw = row.data as ChatMessage & { voice_note?: unknown };
     const id = String(raw.id || row.id || '').trim();
@@ -525,7 +535,28 @@ export function deserializeMessageRow(row: Partial<SupabaseMessageRow>): ChatMes
       Array.isArray(raw.variants) && raw.variants.length > 0
         ? raw.variants.map((v) => String(v ?? ''))
         : [String(row.content || '')];
-    const voiceNote = normalizeVoiceNote(row.voice_note ?? raw.voiceNote ?? raw.voice_note);
+    const baseVoiceNote = normalizeVoiceNote(row.voice_note ?? raw.voiceNote ?? raw.voice_note);
+    const voiceNote: VoiceNoteAttachment | undefined = baseVoiceNote
+      ? {
+          ...baseVoiceNote,
+          ...(colAudioUrl && !baseVoiceNote.audioUrl ? { audioUrl: colAudioUrl } : {}),
+          ...(colDuration !== undefined && (!baseVoiceNote.durationSec || baseVoiceNote.durationSec <= 0)
+            ? { durationSec: colDuration }
+            : {}),
+        }
+      : colAudioUrl
+        ? {
+            audioUrl: colAudioUrl,
+            durationSec: colDuration ?? 0,
+            transcript: variants[0] || String(row.content || ''),
+            voiceName: '',
+          }
+        : undefined;
+    const resolvedAudioUrl =
+      (typeof raw.audioUrl === 'string' && raw.audioUrl.trim()) ||
+      voiceNote?.audioUrl ||
+      colAudioUrl ||
+      undefined;
     const { voice_note: _ignoredSnake, ...cleanRaw } = raw;
     return {
       ...cleanRaw,
@@ -535,12 +566,23 @@ export function deserializeMessageRow(row: Partial<SupabaseMessageRow>): ChatMes
       activeVariantIndex:
         typeof raw.activeVariantIndex === 'number' ? raw.activeVariantIndex : 0,
       createdAt: createdMs,
+      ...(resolvedAudioUrl && !cleanRaw.audioUrl && !voiceNote ? { audioUrl: resolvedAudioUrl } : {}),
       ...(voiceNote ? { voiceNote } : {}),
     };
   }
 
   if (!row.id) return null;
-  const fallbackVoiceNote = normalizeVoiceNote(row.voice_note);
+  const baseFallbackVoice = normalizeVoiceNote(row.voice_note);
+  const fallbackVoiceNote: VoiceNoteAttachment | undefined = baseFallbackVoice
+    ? baseFallbackVoice
+    : colAudioUrl
+      ? {
+          audioUrl: colAudioUrl,
+          durationSec: colDuration ?? 0,
+          transcript: String(row.content || ''),
+          voiceName: '',
+        }
+      : undefined;
   return {
     id: String(row.id),
     role: row.role === 'user' ? 'user' : 'soul',

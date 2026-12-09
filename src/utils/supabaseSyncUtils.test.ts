@@ -803,6 +803,35 @@ test('serializeMessageRow persists lightweight audioUrl in voice_note and omits 
   assert.equal(roundTripped.voiceNote?.audioDataUrl, undefined);
 });
 
+test('deserializeMessageRow hydrates top-level audio_url and audio_duration columns when voice_note is absent', () => {
+  const row = {
+    id: 'msg-server-vn',
+    user_id: 'user-1',
+    soul_id: 'soul-aria',
+    role: 'soul' as const,
+    content: 'Hey, thinking of you!',
+    audio_url: 'https://cdn.example.com/soul-assets/voice-notes/soul-aria/1700000020000.wav',
+    audio_duration: 6.4,
+    data: {
+      id: 'msg-server-vn',
+      role: 'soul' as const,
+      variants: ['Hey, thinking of you!'],
+      activeVariantIndex: 0,
+      createdAt: 1700000020000,
+    },
+    created_at: new Date(1700000020000).toISOString(),
+  };
+
+  const hydrated = deserializeMessageRow(row);
+  assert.ok(hydrated);
+  assert.equal(
+    hydrated.voiceNote?.audioUrl,
+    'https://cdn.example.com/soul-assets/voice-notes/soul-aria/1700000020000.wav'
+  );
+  assert.equal(hydrated.voiceNote?.durationSec, 6.4);
+  assert.equal(hydrated.voiceNote?.transcript, 'Hey, thinking of you!');
+});
+
 test('serializeSoulMetadataPatch excludes avatarUrl, portraitUrl, and mindMap on routine updates', () => {
   const soul = makeTestSoul();
   const patch = serializeSoulMetadataPatch(soul, { includePortrait: false });
