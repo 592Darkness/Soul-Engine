@@ -1,0 +1,3037 @@
+import express from 'express';
+import http from 'http';
+import crypto from 'crypto';
+import dotenv from 'dotenv';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import * as webPush from 'web-push';
+import { WebSocketServer, WebSocket } from 'ws';
+import {
+  GoogleGenAI,
+  LiveServerMessage,
+  Modality,
+  ThinkingLevel,
+  Type,
+} from '@google/genai';
+import * as cheerio from 'cheerio';
+import {
+  FatalApiError,
+  formatGeminiErrorPayload,
+  isAbortError,
+  withAutoRetry,
+} from './src/utils/retryEngine';
+import {
+  fetchWithSsrfProtection,
+  sanitizeOutgoingHeaders,
+  validateExternalHttpUrl,
+} from './src/utils/ssrfGuard';
+import {
+  ALL_VOICE_IDS,
+  CORE_LIVE_VOICES,
+  getLiveFallbackVoice,
+  getVoiceMeta,
+  isValidVoiceId,
+  normalizeCoreVoice,
+} from './src/constants/geminiVoices';
+import {
+  createWorkspaceServerDeps,
+  exchangeWorkspaceCodeForUser,
+  extractBearerJwt,
+  getOrRefreshWorkspaceTokenForUser,
+  verifySupabaseUserJwt,
+} from './src/utils/googleWorkspaceServer';
+import {
+  executeLockedVoiceTtsWithFallback,
+  isRateLimitOrQuotaError,
+} from './src/utils/ttsModelFallback';
+
+dotenv.config();
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const IS_PRODUCTION =
+  process.env.NODE_ENV === 'production' ||
+  Boolean(process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_PUBLIC_DOMAIN);
+const PORT = IS_PRODUCTION ? Number(process.env.PORT || 3000) : 3000;
+const DEFAULT_CHAT_MODEL = 'gemini-3.1-flash-lite';
+const ALLOWED_CHAT_MODELS = new Set([
+  'gemini-3.1-flash-lite',
+  'gemini-4-hydrogen',
+]);
+const VALID_VOICES = ALL_VOICE_IDS;
+
+function ensureWavBuffer(
+  base64Data: string,
+  sampleRate = 24000
+): { buffer: Buffer; rawPcmBase64: string; mimeType: string } {
+  const rawBuf = Buffer.from(base64Data, 'base64');
+  if (rawBuf.length >= 44 && rawBuf.subarray(0, 4).toString('ascii') === 'RIFF') {
+    const pcmBuf = rawBuf.subarray(44);
+    return {
+      buffer: rawBuf,
+      rawPcmBase64: pcmBuf.toString('base64'),
+      mimeType: 'audio/wav',
+    };
+  }
+  const header = Buffer.alloc(44);
+  const dataLen = rawBuf.length;
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + dataLen, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); // PCM format
+  header.writeUInt16LE(1, 22); // mono
+  header.writeUInt32LE(sampleRate, 24); // 24kHz
+  header.writeUInt32LE(sampleRate * 2, 28); // byte rate
+  header.writeUInt16LE(2, 32); // block align
+  header.writeUInt16LE(16, 34); // 16-bit
+  header.write('data', 36);
+  header.writeUInt32LE(dataLen, 40);
+
+  return {
+    buffer: Buffer.concat([header, rawBuf]),
+    rawPcmBase64: base64Data,
+    mimeType: 'audio/wav',
+  };
+}
+
+function buildTtsStylePrompt(params: {
+  voiceStyle?: string;
+  vocalDelivery?: string;
+  clonedVoiceProfile?: string;
+  voiceLanguage?: string;
+}): string {
+  const parts = [
+    params.vocalDelivery?.trim(),
+    params.voiceStyle?.trim(),
+    params.clonedVoiceProfile?.trim(),
+    params.voiceLanguage && params.voiceLanguage !== 'en-US'
+      ? `Spoken language: ${params.voiceLanguage}`
+      : '',
+  ].filter(Boolean);
+  // Deduplicate identical strings (e.g. when vocalDelivery === voiceStyle)
+  const unique = Array.from(new Set(parts));
+  return unique.join('. ');
+}
+
+const ai = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+    retryOptions: { attempts: 1 },
+  },
+});
+
+const ttsAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+    retryOptions: { attempts: 1 },
+  },
+});
+
+const liveAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+  },
+});
+
+function formatApiError(err: unknown): { status: number; message: string } {
+  return formatGeminiErrorPayload(err, Boolean(process.env.GEMINI_API_KEY));
+}
+
+function resolveThinkingLevel(
+  model: string,
+  requested?: string
+): ThinkingLevel | undefined {
+  if (model === 'gemini-3.1-flash-lite') {
+    return ThinkingLevel.MINIMAL;
+  }
+  if (requested === 'HIGH') return ThinkingLevel.HIGH;
+  if (requested === 'MEDIUM') return ThinkingLevel.MEDIUM;
+  return ThinkingLevel.LOW;
+}
+
+// ============================================================================
+// Community Souls Feed (Empty by default; user-published Souls only)
+// ============================================================================
+interface CommunitySoulCard {
+  id: string;
+  featured: boolean;
+  author: string;
+  likes: number;
+  downloads: number;
+  soul: Record<string, unknown>;
+}
+
+const communityFeed: CommunitySoulCard[] = [];
+
+// ============================================================================
+// Invite-Only Multi-User Rooms (Server-Authoritative WebSocket State)
+// ============================================================================
+interface RoomParticipant {
+  clientId: string;
+  name: string;
+  joinedAt: number;
+}
+
+interface RoomMessage {
+  id: string;
+  senderType: 'human' | 'soul';
+  senderName: string;
+  soulId?: string;
+  text: string;
+  createdAt: number;
+}
+
+interface MultiUserRoom {
+  code: string;
+  title: string;
+  hostName: string;
+  createdAt: number;
+  participants: Map<string, RoomParticipant>;
+  sockets: Map<string, WebSocket>;
+  messages: RoomMessage[];
+}
+
+const activeRooms = new Map<string, MultiUserRoom>();
+
+function serializeRoomState(room: MultiUserRoom) {
+  return {
+    type: 'room:state',
+    code: room.code,
+    title: room.title,
+    hostName: room.hostName,
+    participants: Array.from(room.participants.values()),
+    messages: room.messages.slice(-80),
+  };
+}
+
+function broadcastRoom(room: MultiUserRoom, payload: Record<string, unknown>) {
+  const json = JSON.stringify(payload);
+  for (const sock of room.sockets.values()) {
+    if (sock.readyState === WebSocket.OPEN) {
+      sock.send(json);
+    }
+  }
+}
+
+const app = express();
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '20mb' }));
+
+const STREAM_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
+
+function extractHttpStatus(err: unknown): number {
+  if (!err || typeof err !== 'object') return 0;
+  return Number(
+    (err as { status?: unknown; statusCode?: unknown; httpStatus?: unknown }).status ??
+      (err as { statusCode?: unknown }).statusCode ??
+      (err as { httpStatus?: unknown }).httpStatus ??
+      0
+  );
+}
+
+function isStreamModelOrConfigError(err: unknown): boolean {
+  if (!err) return false;
+  const status = extractHttpStatus(err);
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    status === 404 ||
+    status === 400 ||
+    /\b404\b|not[ _]?found|INVALID_ARGUMENT|unsupported model/i.test(msg)
+  );
+}
+
+function isAuthError(err: unknown): boolean {
+  const status = extractHttpStatus(err);
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    status === 401 ||
+    status === 403 ||
+    /PERMISSION_DENIED|API_KEY_INVALID|invalid api key|api key was rejected/i.test(msg)
+  );
+}
+
+function extractResponseText(response: {
+  text?: string;
+  candidates?: Array<{
+    content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+  }>;
+}): string {
+  if (typeof response.text === 'string' && response.text.trim()) {
+    return response.text;
+  }
+  const parts = response.candidates?.[0]?.content?.parts;
+  if (!Array.isArray(parts)) return '';
+  return parts
+    .filter((p) => !p.thought && typeof p.text === 'string')
+    .map((p) => p.text)
+    .join('');
+}
+
+// 1. Streaming Chat (supports Multimodal Image Vision + Google Search + URL Context + Resilient Retry)
+app.post('/api/chat/stream', async (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+
+  const abortController = new AbortController();
+  let clientClosed = false;
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+      abortController.abort();
+    }
+  });
+
+  const sendEvent = (payload: Record<string, unknown>) => {
+    if (!clientClosed && !res.writableEnded) {
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    }
+  };
+
+  try {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      sendEvent({
+        error:
+          'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets to chat with Souls.',
+      });
+      res.end();
+      return;
+    }
+
+    const { model: reqModel, thinkingMode, systemInstruction, contents, webSearchEnabled, hasUrls } =
+      req.body as {
+        model?: string;
+        thinkingMode?: string;
+        systemInstruction?: string;
+        contents?: Array<{
+          role: 'user' | 'model';
+          parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
+        }>;
+        webSearchEnabled?: boolean;
+        hasUrls?: boolean;
+      };
+
+    if (!Array.isArray(contents) || contents.length === 0) {
+      sendEvent({ error: 'Conversation contents are required.' });
+      res.end();
+      return;
+    }
+
+    const model = ALLOWED_CHAT_MODELS.has(reqModel || '') ? reqModel! : DEFAULT_CHAT_MODEL;
+    const baseTools: Array<Record<string, Record<string, never>>> = [];
+    if (hasUrls) baseTools.push({ urlContext: {} });
+    const tools: Array<Record<string, Record<string, never>>> = webSearchEnabled
+      ? [{ googleSearch: {} }, ...baseTools]
+      : baseTools;
+
+    const sourceMap = new Map<string, { title: string; uri: string }>();
+    let fullText = '';
+    let finishReason = '';
+
+    const collectGroundingSources = (
+      candidates?: Array<{
+        groundingMetadata?: {
+          groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+        };
+      }>
+    ) => {
+      const chunks = candidates?.[0]?.groundingMetadata?.groundingChunks;
+      if (!Array.isArray(chunks)) return;
+      for (const gc of chunks) {
+        const uri = gc.web?.uri;
+        if (uri && !sourceMap.has(uri)) {
+          sourceMap.set(uri, {
+            title: gc.web?.title || uri,
+            uri,
+          });
+        }
+      }
+    };
+
+    const runStreamPass = async (
+      targetModel: string,
+      includeThinking: boolean,
+      passTools: Array<Record<string, Record<string, never>>>
+    ) => {
+      const targetThinkingLevel = includeThinking
+        ? resolveThinkingLevel(targetModel, thinkingMode)
+        : undefined;
+
+      const stream = await ai.models.generateContentStream({
+        model: targetModel,
+        contents,
+        config: {
+          abortSignal: abortController.signal,
+          systemInstruction: systemInstruction || undefined,
+          ...(targetThinkingLevel ? { thinkingConfig: { thinkingLevel: targetThinkingLevel } } : {}),
+          ...(passTools.length > 0 ? { tools: passTools } : {}),
+        },
+      });
+
+      for await (const chunk of stream) {
+        if (clientClosed) break;
+        const chunkReason =
+          chunk.candidates?.[0]?.finishReason ||
+          (chunk as { promptFeedback?: { blockReason?: string } }).promptFeedback?.blockReason;
+        if (chunkReason) {
+          finishReason = String(chunkReason);
+        }
+        if (chunk.text) {
+          fullText += chunk.text;
+          sendEvent({ chunk: chunk.text });
+        }
+        collectGroundingSources(chunk.candidates);
+      }
+    };
+
+    let activeTools = tools;
+    let searchFallbackUsed = false;
+
+    try {
+      await withAutoRetry(
+        async () => {
+          if (fullText.length > 0) {
+            throw new FatalApiError('Stream interrupted after partial output.');
+          }
+          try {
+            await runStreamPass(model, true, activeTools);
+          } catch (err) {
+            const status = extractHttpStatus(err);
+            const msg = err instanceof Error ? err.message : String(err);
+            const isRateLimited =
+              status === 429 || /RESOURCE_EXHAUSTED|429|rate limit|quota/i.test(msg);
+
+            if (
+              !searchFallbackUsed &&
+              webSearchEnabled &&
+              fullText.length === 0 &&
+              !isAbortError(err) &&
+              !abortController.signal.aborted &&
+              (isRateLimited || isStreamModelOrConfigError(err))
+            ) {
+              searchFallbackUsed = true;
+              activeTools = baseTools;
+              await runStreamPass(model, true, activeTools);
+              return;
+            }
+
+            if (isStreamModelOrConfigError(err)) {
+              throw new FatalApiError(msg, status || undefined);
+            }
+            throw err;
+          }
+        },
+        {
+          signal: abortController.signal,
+          maxRetries: 1,
+          onRetry: (info) => {
+            sendEvent({
+              retrying: true,
+              attempt: info.attempt,
+              delayMs: info.delayMs,
+              reason: info.reason,
+            });
+          },
+        }
+      );
+    } catch (primaryErr) {
+      if (
+        isAbortError(primaryErr) ||
+        clientClosed ||
+        abortController.signal.aborted ||
+        isAuthError(primaryErr) ||
+        fullText.length > 0 ||
+        !isStreamModelOrConfigError(primaryErr)
+      ) {
+        throw primaryErr;
+      }
+    }
+
+    if (!fullText.trim() && !clientClosed && !abortController.signal.aborted) {
+      const fallbackResponse = await ai.models.generateContent({
+        model: STREAM_FALLBACK_MODEL,
+        contents,
+        config: {
+          abortSignal: abortController.signal,
+          systemInstruction: systemInstruction || undefined,
+          ...(baseTools.length > 0 ? { tools: baseTools } : {}),
+        },
+      });
+
+      const responseReason =
+        fallbackResponse.candidates?.[0]?.finishReason ||
+        (fallbackResponse as { promptFeedback?: { blockReason?: string } }).promptFeedback
+          ?.blockReason;
+      if (responseReason) {
+        finishReason = String(responseReason);
+      }
+
+      const fallbackText = extractResponseText(fallbackResponse).trim();
+      if (fallbackText) {
+        fullText = fallbackText;
+        sendEvent({ chunk: fallbackText });
+        collectGroundingSources(fallbackResponse.candidates);
+      } else {
+        sendEvent({
+          error: `Empty response from ${model} (finishReason=${finishReason || 'none'})`,
+        });
+        if (!res.writableEnded) res.end();
+        return;
+      }
+    }
+
+    if (sourceMap.size > 0) {
+      sendEvent({ sources: Array.from(sourceMap.values()).slice(0, 6) });
+    }
+
+    sendEvent({ done: true });
+    if (!res.writableEnded) res.end();
+  } catch (err) {
+    if (!isAbortError(err) && !clientClosed) {
+      const formatted = formatApiError(err);
+      sendEvent({ error: formatted.message });
+    }
+    if (!res.writableEnded) res.end();
+  }
+});
+
+// 2. Multi-Tier Memory Consolidation & Cumulative 6-Layer Mind Map Synthesis
+app.post('/api/memory/consolidate', async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({
+        error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const {
+      soulName,
+      userName,
+      recentTranscript,
+      existingMemories,
+      mediumMemoriesToCascade,
+      currentMindMap,
+      currentLearnedContext,
+    } = req.body as {
+      soulName: string;
+      userName: string;
+      recentTranscript: string;
+      existingMemories: string[];
+      mediumMemoriesToCascade?: string[];
+      currentMindMap?: {
+        coreBeliefs?: string[];
+        emotionalTrajectory?: string;
+        activeGoals?: string[];
+        relationshipDynamic?: string;
+        openThreads?: string[];
+        learnedFacts?: string[];
+      };
+      currentLearnedContext?: string;
+    };
+
+    if (!recentTranscript || !recentTranscript.trim()) {
+      res.status(400).json({ error: 'No recent transcript provided to consolidate.' });
+      return;
+    }
+
+    const shouldCascade = Array.isArray(mediumMemoriesToCascade) && mediumMemoriesToCascade.length >= 4;
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+
+    const response = await withAutoRetry(
+      () =>
+        ai.models.generateContent({
+          model: DEFAULT_CHAT_MODEL,
+          contents: `Analyze this recent WhatsApp-style text thread between ${userName || 'User'} and ${soulName}.
+1. Extract up to 3 genuinely new concrete memories: mark conversational updates as tier "medium", and durable facts/events/preferences/milestones as tier "long". Avoid repeating existing memories.
+2. Produce a CUMULATIVE Mind Map delta (mindMapPatch) that deepens ${soulName}'s evolving mental model WITHOUT erasing prior insights. Only add genuinely new entries to arrays or mark resolved items when finished.
+${shouldCascade ? `3. ALSO compress these ${mediumMemoriesToCascade.length} medium-term memories into ONE overarching cascadedSummary sentence preserving long-arc continuity:\n${mediumMemoriesToCascade.map((m) => `- ${m}`).join('\n')}` : ''}
+
+Existing memories (do not duplicate):
+${(existingMemories || []).slice(0, 24).map((m) => `- ${m}`).join('\n') || 'None yet'}
+
+Previous Learned Context: ${currentLearnedContext || 'None'}
+Existing 6-Layer Mind Map:
+- Core Beliefs: ${(currentMindMap?.coreBeliefs || []).join(' | ') || 'None yet'}
+- Emotional Trajectory: ${currentMindMap?.emotionalTrajectory || 'Neutral'}
+- Active Goals: ${(currentMindMap?.activeGoals || []).join(' | ') || 'None yet'}
+- Relationship Dynamic: ${currentMindMap?.relationshipDynamic || 'Building rapport'}
+- Open Threads: ${(currentMindMap?.openThreads || []).join(' | ') || 'None yet'}
+- Learned Facts: ${(currentMindMap?.learnedFacts || []).join(' | ') || 'None yet'}
+
+Recent Transcript:
+${recentTranscript}`,
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            memories: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  summary: { type: Type.STRING },
+                  category: { type: Type.STRING },
+                  tier: { type: Type.STRING, description: 'medium or long' },
+                  importance: { type: Type.INTEGER },
+                },
+                required: ['summary', 'category', 'tier', 'importance'],
+              },
+            },
+            cascadedSummary: { type: Type.STRING },
+            learnedContext: { type: Type.STRING },
+            mindMapPatch: {
+              type: Type.OBJECT,
+              properties: {
+                coreBeliefs: { type: Type.ARRAY, items: { type: Type.STRING } },
+                emotionalTrajectory: { type: Type.STRING },
+                activeGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
+                resolvedGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
+                relationshipDynamic: { type: Type.STRING },
+                openThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
+                resolvedThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
+                learnedFacts: { type: Type.ARRAY, items: { type: Type.STRING } },
+                evolutionSummary: { type: Type.STRING },
+              },
+            },
+          },
+          required: ['memories', 'learnedContext', 'mindMapPatch'],
+        },
+      },
+    }),
+    { signal: ac.signal }
+  );
+
+    const parsed = JSON.parse((response.text || '{}').trim());
+    res.json(parsed);
+  } catch (err) {
+    const formatted = formatApiError(err);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+function parseLooseJsonObject(rawText: string): Record<string, unknown> {
+  const trimmed = (rawText || '').trim();
+  if (!trimmed) return {};
+  try {
+    return JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    const match = trimmed.match(/\{[\s\S]*\}/);
+    if (match) {
+      return JSON.parse(match[0]) as Record<string, unknown>;
+    }
+    throw new Error('Could not parse JSON from model response.');
+  }
+}
+
+// 2b. Autonomous Post-Turn Living Tracker, Mind Map & Event Pruning (High-RPD Lite Model)
+app.post('/api/memory/post-turn-extract', async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({ error: 'GEMINI_API_KEY is missing.' });
+      return;
+    }
+
+    const {
+      soulName,
+      userName,
+      userMessage,
+      assistantReply,
+      currentDateTimeISO,
+      timeZone,
+      existingMemories,
+      activeGoals,
+      openThreads,
+      learnedFacts,
+      sharedNotes,
+      activeEvents,
+    } = req.body as {
+      soulName: string;
+      userName: string;
+      userMessage: string;
+      assistantReply: string;
+      currentDateTimeISO?: string;
+      timeZone?: string;
+      existingMemories?: string[];
+      activeGoals?: string[];
+      openThreads?: string[];
+      learnedFacts?: string[];
+      sharedNotes?: string;
+      activeEvents?: Array<{
+        id: string;
+        title: string;
+        dateTimeISO: string;
+        notes?: string;
+        source?: string;
+      }>;
+    };
+
+    if (!assistantReply?.trim() && !userMessage?.trim()) {
+      res.status(400).json({ error: 'User message or assistant reply is required.' });
+      return;
+    }
+
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+
+    const eventsList =
+      (activeEvents || [])
+        .slice(0, 15)
+        .map(
+          (ev) =>
+            `- [id=${ev.id}] (${ev.source || 'local'}) "${ev.title}" @ ${ev.dateTimeISO}${ev.notes ? ` — ${ev.notes}` : ''}`
+        )
+        .join('\n') || 'None';
+
+    const promptText = `You are a quiet background memory & task lifecycle extractor for "${soulName}" chatting with "${userName || 'User'}".
+Current local reference time: ${currentDateTimeISO || new Date().toISOString()} (${timeZone || 'America/Guyana'}).
+
+Current Active State:
+- Active Goals: ${(activeGoals || []).join(' | ') || 'None'}
+- Open Threads: ${(openThreads || []).join(' | ') || 'None'}
+- Learned Facts: ${(learnedFacts || []).slice(0, 20).join(' | ') || 'None'}
+- Living Tracker (sharedNotes):
+${sharedNotes?.trim() || '(empty)'}
+- Active Schedule Events:
+${eventsList}
+- Existing Memories (DO NOT duplicate):
+${(existingMemories || []).slice(0, 24).map((m) => `- ${m}`).join('\n') || 'None'}
+
+Latest Exchange to Analyze:
+${userName || 'User'}: ${userMessage || '(no text)'}
+${soulName}: ${assistantReply || '(no text)'}
+
+Instructions:
+1. Extract ONLY genuinely new durable facts, preferences, commitments, reminders, or milestone episodes into newMemories (0-3 items), newGoals (0-2), newThreads (0-2), learnedFacts (0-3). Skip trivial chitchat and avoid duplicates of any existing item above.
+2. Only add newCalendarEvents (0-2) if a concrete future commitment/reminder/appointment has a clear date/time that you can resolve to an ISO 8601 timestamp relative to ${currentDateTimeISO || new Date().toISOString()} (${timeZone || 'America/Guyana'}).
+3. COMPLETION & PRUNING (Critical): Detect BOTH:
+   - Explicit confirmation ("I finished that", "done with the ceiling repair", "sent the invoice", "checked it off")
+   - Implicit contextual completion ("just got back from Zoe's event", "client loved the site we just launched", discussing a newly uploaded portrait that resolves a portrait/setup thread).
+   List finished items in completedGoals (matching Active Goals), resolvedThreads (matching Open Threads), and completedEventIds (exact event "id" from Active Schedule Events, primarily local events).
+4. LIVING TRACKER (sharedNotes): Set sharedNotesChanged=true ONLY if a new ongoing tracker/reminder should be added OR completed/done bullets/lines should be stripped from sharedNotes. When sharedNotesChanged=true, output the clean complete updatedSharedNotes keeping remaining active items intact and removing finished ones cleanly (output "" if all notes are now cleared). If nothing changed in sharedNotes, set sharedNotesChanged=false and updatedSharedNotes="".
+5. Set evolutionSummary to a brief 1-sentence log note if any item was added or pruned, else "".`;
+
+    const runWithLite = async () => {
+      const response = await withAutoRetry(
+        () =>
+          ai.models.generateContent({
+            model: DEFAULT_CHAT_MODEL,
+            contents: promptText,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  newMemories: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        summary: { type: Type.STRING },
+                        category: { type: Type.STRING },
+                        tier: { type: Type.STRING },
+                        importance: { type: Type.INTEGER },
+                      },
+                      required: ['summary', 'category', 'tier', 'importance'],
+                    },
+                  },
+                  newGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  newThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  learnedFacts: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  newCalendarEvents: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        title: { type: Type.STRING },
+                        dateTimeISO: { type: Type.STRING },
+                        endDateTimeISO: { type: Type.STRING },
+                        notes: { type: Type.STRING },
+                      },
+                      required: ['title', 'dateTimeISO'],
+                    },
+                  },
+                  completedGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  resolvedThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  completedEventIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  sharedNotesChanged: { type: Type.BOOLEAN },
+                  updatedSharedNotes: { type: Type.STRING },
+                  evolutionSummary: { type: Type.STRING },
+                },
+                required: [
+                  'newMemories',
+                  'newGoals',
+                  'newThreads',
+                  'learnedFacts',
+                  'newCalendarEvents',
+                  'completedGoals',
+                  'resolvedThreads',
+                  'completedEventIds',
+                  'sharedNotesChanged',
+                  'updatedSharedNotes',
+                  'evolutionSummary',
+                ],
+              },
+            },
+          }),
+        { signal: ac.signal, maxRetries: 1 }
+      );
+      return parseLooseJsonObject(response.text || '{}');
+    };
+
+    const runWithGemmaFallback = async () => {
+      const response = await ai.models.generateContent({
+        model: 'gemma-4-31b',
+        contents: `${promptText}
+
+Return ONLY valid JSON with keys:
+{
+  "newMemories": [{"summary": string, "category": "fact"|"episode"|"preference"|"relationship", "tier": "medium"|"long", "importance": 1|2|3}],
+  "newGoals": string[],
+  "newThreads": string[],
+  "learnedFacts": string[],
+  "newCalendarEvents": [{"title": string, "dateTimeISO": string, "endDateTimeISO"?: string, "notes"?: string}],
+  "completedGoals": string[],
+  "resolvedThreads": string[],
+  "completedEventIds": string[],
+  "sharedNotesChanged": boolean,
+  "updatedSharedNotes": string,
+  "evolutionSummary": string
+}`,
+      });
+      return parseLooseJsonObject(response.text || '{}');
+    };
+
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = await runWithLite();
+    } catch (liteErr) {
+      if (isRateLimitOrQuotaError(liteErr) && !ac.signal.aborted) {
+        parsed = await runWithGemmaFallback();
+      } else {
+        throw liteErr;
+      }
+    }
+
+    res.json(parsed);
+  } catch (err) {
+    const formatted = formatApiError(err);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// 3. Vector Embeddings for Semantic Recall
+app.post('/api/memory/embed', async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({ error: 'GEMINI_API_KEY is missing.' });
+      return;
+    }
+
+    const { texts, model } = req.body as { texts?: string[]; model?: string };
+    if (!Array.isArray(texts) || texts.length === 0) {
+      res.status(400).json({ error: 'texts array is required.' });
+      return;
+    }
+
+    const cleanTexts = texts.map((t) => String(t).slice(0, 1500)).filter(Boolean);
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+    const embeddingModel =
+      typeof model === 'string' && model.trim() ? model.trim() : 'gemini-embedding-2';
+    const result = await withAutoRetry(
+      () =>
+        ai.models.embedContent({
+          model: embeddingModel,
+          contents: cleanTexts,
+        }),
+      { signal: ac.signal }
+    );
+
+    const vectors = (result.embeddings || []).map((e) => e.values || []);
+    res.json({ embeddings: vectors });
+  } catch (err) {
+    const formatted = formatApiError(err);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// 4. Automated Daily Diary Entry
+app.post('/api/soul/diary', async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({ error: 'GEMINI_API_KEY is missing.' });
+      return;
+    }
+    const { soulName, userName, backstory, mindMap, recentTranscript } = req.body as {
+      soulName: string;
+      userName: string;
+      backstory: string;
+      mindMap?: {
+        emotionalTrajectory?: string;
+        activeGoals?: string[];
+        relationshipDynamic?: string;
+      };
+      recentTranscript: string;
+    };
+
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+    const response = await withAutoRetry(
+      () =>
+        ai.models.generateContent({
+          model: DEFAULT_CHAT_MODEL,
+          contents: `Write a short, grounded first-person private daily diary entry for ${soulName} reflecting on their day and recent texts with ${userName || 'their friend'}.
+Backstory context: ${backstory}
+Emotional state: ${mindMap?.emotionalTrajectory || 'Reflective'} | Active goals: ${(mindMap?.activeGoals || []).join(', ') || 'Stay present'}
+Recent texts:
+${recentTranscript || 'Quiet day catching up.'}`,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                entry: { type: Type.STRING },
+                mood: { type: Type.STRING },
+              },
+              required: ['title', 'entry', 'mood'],
+            },
+          },
+        }),
+      { signal: ac.signal }
+    );
+
+    res.json(JSON.parse((response.text || '{}').trim()));
+  } catch (err) {
+    const formatted = formatApiError(err);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// 5. AI WhatsApp Emoji Reaction + Facial Expression Selector
+app.post('/api/soul/react', async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.json({ emoji: 'none', expression: 'neutral' });
+      return;
+    }
+    const { soulName, traits, userText } = req.body as {
+      soulName: string;
+      traits?: string[];
+      userText: string;
+    };
+
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+    const response = await withAutoRetry(
+      () =>
+        ai.models.generateContent({
+          model: DEFAULT_CHAT_MODEL,
+          contents: `You are ${soulName} (${(traits || []).join(', ')}). A friend just texted you: "${userText}".
+Pick ONE WhatsApp reaction emoji from: ["❤️", "😂", "😮", "🔥", "👍", "🥺", "none"] and one facial expression from: ["neutral", "happy", "curious", "thoughtful", "amused", "caring", "surprised"].`,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                emoji: { type: Type.STRING },
+                expression: { type: Type.STRING },
+              },
+              required: ['emoji', 'expression'],
+            },
+          },
+        }),
+      { signal: ac.signal }
+    );
+
+    res.json(JSON.parse((response.text || '{}').trim()));
+  } catch {
+    res.json({ emoji: 'none', expression: 'neutral' });
+  }
+});
+
+// 6. Proactive Thought Bubble & Autonomous Check-In ("Act on its own")
+app.post('/api/soul/thought', async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({ error: 'GEMINI_API_KEY is missing.' });
+      return;
+    }
+    const {
+      soulName,
+      userName,
+      mood,
+      directive,
+      timeSummary,
+      upcomingSchedule,
+      sharedNotes,
+      mode,
+      recentTranscript,
+    } = req.body as {
+      soulName: string;
+      userName: string;
+      mood: string;
+      directive?: string;
+      timeSummary?: string;
+      upcomingSchedule?: string;
+      sharedNotes?: string;
+      mode: 'thought' | 'outreach';
+      recentTranscript?: string;
+    };
+
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+
+    if (mode === 'thought') {
+      const response = await withAutoRetry(
+        () =>
+          ai.models.generateContent({
+            model: DEFAULT_CHAT_MODEL,
+            contents: `Write a quick 1-sentence unspoken inner thought bubble for ${soulName} right now (mood: ${mood}, ${timeSummary || ''}) about ${userName || 'the user'} or their day. Keep it natural and concise. Never output timestamp brackets like [3:24 PM].`,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            },
+          }),
+        { signal: ac.signal }
+      );
+      res.json({ thought: (response.text || '').trim() });
+      return;
+    }
+
+    const response = await withAutoRetry(
+      () =>
+        ai.models.generateContent({
+          model: DEFAULT_CHAT_MODEL,
+          contents: `Send a natural unprompted WhatsApp text to ${userName || 'your friend'}.
+Live temporal context:
+${timeSummary || 'Today'}
+${upcomingSchedule ? `\nActive schedule:\n${upcomingSchedule}` : ''}
+${sharedNotes?.trim() ? `\nLiving Tracker & Shared Notes:\n${sharedNotes.trim()}` : ''}
+Proactive directive: ${directive || 'Quick casual check-in'}
+Recent chat context:
+${recentTranscript || 'No recent messages.'}`,
+          config: {
+            systemInstruction: `You are ${soulName} sending a spontaneous WhatsApp text. Keep it 1-2 short, natural sentences with zero asterisks or roleplay, and NEVER output timestamp brackets like [3:24 PM] in your message.`,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          },
+        }),
+      { signal: ac.signal }
+    );
+
+    res.json({ message: (response.text || '').trim() });
+  } catch (err) {
+    const formatted = formatApiError(err);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// 7. TTS Unary (Single-Call Locked-Voice Voice Note Synthesis: gemini-3.8-flash-lite-tts -> gemini-2.5-flash-tts on 429)
+app.post('/api/tts', async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({
+        error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const {
+      text,
+      voiceName,
+      voiceStyle,
+      vocalDelivery,
+      clonedVoiceProfile,
+      voiceLanguage,
+      model,
+    } = req.body as {
+      text?: string;
+      voiceName?: string;
+      voiceStyle?: string;
+      vocalDelivery?: string;
+      emotive?: boolean;
+      clonedVoiceProfile?: string;
+      voiceLanguage?: string;
+      model?: string;
+    };
+
+    if (!text || !text.trim()) {
+      res.status(400).json({ error: 'Text is required for voice synthesis.' });
+      return;
+    }
+
+    const spokenText = text.replace(/\s+/g, ' ').trim().slice(0, 1800);
+    const chosenVoice = normalizeCoreVoice(voiceName);
+    const combinedStyle = buildTtsStylePrompt({
+      voiceStyle,
+      vocalDelivery,
+      clonedVoiceProfile,
+      voiceLanguage,
+    });
+
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+
+    let synthResult: Awaited<ReturnType<typeof executeLockedVoiceTtsWithFallback<any>>>;
+    try {
+      synthResult = await executeLockedVoiceTtsWithFallback(
+        {
+          voiceName: chosenVoice,
+          speechStyle: combinedStyle || undefined,
+          spokenText,
+          preferredModel: typeof model === 'string' && model.trim() ? model.trim() : undefined,
+        },
+        async ({ model: chosenModel, voiceName: lockedVoice, speechStyle, spokenText: promptText }) => {
+          const timeoutSignal = AbortSignal.timeout(25000);
+          const requestSignal = AbortSignal.any
+            ? AbortSignal.any([ac.signal, timeoutSignal])
+            : timeoutSignal;
+
+          return ttsAi.models.generateContent({
+            model: chosenModel,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: promptText,
+                    ...(speechStyle ? { speechMetadata: { style: speechStyle } } : {}),
+                  },
+                ],
+              },
+            ],
+            config: {
+              abortSignal: requestSignal,
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: lockedVoice },
+                },
+              },
+            },
+          });
+        },
+        (resp) => Boolean(resp?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data),
+        { signal: ac.signal }
+      );
+    } catch (synthErr) {
+      if (ac.signal.aborted || isAbortError(synthErr)) {
+        if (!res.writableEnded) res.status(499).json({ error: 'Request aborted.' });
+        return;
+      }
+      if (isRateLimitOrQuotaError(synthErr)) {
+        res.status(429).json({
+          error: 'Gemini TTS rate limit reached on both primary and fallback models. Please try again shortly.',
+        });
+        return;
+      }
+      const formatted = formatApiError(synthErr);
+      res.status(formatted.status).json({ error: formatted.message });
+      return;
+    }
+
+    const candidate = synthResult.response?.candidates?.[0];
+    const finishReason = candidate?.finishReason;
+    const part = candidate?.content?.parts?.[0];
+    const base64Audio = part?.inlineData?.data;
+
+    if (!base64Audio) {
+      res.status(502).json({
+        error: `TTS generation failed (finishReason=${finishReason || 'unknown'}).`,
+      });
+      return;
+    }
+
+    const { buffer: wavBuffer, rawPcmBase64 } = ensureWavBuffer(base64Audio, 24000);
+    const pcmBytes = Math.max(0, wavBuffer.length - 44);
+    const durationSec = Math.round((pcmBytes / (24000 * 2)) * 10) / 10;
+    res.json({
+      audioBase64: wavBuffer.toString('base64'),
+      rawPcmBase64,
+      mimeType: 'audio/wav',
+      sampleRate: 24000,
+      durationSec,
+      voiceName: synthResult.voiceName,
+      modelUsed: synthResult.modelUsed,
+    });
+  } catch (err) {
+    const formatted = formatApiError(err);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// 8. Real-time Voice Audition Preview (locked voice with gemini-3.8-flash-lite-tts -> gemini-2.5-flash-tts 429 fallback)
+app.post('/api/voice-preview', async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({
+        error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const { voiceName, text, vocalDelivery, voiceStyle } = req.body as {
+      voiceName?: string;
+      text?: string;
+      vocalDelivery?: string;
+      voiceStyle?: string;
+    };
+
+    const chosenVoice = normalizeCoreVoice(voiceName);
+    const spokenText = (
+      (text && text.trim()) ||
+      getVoiceMeta(chosenVoice).sampleLine
+    ).slice(0, 400);
+    const combinedStyle = buildTtsStylePrompt({ vocalDelivery, voiceStyle });
+
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+
+    const synthResult = await executeLockedVoiceTtsWithFallback(
+      {
+        voiceName: chosenVoice,
+        speechStyle: combinedStyle || 'Warm, natural, expressive voice',
+        spokenText,
+      },
+      async ({ model, voiceName: lockedVoice, speechStyle, spokenText: promptText }) => {
+        const timeoutSignal = AbortSignal.timeout(25000);
+        const requestSignal = AbortSignal.any
+          ? AbortSignal.any([ac.signal, timeoutSignal])
+          : timeoutSignal;
+
+        return ttsAi.models.generateContent({
+          model,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: promptText,
+                  speechMetadata: {
+                    style: speechStyle || 'Warm, natural, expressive voice',
+                  },
+                },
+              ],
+            },
+          ],
+          config: {
+            abortSignal: requestSignal,
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: lockedVoice },
+              },
+            },
+          },
+        });
+      },
+      (resp) => Boolean(resp?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data),
+      { signal: ac.signal }
+    );
+
+    const base64Audio = synthResult.response?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+    if (!base64Audio) {
+      res.status(502).json({ error: 'No audio data was generated by Gemini TTS.' });
+      return;
+    }
+
+    const { buffer: wavBuffer, rawPcmBase64 } = ensureWavBuffer(base64Audio, 24000);
+    const pcmBytes = Math.max(0, wavBuffer.length - 44);
+    const durationSec = Math.round((pcmBytes / (24000 * 2)) * 10) / 10;
+    res.json({
+      audioBase64: wavBuffer.toString('base64'),
+      rawPcmBase64,
+      mimeType: 'audio/wav',
+      sampleRate: 24000,
+      durationSec,
+      voiceName: synthResult.voiceName,
+      modelUsed: synthResult.modelUsed,
+    });
+  } catch (err) {
+    const formatted = formatApiError(err);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// 9. Voice Cloning Profile Analyzer
+app.post('/api/voice-clone-analyze', async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({ error: 'GEMINI_API_KEY is missing.' });
+      return;
+    }
+    const { audioBase64, mimeType, sampleNotes } = req.body as {
+      audioBase64?: string;
+      mimeType?: string;
+      sampleNotes?: string;
+    };
+    if (!audioBase64) {
+      res.status(400).json({ error: 'Audio sample is required.' });
+      return;
+    }
+
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+    const transcriptRes = await withAutoRetry(
+      () =>
+        ai.models.generateContent({
+          model: 'gemini-3.5-transcribe',
+          contents: {
+            parts: [
+              { inlineData: { mimeType: mimeType || 'audio/webm', data: audioBase64 } },
+              { text: 'Transcribe this voice sample accurately.' },
+            ],
+          },
+        }),
+      { signal: ac.signal }
+    );
+
+    const profileRes = await withAutoRetry(
+      () =>
+        ai.models.generateContent({
+          model: DEFAULT_CHAT_MODEL,
+          contents: `Based on this uploaded voice sample transcript ("${(transcriptRes.text || '').trim()}") and user description ("${sampleNotes || 'natural voice sample'}"), recommend the closest base preset voiceName from ${JSON.stringify(Array.from(VALID_VOICES))}, a concise voiceStyle description, and a clonedVoiceProfile timbre/cadence instruction for TTS synthesis.`,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                voiceName: { type: Type.STRING },
+                voiceStyle: { type: Type.STRING },
+                clonedVoiceProfile: { type: Type.STRING },
+                transcript: { type: Type.STRING },
+              },
+              required: ['voiceName', 'voiceStyle', 'clonedVoiceProfile', 'transcript'],
+            },
+          },
+        }),
+      { signal: ac.signal }
+    );
+
+    const parsed = JSON.parse((profileRes.text || '{}').trim());
+    parsed.voiceName = normalizeCoreVoice(parsed.voiceName);
+    res.json(parsed);
+  } catch (err) {
+    const formatted = formatApiError(err);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// 10. Audio Transcription
+app.post('/api/transcribe', async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({
+        error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const { audioBase64, mimeType } = req.body as { audioBase64?: string; mimeType?: string };
+    if (!audioBase64) {
+      res.status(400).json({ error: 'Audio data is required.' });
+      return;
+    }
+
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+    const response = await withAutoRetry(
+      () =>
+        ai.models.generateContent({
+          model: 'gemini-3.5-transcribe',
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: mimeType || 'audio/webm',
+                  data: audioBase64,
+                },
+              },
+              { text: 'Transcribe this voice message accurately with natural punctuation.' },
+            ],
+          },
+        }),
+      { signal: ac.signal }
+    );
+
+    res.json({ text: (response.text || '').trim() });
+  } catch (err) {
+    const formatted = formatApiError(err);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// 11. Guided Soul Studio Architect
+app.post('/api/soul/assist', async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({
+        error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const { mode, concept, soulName, userName } = req.body as {
+      mode: 'architect' | 'proactive';
+      concept?: string;
+      soulName?: string;
+      userName?: string;
+    };
+
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+
+    if (mode === 'proactive') {
+      const response = await withAutoRetry(
+        () =>
+          ai.models.generateContent({
+            model: DEFAULT_CHAT_MODEL,
+            contents: concept || 'Write a warm, grounded WhatsApp check-in text.',
+            config: {
+              systemInstruction: `You are ${soulName || 'a close friend'} sending a spontaneous WhatsApp text to ${userName || 'the user'}. Keep it 1-2 sentences, conversational, and ZERO asterisks or roleplay.`,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            },
+          }),
+        { signal: ac.signal }
+      );
+      res.json({ message: (response.text || '').trim() });
+      return;
+    }
+
+    if (!concept || !concept.trim()) {
+      res.status(400).json({ error: 'Enter a short concept or archetype to generate Soul details.' });
+      return;
+    }
+
+    const response = await withAutoRetry(
+      () =>
+        ai.models.generateContent({
+          model: DEFAULT_CHAT_MODEL,
+          contents: `Design a grounded AI texting companion ("Soul") from this concept: "${concept.trim()}".
+IMPORTANT: They text strictly like a real human on WhatsApp/iMessage—NEVER use asterisks (*actions*) or roleplay narration in greeting or exampleMessage.`,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                name: { type: Type.STRING },
+                tagline: { type: Type.STRING },
+                pronouns: { type: Type.STRING },
+                relationship: { type: Type.STRING },
+                category: { type: Type.STRING },
+                appearance: { type: Type.STRING },
+                backstory: { type: Type.STRING },
+                keyMemories: { type: Type.STRING },
+                responseDirective: { type: Type.STRING },
+                exampleMessage: { type: Type.STRING },
+                greeting: { type: Type.STRING },
+                traits: { type: Type.ARRAY, items: { type: Type.STRING } },
+                interests: { type: Type.ARRAY, items: { type: Type.STRING } },
+                voiceStyle: { type: Type.STRING },
+              },
+              required: [
+                'name',
+                'tagline',
+                'pronouns',
+                'relationship',
+                'category',
+                'appearance',
+                'backstory',
+                'keyMemories',
+                'responseDirective',
+                'exampleMessage',
+                'greeting',
+                'traits',
+                'interests',
+                'voiceStyle',
+              ],
+            },
+          },
+        }),
+      { signal: ac.signal }
+    );
+
+    const parsed = parseStructuredJsonObject(response);
+    if (!parsed || typeof parsed.name !== 'string' || !parsed.name.trim()) {
+      res.status(502).json({
+        error: 'Soul Architect returned an empty response. Please try again.',
+      });
+      return;
+    }
+    res.json(parsed);
+  } catch (err) {
+    const formatted = formatApiError(err);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+const FULL_SOUL_RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    name: { type: Type.STRING },
+    aliases: { type: Type.STRING },
+    agePresence: { type: Type.STRING },
+    tagline: { type: Type.STRING },
+    pronouns: { type: Type.STRING },
+    relationship: { type: Type.STRING },
+    category: { type: Type.STRING },
+    appearance: { type: Type.STRING },
+    backstory: { type: Type.STRING },
+    worldview: { type: Type.STRING },
+    astrologySign: { type: Type.STRING },
+    temperament: { type: Type.STRING },
+    shadowTraits: { type: Type.STRING },
+    keyMemories: { type: Type.STRING },
+    responseDirective: { type: Type.STRING },
+    exampleMessage: { type: Type.STRING },
+    greeting: { type: Type.STRING },
+    systemPromptOverride: { type: Type.STRING },
+    dynamism: { type: Type.NUMBER },
+    voiceName: { type: Type.STRING },
+    voiceStyle: { type: Type.STRING },
+    voiceLanguage: { type: Type.STRING },
+    traits: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          label: { type: Type.STRING },
+          locked: { type: Type.BOOLEAN },
+        },
+        required: ['label', 'locked'],
+      },
+    },
+    interests: { type: Type.ARRAY, items: { type: Type.STRING } },
+    psychology: {
+      type: Type.OBJECT,
+      properties: {
+        emotionalBaseline: { type: Type.STRING },
+        attachmentStyle: { type: Type.STRING },
+        triggers: { type: Type.STRING },
+        stressResponse: { type: Type.STRING },
+        copingMechanisms: { type: Type.STRING },
+        vices: { type: Type.STRING },
+        lovesObsessions: { type: Type.STRING },
+        petPeeves: { type: Type.STRING },
+        hardBoundaries: { type: Type.STRING },
+      },
+      required: [
+        'emotionalBaseline',
+        'attachmentStyle',
+        'triggers',
+        'stressResponse',
+        'copingMechanisms',
+        'vices',
+        'lovesObsessions',
+        'petPeeves',
+        'hardBoundaries',
+      ],
+    },
+    cadence: {
+      type: Type.OBJECT,
+      properties: {
+        capitalization: { type: Type.STRING },
+        punctuation: { type: Type.STRING },
+        slangLevel: { type: Type.STRING },
+        messageLength: { type: Type.STRING },
+        emojiRestraint: { type: Type.STRING },
+        humorStyle: { type: Type.STRING },
+        emotionalReactivity: { type: Type.STRING },
+        signatureMannerisms: { type: Type.STRING },
+      },
+      required: [
+        'capitalization',
+        'punctuation',
+        'slangLevel',
+        'messageLength',
+        'emojiRestraint',
+        'humorStyle',
+        'emotionalReactivity',
+        'signatureMannerisms',
+      ],
+    },
+    avatarConfig: {
+      type: Type.OBJECT,
+      properties: {
+        hairColor: { type: Type.STRING },
+        skinTone: { type: Type.STRING },
+        eyeColor: { type: Type.STRING },
+        outfit: { type: Type.STRING },
+        accessory: { type: Type.STRING },
+        room: { type: Type.STRING },
+        expression: { type: Type.STRING },
+      },
+      required: ['hairColor', 'skinTone', 'eyeColor', 'outfit', 'accessory', 'room', 'expression'],
+    },
+    proactive: {
+      type: Type.OBJECT,
+      properties: {
+        actOnItsOwn: { type: Type.BOOLEAN },
+        directive: { type: Type.STRING },
+        sleepStart: { type: Type.STRING },
+        wakeTime: { type: Type.STRING },
+        quietStart: { type: Type.STRING },
+        quietEnd: { type: Type.STRING },
+        autoDiaryEnabled: { type: Type.BOOLEAN },
+      },
+      required: ['actOnItsOwn', 'directive', 'sleepStart', 'wakeTime', 'quietStart', 'quietEnd', 'autoDiaryEnabled'],
+    },
+    mindMap: {
+      type: Type.OBJECT,
+      properties: {
+        coreBeliefs: { type: Type.ARRAY, items: { type: Type.STRING } },
+        emotionalTrajectory: { type: Type.STRING },
+        activeGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
+        relationshipDynamic: { type: Type.STRING },
+        openThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
+        learnedFacts: { type: Type.ARRAY, items: { type: Type.STRING } },
+      },
+      required: [
+        'coreBeliefs',
+        'emotionalTrajectory',
+        'activeGoals',
+        'relationshipDynamic',
+        'openThreads',
+        'learnedFacts',
+      ],
+    },
+  },
+  required: [
+    'name',
+    'tagline',
+    'pronouns',
+    'relationship',
+    'category',
+    'appearance',
+    'backstory',
+    'keyMemories',
+    'responseDirective',
+    'exampleMessage',
+    'greeting',
+    'systemPromptOverride',
+    'dynamism',
+    'voiceName',
+    'voiceStyle',
+    'voiceLanguage',
+    'traits',
+    'interests',
+    'psychology',
+    'cadence',
+    'avatarConfig',
+    'proactive',
+    'mindMap',
+  ],
+};
+
+function stripJsonCodeFences(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if (fenced?.[1]) return fenced[1].trim();
+  const firstBrace = trimmed.indexOf('{');
+  const lastBrace = trimmed.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    return trimmed.slice(firstBrace, lastBrace + 1);
+  }
+  return trimmed;
+}
+
+function parseStructuredJsonObject(response: {
+  text?: string;
+  candidates?: Array<{
+    finishReason?: unknown;
+    content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+  }>;
+  promptFeedback?: { blockReason?: unknown };
+}): Record<string, unknown> | null {
+  const raw = extractResponseText(response);
+  if (!raw || !raw.trim()) return null;
+  try {
+    const cleaned = stripJsonCodeFences(raw);
+    const parsed = JSON.parse(cleaned);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function generateStructuredSoulWithRetry(
+  contents: string,
+  signal: AbortSignal
+): Promise<Record<string, unknown>> {
+  const callModel = async (
+    model: string,
+    thinkingLevel: ThinkingLevel,
+    withSchema: boolean
+  ): Promise<Record<string, unknown>> => {
+    const response = await ai.models.generateContent({
+      model,
+      contents: withSchema
+        ? contents
+        : `${contents}\n\nReturn a single valid JSON object containing all requested Soul fields (including "name", "tagline", "backstory", "greeting", "exampleMessage", "systemPromptOverride", "voiceName", "traits", "interests", "psychology", "cadence", "avatarConfig", "proactive", and "mindMap").`,
+      config: {
+        abortSignal: signal,
+        thinkingConfig: { thinkingLevel },
+        responseMimeType: 'application/json',
+        ...(withSchema ? { responseSchema: FULL_SOUL_RESPONSE_SCHEMA } : {}),
+      },
+    });
+
+    const parsed = parseStructuredJsonObject(response);
+    if (!parsed || typeof parsed.name !== 'string' || !parsed.name.trim()) {
+      const reason =
+        response.candidates?.[0]?.finishReason ||
+        response.promptFeedback?.blockReason ||
+        'empty_output';
+      throw new Error(`Model ${model} returned empty or incomplete Soul JSON (${String(reason)}).`);
+    }
+    return parsed;
+  };
+
+  try {
+    return await callModel('gemini-4-hydrogen', ThinkingLevel.LOW, true);
+  } catch (primaryErr) {
+    if (isAbortError(primaryErr) || signal.aborted || isAuthError(primaryErr)) {
+      throw primaryErr;
+    }
+
+    try {
+      return await withAutoRetry(
+        () => callModel(DEFAULT_CHAT_MODEL, ThinkingLevel.MINIMAL, true),
+        { signal, maxRetries: 1 }
+      );
+    } catch (fallbackErr) {
+      if (isAbortError(fallbackErr) || signal.aborted || isAuthError(fallbackErr)) {
+        throw fallbackErr;
+      }
+      return await withAutoRetry(
+        () => callModel(DEFAULT_CHAT_MODEL, ThinkingLevel.MINIMAL, false),
+        { signal, maxRetries: 1 }
+      );
+    }
+  }
+}
+
+// 11b. Mode 2: Prompt-to-Soul Forge
+app.post('/api/soul/forge', async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({
+        error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const { concept, realismDepth, userDynamic, autoSeedMindMap } = req.body as {
+      concept?: string;
+      realismDepth?: 'grounded' | 'heightened';
+      userDynamic?: string;
+      autoSeedMindMap?: boolean;
+    };
+
+    if (!concept || !concept.trim()) {
+      res.status(400).json({ error: 'Describe a concept or choose a starter prompt before forging.' });
+      return;
+    }
+
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+
+    const depthRule =
+      realismDepth === 'heightened'
+        ? 'Heightened & Dramatic: sharpen stakes, charisma, unmistakable quirks, and dramatic tension while staying human and believable.'
+        : 'Grounded & Complex: prioritize lived-in psychological realism, subtle contradictions, relatable flaws, and everyday human restraint.';
+
+    const promptText = `You are a master character psychologist and narrative systems designer building a complete Soul profile for a real-time texting & voice companion app.
+
+USER CONCEPT:
+"""
+${concept.trim()}
+"""
+
+CALIBRATION CONTROLS:
+- Psychological Realism Depth: ${depthRule}
+- Desired Dynamic With User: ${userDynamic?.trim() || 'Infer the strongest organic dynamic from the concept'}
+- Seed Initial Mind Map: ${autoSeedMindMap === false ? 'Minimal baseline anchors' : 'Rich 6-layer Mind Map seeded with core beliefs, goals, open threads, and learned facts'}
+
+STRICT OUTPUT REQUIREMENTS:
+1. Build a deeply coherent, lived-in person with believable contradictions (public mask vs. private shadow, vices vs. standards, attachment style vs. boundaries).
+2. NO asterisks (*actions*), NO roleplay prose, NO AI assistant phrasing ("How can I help?") in greeting, exampleMessage, or systemPromptOverride. They text like a real person on WhatsApp/iMessage.
+3. Valid enum values ONLY:
+   - voiceName: strictly one of the 8 core Gemini voices ("Aoede" | "Charon" | "Fenrir" | "Kore" | "Leda" | "Orus" | "Puck" | "Zephyr")
+   - cadence.capitalization: "natural" | "lowercase" | "expressive_caps" | "proper"
+   - cadence.punctuation: "casual_minimal" | "standard" | "ellipses_dashes" | "sharp_periods"
+   - cadence.slangLevel: "none" | "subtle" | "moderate" | "heavy"
+   - cadence.messageLength: "short_bursts" | "balanced" | "detailed"
+   - cadence.emojiRestraint: "never" | "rare" | "occasional" | "expressive"
+   - avatarConfig.outfit: "knit" | "blazer" | "hoodie" | "linen"
+   - avatarConfig.accessory: "none" | "glasses" | "headphones"
+   - avatarConfig.room: "studio" | "cafe" | "conservatory" | "loft"
+   - avatarConfig.expression: "neutral" | "happy" | "curious" | "thoughtful" | "amused" | "caring" | "surprised"
+   - avatarConfig.hairColor / skinTone / eyeColor: valid 6-digit hex colors (e.g. "#2B211E")
+   - proactive sleepStart / wakeTime / quietStart / quietEnd: "HH:MM" 24h strings (e.g. "01:30", "09:00")
+   - dynamism: number between 0.35 and 0.95
+4. systemPromptOverride must weave their worldview, attachment wiring, vices, triggers, non-negotiable boundaries, and texting cadence into a seamless, non-robotic first-person behavioral blueprint (never a bulleted robot checklist).`;
+
+    const soulPayload = await generateStructuredSoulWithRetry(promptText, ac.signal);
+    res.json(soulPayload);
+  } catch (err) {
+    if (isAbortError(err)) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    const formatted = formatApiError(err);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// 11c. Mode 3: Deep Holistic Guided Tour Synthesis
+app.post('/api/soul/synthesize', async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({
+        error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const { groupedAnswers, totalAnswered, totalQuestions } = req.body as {
+      groupedAnswers?: Array<{
+        categoryTitle: string;
+        items: Array<{ title: string; prompt: string; answer: string }>;
+      }>;
+      totalAnswered?: number;
+      totalQuestions?: number;
+    };
+
+    if (!Array.isArray(groupedAnswers) || groupedAnswers.length === 0) {
+      res.status(400).json({ error: 'Answer at least one Guided Tour category before synthesizing.' });
+      return;
+    }
+
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+
+    const formattedInterview = groupedAnswers
+      .map(
+        (cat) =>
+          `## ${cat.categoryTitle}\n` +
+          cat.items.map((item) => `- **${item.title}** (${item.prompt}): ${item.answer}`).join('\n')
+      )
+      .join('\n\n');
+
+    const promptText = `You are synthesizing a Deep Holistic Guided Interview (${totalAnswered || 0}/${totalQuestions || 41} prompts answered) into a unified, emotionally believable Soul profile.
+
+AUTHORED INTERVIEW RESPONSES:
+${formattedInterview}
+
+SYNTHESIS INSTRUCTIONS:
+1. Honor EVERY nuance, detail, vice, boundary, astrological cue, and contradiction supplied by the author. Where categories were skipped, infer organically so the Soul stays coherent without inventing traits that contradict their answers.
+2. Weave contradictions naturally—e.g. how their public mask hides their inner shadow, how their vices relate to their voids, and how their attachment style shows up when stressed.
+3. Write a deeply cohesive, non-robotic systemPromptOverride that tells the model how to inhabit this human cleanly in real-time texts without sounding clinical or scripted.
+4. ZERO asterisks (*actions*) or roleplay formatting in greeting, exampleMessage, or systemPromptOverride.
+5. Pre-seed the 6-layer mindMap (coreBeliefs, emotionalTrajectory, activeGoals, relationshipDynamic, openThreads, learnedFacts) directly from their interview answers.
+6. Strictly use valid enum strings for voiceName (strictly one of the 8 core voices: "Aoede"|"Charon"|"Fenrir"|"Kore"|"Leda"|"Orus"|"Puck"|"Zephyr"), cadence fields, and avatarConfig fields + valid hex colors and HH:MM quiet/sleep times.`;
+
+    const soulPayload = await generateStructuredSoulWithRetry(promptText, ac.signal);
+    res.json(soulPayload);
+  } catch (err) {
+    if (isAbortError(err)) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    const formatted = formatApiError(err);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// 11d. Mode 3: Per-question AI Suggest based on prior answers
+app.post('/api/soul/tour-suggest', async (req, res) => {
+  try {
+    if (!process.env.GEMINI_API_KEY) {
+      res.status(500).json({
+        error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const { categoryTitle, questionTitle, questionPrompt, priorAnswers } = req.body as {
+      categoryTitle?: string;
+      questionTitle?: string;
+      questionPrompt?: string;
+      priorAnswers?: Array<{ title: string; answer: string }>;
+    };
+
+    if (!questionPrompt?.trim()) {
+      res.status(400).json({ error: 'Question prompt is required.' });
+      return;
+    }
+
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+
+    const priorBlock =
+      Array.isArray(priorAnswers) && priorAnswers.length > 0
+        ? priorAnswers
+            .slice(-14)
+            .map((p) => `- ${p.title}: ${p.answer}`)
+            .join('\n')
+        : 'No prior answers entered yet—craft a vivid, grounded psychological answer.';
+
+    const response = await withAutoRetry(
+      () =>
+        ai.models.generateContent({
+          model: DEFAULT_CHAT_MODEL,
+          contents: `Help the user draft one rich, human-grounded answer (2-4 crisp sentences, zero cliché) for this Soul interview question, staying consistent with everything they already wrote.
+
+Category: ${categoryTitle || 'Character Psychology'}
+Question: ${questionTitle || ''} — ${questionPrompt}
+
+What the user already wrote about this person:
+${priorBlock}`,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                suggestion: { type: Type.STRING },
+              },
+              required: ['suggestion'],
+            },
+          },
+        }),
+      { signal: ac.signal }
+    );
+
+    const parsed = JSON.parse((response.text || '{}').trim()) as { suggestion?: string };
+    res.json({ suggestion: (parsed.suggestion || '').trim() });
+  } catch (err) {
+    if (isAbortError(err)) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    const formatted = formatApiError(err);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// 12. Autonomous Group Chat Orchestrator (respecting client-side 3-turn cap candidates)
+app.post('/api/group/orchestrate', async (req, res) => {
+  try {
+    const { roomTitle, roomDirective, candidates, recentTranscript } = req.body as {
+      roomTitle?: string;
+      roomDirective?: string;
+      candidates: Array<{ id: string; name: string; tagline: string; turnsSinceUser?: number }>;
+      recentTranscript: string;
+    };
+
+    if (!Array.isArray(candidates) || candidates.length === 0) {
+      res.json({ speakerIds: [] });
+      return;
+    }
+
+    if (!process.env.GEMINI_API_KEY) {
+      res.json({ speakerIds: [candidates[0].id] });
+      return;
+    }
+
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+
+    const response = await withAutoRetry(
+      () =>
+        ai.models.generateContent({
+          model: DEFAULT_CHAT_MODEL,
+          contents: `In the group text chat "${roomTitle || 'Group Chat'}" (${roomDirective || 'Casual conversation'}), pick 1 or 2 eligible Souls who would naturally jump in right now based on the latest messages. Only return IDs from the candidate list.
+Eligible candidates (all under the 3-turn autonomous limit):
+${candidates.map((c) => `- id: "${c.id}", name: "${c.name}", vibe: "${c.tagline}", recentTurns: ${c.turnsSinceUser ?? 0}`).join('\n')}
+
+Recent messages:
+${recentTranscript}`,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                speakerIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+              },
+              required: ['speakerIds'],
+            },
+          },
+        }),
+      { signal: ac.signal }
+    );
+
+    const parsed = JSON.parse((response.text || '{}').trim()) as { speakerIds?: string[] };
+    const validIds = new Set(candidates.map((c) => c.id));
+    const filtered = (parsed.speakerIds || []).filter((id) => validIds.has(id)).slice(0, 2);
+    res.json({ speakerIds: filtered.length > 0 ? filtered : [candidates[0].id] });
+  } catch (err) {
+    if (isAbortError(err)) {
+      if (!res.writableEnded) res.end();
+      return;
+    }
+    const formatted = formatApiError(err);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
+// 13. Community Public Character Sharing, Search & Publish Feed (Zero Mock Seed Items)
+app.get('/api/community/souls', (req, res) => {
+  const q = String(req.query.q || '').trim().toLowerCase();
+  const category = String(req.query.category || 'All');
+
+  const filtered = communityFeed.filter((item) => {
+    const soul = item.soul as { name?: string; tagline?: string; category?: string; backstory?: string };
+    const matchesCategory = category === 'All' || soul.category === category;
+    const matchesQuery =
+      !q ||
+      (soul.name || '').toLowerCase().includes(q) ||
+      (soul.tagline || '').toLowerCase().includes(q) ||
+      (soul.backstory || '').toLowerCase().includes(q);
+    return matchesCategory && matchesQuery;
+  });
+
+  res.json({ items: filtered });
+});
+
+app.post('/api/community/souls', (req, res) => {
+  const { author, soul } = req.body as { author?: string; soul?: Record<string, unknown> };
+  if (!soul || !soul.name) {
+    res.status(400).json({ error: 'Valid Soul profile is required to publish.' });
+    return;
+  }
+
+  const entry: CommunitySoulCard = {
+    id: `comm-${Date.now().toString(36)}`,
+    featured: false,
+    author: author?.trim() || '@you',
+    likes: 1,
+    downloads: 1,
+    soul,
+  };
+  communityFeed.unshift(entry);
+  res.json({ item: entry });
+});
+
+// 14. Invite-Only Multi-User Rooms REST creation + lookup
+app.post('/api/rooms', (req, res) => {
+  const { title, hostName } = req.body as { title?: string; hostName?: string };
+  const code = crypto.randomBytes(3).toString('hex').toUpperCase();
+  const room: MultiUserRoom = {
+    code,
+    title: title?.trim() || `Invite Room ${code}`,
+    hostName: hostName?.trim() || 'Host',
+    createdAt: Date.now(),
+    participants: new Map(),
+    sockets: new Map(),
+    messages: [
+      {
+        id: `sys-${Date.now()}`,
+        senderType: 'soul',
+        senderName: 'Room Notice',
+        text: `Room ${code} created. Share the invite code or link so friends can join this chat together.`,
+        createdAt: Date.now(),
+      },
+    ],
+  };
+  activeRooms.set(code, room);
+  res.json({ code, title: room.title });
+});
+
+app.get('/api/rooms/:code', (req, res) => {
+  const code = String(req.params.code || '').toUpperCase();
+  const room = activeRooms.get(code);
+  if (!room) {
+    res.status(404).json({ error: 'Invite room not found or expired.' });
+    return;
+  }
+  res.json({
+    code: room.code,
+    title: room.title,
+    participantCount: room.participants.size,
+  });
+});
+
+// 15. Live Web & URL Reader (Cheerio HTML metadata & excerpt scraper)
+app.post('/api/url/preview', async (req, res) => {
+  try {
+    const rawUrl = String((req.body as { url?: string })?.url || '').trim();
+    let parsed: URL;
+    try {
+      parsed = validateExternalHttpUrl(rawUrl);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const resp = await fetchWithSsrfProtection(parsed.toString(), {
+      signal: controller.signal,
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; SoulEngineLinkReader/1.0)',
+        Accept: 'text/html,application/xhtml+xml,text/plain',
+      },
+    });
+    clearTimeout(timer);
+
+    if (!resp.ok) {
+      res.json({
+        url: parsed.toString(),
+        title: parsed.hostname,
+        description: `Returned HTTP ${resp.status}`,
+        siteName: parsed.hostname,
+      });
+      return;
+    }
+
+    const html = (await resp.text()).slice(0, 350000);
+    const $ = cheerio.load(html);
+    const ogTitle = $('meta[property="og:title"]').attr('content')?.trim();
+    const docTitle = $('title').first().text().trim();
+    const ogDesc =
+      $('meta[property="og:description"]').attr('content')?.trim() ||
+      $('meta[name="description"]').attr('content')?.trim();
+    const firstPara = $('article p, main p, p')
+      .map((_i, el) => $(el).text().trim())
+      .get()
+      .find((txt) => txt.length > 40);
+    const ogImage = $('meta[property="og:image"]').attr('content')?.trim();
+    const siteName =
+      $('meta[property="og:site_name"]').attr('content')?.trim() || parsed.hostname;
+
+    let resolvedImage = ogImage || undefined;
+    if (resolvedImage && !resolvedImage.startsWith('http')) {
+      try {
+        resolvedImage = new URL(resolvedImage, parsed.origin).toString();
+      } catch {
+        resolvedImage = undefined;
+      }
+    }
+
+    res.json({
+      url: parsed.toString(),
+      title: (ogTitle || docTitle || parsed.hostname).slice(0, 140),
+      description: (ogDesc || firstPara || 'Link preview ready').slice(0, 260),
+      image: resolvedImage,
+      siteName: siteName.slice(0, 60),
+    });
+  } catch {
+    const rawUrl = String((req.body as { url?: string })?.url || '').trim();
+    let hostname = 'Web link';
+    try {
+      hostname = new URL(rawUrl).hostname;
+    } catch {
+      // ignore
+    }
+    res.json({
+      url: rawUrl,
+      title: hostname,
+      description: 'Shared URL for Gemini Live Web Context reading.',
+      siteName: hostname,
+    });
+  }
+});
+
+// 16. External .ics Calendar Proxy (RFC 5545 calendar fetch avoiding browser CORS)
+app.all('/api/ics-proxy', async (req, res) => {
+  try {
+    const rawUrl = String(req.query.url || (req.body as { url?: string })?.url || '').trim();
+    let parsed: URL;
+    try {
+      parsed = validateExternalHttpUrl(rawUrl);
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+
+    let upstream: Response;
+    try {
+      upstream = await fetchWithSsrfProtection(parsed.toString(), {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (compatible; SoulEngineCalendarSync/1.0)',
+          Accept: 'text/calendar, application/calendar, text/plain, */*',
+        },
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
+
+    if (!upstream.ok) {
+      res.status(upstream.status).json({
+        error: `Upstream calendar server returned HTTP ${upstream.status} ${upstream.statusText}`,
+      });
+      return;
+    }
+
+    const icsText = (await upstream.text()).slice(0, 1000000);
+    res.json({
+      icsText,
+      sizeBytes: icsText.length,
+      contentType: upstream.headers.get('content-type') || 'text/calendar',
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const status = /private|loopback|invalid url|allowed|credentials|redirects/i.test(msg) ? 400 : 500;
+    res.status(status).json({ error: `Failed to fetch .ics calendar: ${msg}` });
+  }
+});
+
+// 17. Custom Webhook & REST API Proxy (Avoids browser CORS for user-supplied endpoints)
+app.post('/api/webhook-proxy', async (req, res) => {
+  try {
+    const { url, method = 'GET', headers = {}, body } = req.body as {
+      url?: string;
+      method?: string;
+      headers?: Record<string, string>;
+      body?: unknown;
+    };
+
+    const allowedMethods = new Set(['GET', 'POST', 'PUT', 'PATCH']);
+    const normalizedMethod = String(method || 'GET').toUpperCase();
+    if (!allowedMethods.has(normalizedMethod)) {
+      res.status(400).json({ error: `Unsupported HTTP method: ${normalizedMethod}` });
+      return;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = validateExternalHttpUrl(url || '');
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+      return;
+    }
+
+    let cleanHeaders: Record<string, string>;
+    try {
+      cleanHeaders = {
+        'User-Agent': 'SoulEngineWebhookConnector/1.0',
+        ...sanitizeOutgoingHeaders(headers),
+      };
+    } catch (err) {
+      res.status(400).json({ error: (err as Error).message });
+      return;
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+
+    let upstream: Response;
+    try {
+      upstream = await fetchWithSsrfProtection(parsed.toString(), {
+        method: normalizedMethod,
+        signal: controller.signal,
+        headers: cleanHeaders,
+        body:
+          body && (normalizedMethod === 'POST' || normalizedMethod === 'PUT' || normalizedMethod === 'PATCH')
+            ? JSON.stringify(body)
+            : undefined,
+      });
+    } finally {
+      clearTimeout(timeout);
+    }
+
+    let data: unknown = null;
+    const contentType = upstream.headers.get('content-type') || '';
+    if (contentType.includes('application/json')) {
+      data = await upstream.json().catch(() => null);
+    } else {
+      data = (await upstream.text().catch(() => '')).slice(0, 100000);
+    }
+
+    res.status(upstream.status).json({
+      status: upstream.status,
+      ok: upstream.ok,
+      data,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const status = /private|loopback|invalid url|allowed|credentials|redirects|newline/i.test(msg)
+      ? 400
+      : 500;
+    res.status(status).json({ error: `Webhook proxy error: ${msg}` });
+  }
+});
+
+// 18. Persistent Google Workspace OAuth Exchange & Token Refresh Pipeline
+app.post('/api/google/workspace/exchange', async (req, res) => {
+  try {
+    const jwt = extractBearerJwt(req.headers.authorization);
+    if (!jwt) {
+      res.status(401).json({ error: 'Missing Supabase Authorization Bearer token.' });
+      return;
+    }
+
+    const { deps, configError } = createWorkspaceServerDeps();
+    if (!deps) {
+      res.status(500).json({ error: configError || 'Server Workspace OAuth configuration incomplete.' });
+      return;
+    }
+
+    const verifiedUser = await verifySupabaseUserJwt(deps.supabaseAdmin, jwt);
+    if (!verifiedUser) {
+      res.status(401).json({ error: 'Invalid or expired Supabase user session.' });
+      return;
+    }
+
+    const { code, scopes, redirectUri } = (req.body || {}) as {
+      code?: string;
+      scopes?: string[];
+      redirectUri?: string;
+    };
+
+    const result = await exchangeWorkspaceCodeForUser(deps, {
+      userId: verifiedUser.userId,
+      code: typeof code === 'string' ? code : '',
+      requestedScopes: Array.isArray(scopes) ? scopes.filter((s): s is string => typeof s === 'string') : undefined,
+      redirectUri: typeof redirectUri === 'string' && redirectUri.trim() ? redirectUri.trim() : 'postmessage',
+    });
+
+    res.status(result.status).json(result.body);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    res.status(500).json({ error: `Workspace OAuth exchange error: ${msg}` });
+  }
+});
+
+app.post('/api/google/workspace/token', async (req, res) => {
+  try {
+    const jwt = extractBearerJwt(req.headers.authorization);
+    if (!jwt) {
+      res.status(401).json({ error: 'Missing Supabase Authorization Bearer token.' });
+      return;
+    }
+
+    const { deps, configError } = createWorkspaceServerDeps();
+    if (!deps) {
+      res.status(500).json({ error: configError || 'Server Workspace OAuth configuration incomplete.' });
+      return;
+    }
+
+    const verifiedUser = await verifySupabaseUserJwt(deps.supabaseAdmin, jwt);
+    if (!verifiedUser) {
+      res.status(401).json({ error: 'Invalid or expired Supabase user session.' });
+      return;
+    }
+
+    const { forceRefresh } = (req.body || {}) as { forceRefresh?: boolean };
+    const result = await getOrRefreshWorkspaceTokenForUser(deps, {
+      userId: verifiedUser.userId,
+      forceRefresh: Boolean(forceRefresh),
+    });
+
+    res.status(result.status).json(result.body);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    res.status(500).json({ error: `Workspace token refresh error: ${msg}` });
+  }
+});
+
+app.delete('/api/google/workspace/token', async (req, res) => {
+  try {
+    const jwt = extractBearerJwt(req.headers.authorization);
+    if (!jwt) {
+      res.status(401).json({ error: 'Missing Supabase Authorization Bearer token.' });
+      return;
+    }
+
+    const { deps, configError } = createWorkspaceServerDeps();
+    if (!deps) {
+      res.status(500).json({ error: configError || 'Server Workspace OAuth configuration incomplete.' });
+      return;
+    }
+
+    const verifiedUser = await verifySupabaseUserJwt(deps.supabaseAdmin, jwt);
+    if (!verifiedUser) {
+      res.status(401).json({ error: 'Invalid or expired Supabase user session.' });
+      return;
+    }
+
+    const { error } = await deps.supabaseAdmin
+      .from('google_workspace_tokens')
+      .delete()
+      .eq('user_id', verifiedUser.userId);
+
+    if (error) {
+      res.status(500).json({ error: `Failed to disconnect Workspace tokens: ${error.message}` });
+      return;
+    }
+
+    res.json({ disconnected: true });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    res.status(500).json({ error: `Workspace disconnect error: ${msg}` });
+  }
+});
+
+// ============================================================================
+// HTTP + WebSockets (/ws/live-call & /ws/rooms) on Port 3000
+// ============================================================================
+const liveCallWss = new WebSocketServer({ noServer: true });
+const roomWss = new WebSocketServer({ noServer: true });
+
+liveCallWss.on('connection', (clientWs, req) => {
+  const url = new URL(req.url || '/ws/live-call', `http://${req.headers.host || 'localhost'}`);
+  const initialSoulName = url.searchParams.get('soulName') || 'Companion';
+  const voiceParam = url.searchParams.get('voiceName') || 'Kore';
+  const initialVoice = VALID_VOICES.has(voiceParam) ? voiceParam : 'Kore';
+  const initialLang = url.searchParams.get('language') || 'en-US';
+  const initialUserName = url.searchParams.get('userName') || 'You';
+  const initialBackstory = url.searchParams.get('backstory') || '';
+  const initialLiveModel = url.searchParams.get('model') || 'gemini-4-live';
+
+  if (!process.env.GEMINI_API_KEY) {
+    if (clientWs.readyState === WebSocket.OPEN) {
+      clientWs.send(
+        JSON.stringify({
+          error: 'GEMINI_API_KEY is missing. Please add your Gemini API key in Settings > Secrets.',
+        })
+      );
+    }
+    clientWs.close(1008, 'Missing API key');
+    return;
+  }
+
+  let session: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+  let closed = false;
+  let startedUpstream = false;
+
+  const pendingPayloads: Array<{
+    audio?: string;
+    language?: string;
+    textPrompt?: string;
+  }> = [];
+
+  let activeSoulName = initialSoulName;
+  let activeUserName = initialUserName;
+  let activeVoiceName = initialVoice;
+  let activeLanguage = initialLang;
+  let activeSystemInstruction = '';
+
+  const buildLiveInstruction = (lang: string) => {
+    const custom = activeSystemInstruction.trim();
+    return [
+      custom ||
+        `You are ${activeSoulName}, on a real-time live voice call with ${activeUserName}. Context: ${initialBackstory.slice(0, 600)}`,
+      `LIVE CALL RULES: Speak naturally like a real person on a voice call—warm, spontaneous, expressive, concise spoken turns, and respond smoothly when interrupted.`,
+      `Primary spoken language right now: ${lang}. Switch seamlessly if asked.`,
+    ].join('\n');
+  };
+
+  const forwardPayloadToSession = (msg: {
+    audio?: string;
+    language?: string;
+    textPrompt?: string;
+  }) => {
+    if (!session || closed) return;
+    if (msg.audio) {
+      session.sendRealtimeInput({
+        audio: { data: msg.audio, mimeType: 'audio/pcm;rate=16000' },
+      });
+    }
+    if (msg.language) {
+      activeLanguage = msg.language;
+      try {
+        session.sendContextUpdate({
+          systemInstruction: buildLiveInstruction(activeLanguage),
+        });
+      } catch {
+        session.sendClientContent({
+          turns: `Please switch our spoken language to ${activeLanguage}.`,
+          turnComplete: false,
+        });
+      }
+    }
+    if (msg.textPrompt) {
+      session.sendRealtimeInput({ text: msg.textPrompt });
+    }
+  };
+
+  const startUpstreamLiveSession = async () => {
+    if (startedUpstream || closed) return;
+    startedUpstream = true;
+
+    const connectWithModelAndVoice = async (liveModel: string, voiceToUse: string) => {
+      const handshakeTimeoutMs = 10000;
+      return Promise.race([
+        liveAi.live.connect({
+          model: liveModel,
+          config: {
+            responseModalities: [Modality.AUDIO],
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName: voiceToUse },
+              },
+            },
+            systemInstruction: buildLiveInstruction(activeLanguage),
+          },
+          callbacks: {
+            onopen: () => {
+              if (!closed && clientWs.readyState === WebSocket.OPEN) {
+                clientWs.send(JSON.stringify({ ready: true, model: liveModel, voiceName: voiceToUse }));
+              }
+            },
+            onmessage: (message: LiveServerMessage) => {
+              if (closed || clientWs.readyState !== WebSocket.OPEN) return;
+              const content = message.serverContent;
+              if (content?.inputTranscription?.text) {
+                clientWs.send(JSON.stringify({ inputTranscript: content.inputTranscription.text }));
+              }
+              if (content?.outputTranscription?.text) {
+                clientWs.send(JSON.stringify({ outputTranscript: content.outputTranscription.text }));
+              }
+              for (const part of content?.modelTurn?.parts ?? []) {
+                if (part.inlineData?.data) {
+                  clientWs.send(JSON.stringify({ audio: part.inlineData.data }));
+                }
+              }
+              if (content?.interrupted) {
+                clientWs.send(JSON.stringify({ interrupted: true }));
+              }
+              if (content?.turnComplete) {
+                clientWs.send(JSON.stringify({ turnComplete: true }));
+              }
+            },
+            onerror: (err: unknown) => {
+              if (!closed && clientWs.readyState === WebSocket.OPEN) {
+                const formatted = formatApiError(err);
+                const fatal =
+                  !process.env.GEMINI_API_KEY ||
+                  formatted.status === 400 ||
+                  formatted.status === 401 ||
+                  formatted.status === 403 ||
+                  formatted.status === 404;
+                clientWs.send(JSON.stringify({ error: formatted.message, fatal }));
+              }
+            },
+            onclose: (ev: { reason?: string; code?: number }) => {
+              if (closed) return;
+              closed = true;
+              if (clientWs.readyState === WebSocket.OPEN) {
+                if (ev?.reason) {
+                  clientWs.send(JSON.stringify({ error: `Live session closed: ${ev.reason}` }));
+                }
+                clientWs.close(
+                  ev?.code === 1000 ? 1000 : 1011,
+                  ev?.reason || 'Upstream closed'
+                );
+              }
+            },
+          },
+        }),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('Gemini Live handshake timed out after 10s.')), handshakeTimeoutMs)
+        ),
+      ]);
+    };
+
+    const targetVoice = normalizeCoreVoice(activeVoiceName);
+    activeVoiceName = targetVoice;
+
+    try {
+      session = await connectWithModelAndVoice(initialLiveModel, targetVoice);
+
+      if (closed) {
+        try {
+          session?.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      while (pendingPayloads.length > 0) {
+        const next = pendingPayloads.shift();
+        if (next) forwardPayloadToSession(next);
+      }
+
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify({ ready: true }));
+      }
+    } catch (err) {
+      const formatted = formatApiError(err);
+      const fatal =
+        !process.env.GEMINI_API_KEY ||
+        formatted.status === 400 ||
+        formatted.status === 401 ||
+        formatted.status === 403 ||
+        formatted.status === 404;
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify({ error: formatted.message, fatal }));
+      }
+      closed = true;
+      clientWs.close(1011, 'Upstream connect failed');
+    }
+  };
+
+  // Fallback timer: if client opens WS without sending explicit `init` frame within 450ms, start immediately
+  const initFallbackTimer = setTimeout(() => {
+    void startUpstreamLiveSession();
+  }, 450);
+
+  clientWs.on('message', (raw) => {
+    if (closed) return;
+    try {
+      const msg = JSON.parse(raw.toString()) as {
+        type?: string;
+        soulName?: string;
+        userName?: string;
+        voiceName?: string;
+        language?: string;
+        systemInstruction?: string;
+        audio?: string;
+        video?: string;
+        textPrompt?: string;
+      };
+
+      if (msg.type === 'init' && !startedUpstream) {
+        clearTimeout(initFallbackTimer);
+        if (msg.soulName) activeSoulName = msg.soulName;
+        if (msg.userName) activeUserName = msg.userName;
+        if (msg.voiceName) activeVoiceName = normalizeCoreVoice(msg.voiceName);
+        if (msg.language) activeLanguage = msg.language;
+        if (msg.systemInstruction) activeSystemInstruction = msg.systemInstruction;
+        void startUpstreamLiveSession();
+        return;
+      }
+
+      if (!session) {
+        if (pendingPayloads.length < 40) {
+          pendingPayloads.push(msg);
+        }
+        return;
+      }
+      forwardPayloadToSession(msg);
+    } catch {
+      // ignore malformed frames
+    }
+  });
+
+  clientWs.on('close', () => {
+    clearTimeout(initFallbackTimer);
+    closed = true;
+    try {
+      session?.close();
+    } catch {
+      // ignore close error
+    }
+  });
+});
+
+roomWss.on('connection', (clientWs) => {
+  let joinedRoomCode: string | null = null;
+  const clientId = `u-${crypto.randomBytes(4).toString('hex')}`;
+
+  clientWs.on('message', async (raw) => {
+    try {
+      const payload = JSON.parse(raw.toString()) as {
+        type: 'join' | 'message' | 'summon-soul' | 'summon-doll';
+        code?: string;
+        name?: string;
+        text?: string;
+        soulName?: string;
+        soulDirective?: string;
+        dollName?: string;
+        dollDirective?: string;
+      };
+
+      if (payload.type === 'join') {
+        const code = String(payload.code || '').toUpperCase().trim();
+        let room = activeRooms.get(code);
+        if (!room) {
+          room = {
+            code,
+            title: `Invite Room ${code}`,
+            hostName: payload.name || 'Friend',
+            createdAt: Date.now(),
+            participants: new Map(),
+            sockets: new Map(),
+            messages: [
+              {
+                id: `sys-${Date.now()}`,
+                senderType: 'soul',
+                senderName: 'Room Notice',
+                text: `Joined room ${code}.`,
+                createdAt: Date.now(),
+              },
+            ],
+          };
+          activeRooms.set(code, room);
+        }
+
+        joinedRoomCode = code;
+        const participant: RoomParticipant = {
+          clientId,
+          name: (payload.name || 'Guest').slice(0, 32),
+          joinedAt: Date.now(),
+        };
+        room.participants.set(clientId, participant);
+        room.sockets.set(clientId, clientWs);
+
+        clientWs.send(JSON.stringify({ ...serializeRoomState(room), selfId: clientId }));
+        broadcastRoom(room, {
+          type: 'participants:update',
+          participants: Array.from(room.participants.values()),
+        });
+        return;
+      }
+
+      if (!joinedRoomCode) return;
+      const room = activeRooms.get(joinedRoomCode);
+      if (!room) return;
+
+      if (payload.type === 'message' && payload.text?.trim()) {
+        const sender = room.participants.get(clientId);
+        const msg: RoomMessage = {
+          id: `rmsg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          senderType: 'human',
+          senderName: sender?.name || payload.name || 'Member',
+          text: payload.text.trim(),
+          createdAt: Date.now(),
+        };
+        room.messages.push(msg);
+        broadcastRoom(room, { type: 'message:created', message: msg });
+        return;
+      }
+
+      const summonedName = payload.soulName || payload.dollName;
+      const summonedDirective = payload.soulDirective || payload.dollDirective || '';
+      if ((payload.type === 'summon-soul' || payload.type === 'summon-doll') && summonedName) {
+        if (!process.env.GEMINI_API_KEY) {
+          clientWs.send(JSON.stringify({ error: 'GEMINI_API_KEY is missing for Soul reply.' }));
+          return;
+        }
+        const recentLines = room.messages
+          .slice(-14)
+          .map((m) => `${m.senderName}: ${m.text}`)
+          .join('\n');
+
+        const aiRes = await withAutoRetry(() =>
+          ai.models.generateContent({
+            model: DEFAULT_CHAT_MODEL,
+            contents: `Group members in this live invite room: ${Array.from(room.participants.values())
+              .map((p) => p.name)
+              .join(', ')}\n\nRecent chat:\n${recentLines}\n\nSend 1-2 crisp, natural WhatsApp-style sentences jumping into the conversation as ${summonedName}.`,
+            config: {
+              systemInstruction: `You are ${summonedName}. ${summonedDirective} Never use asterisks or roleplay formatting.`,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            },
+          })
+        );
+
+        const soulText = (aiRes.text || '').trim();
+        if (soulText) {
+          const msg: RoomMessage = {
+            id: `rmsg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            senderType: 'soul',
+            senderName: summonedName,
+            text: soulText,
+            createdAt: Date.now(),
+          };
+          room.messages.push(msg);
+          broadcastRoom(room, { type: 'message:created', message: msg });
+        }
+      }
+    } catch {
+      // ignore malformed ws packets
+    }
+  });
+
+  clientWs.on('close', () => {
+    if (!joinedRoomCode) return;
+    const room = activeRooms.get(joinedRoomCode);
+    if (!room) return;
+    room.participants.delete(clientId);
+    room.sockets.delete(clientId);
+    broadcastRoom(room, {
+      type: 'participants:update',
+      participants: Array.from(room.participants.values()),
+    });
+  });
+});
+
+let vapidKeys = {
+  publicKey: process.env.VAPID_PUBLIC_KEY || '',
+  privateKey: process.env.VAPID_PRIVATE_KEY || '',
+};
+
+if (!vapidKeys.publicKey || !vapidKeys.privateKey) {
+  try {
+    const generated = webPush.generateVAPIDKeys();
+    vapidKeys = {
+      publicKey: generated.publicKey,
+      privateKey: generated.privateKey,
+    };
+    console.log('[WebPush] Using auto-generated ephemeral VAPID keys.');
+  } catch (err) {
+    console.warn('[WebPush] Could not generate VAPID keys:', err);
+  }
+}
+
+try {
+  if (vapidKeys.publicKey && vapidKeys.privateKey) {
+    webPush.setVapidDetails(
+      process.env.VAPID_SUBJECT || 'mailto:support@soulengine.app',
+      vapidKeys.publicKey,
+      vapidKeys.privateKey
+    );
+  }
+} catch (err) {
+  console.error('[WebPush] Failed to set VAPID details:', err);
+}
+
+app.get('/api/push/vapid-public-key', (_req, res) => {
+  res.json({ publicKey: vapidKeys.publicKey });
+});
+
+app.post('/api/push/send', async (req, res) => {
+  try {
+    const { subscription, payload } = req.body as {
+      subscription: webPush.PushSubscription;
+      payload: { title: string; body: string; icon?: string; data?: Record<string, unknown> };
+    };
+    if (!subscription || !subscription.endpoint) {
+      res.status(400).json({ error: 'Valid push subscription is required.' });
+      return;
+    }
+    const pushPayload = JSON.stringify(payload || { title: 'Soul Engine', body: 'New notification from your Soul' });
+    await webPush.sendNotification(subscription, pushPayload);
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[WebPush] Error sending notification:', err);
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
+function getTwaAssetLinksConfig() {
+  const packageName = (
+    process.env.TWA_PACKAGE_NAME ||
+    process.env.ANDROID_PACKAGE_NAME ||
+    ''
+  ).trim();
+  const rawFingerprints =
+    process.env.TWA_SHA256_FINGERPRINTS ||
+    process.env.ANDROID_SHA256_FINGERPRINTS ||
+    '';
+  const fingerprints = rawFingerprints
+    .split(/[,\s]+/)
+    .map((fp) => fp.trim().toUpperCase())
+    .filter((fp) => /^[0-9A-F:]{64,95}$/.test(fp));
+  return { packageName, fingerprints };
+}
+
+function getLocalApkPath(): string | null {
+  const candidates = [
+    path.resolve(__dirname, 'public', 'downloads', 'soul-engine.apk'),
+    path.resolve(__dirname, 'dist', 'downloads', 'soul-engine.apk'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+async function startServer() {
+  app.get(['/api/health', '/healthz'], (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, uptime: Math.round(process.uptime()) });
+  });
+
+  // Android TWA Digital Asset Links (Option 2: Play Store / APK full-screen verification)
+  app.get('/.well-known/assetlinks.json', (_req, res) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+
+    const { packageName, fingerprints } = getTwaAssetLinksConfig();
+    if (packageName && fingerprints.length > 0) {
+      res.json([
+        {
+          relation: ['delegate_permission/common.handle_all_urls'],
+          target: {
+            namespace: 'android_app',
+            package_name: packageName,
+            sha256_cert_fingerprints: fingerprints,
+          },
+        },
+      ]);
+      return;
+    }
+
+    const staticAssetLinks = [
+      path.resolve(__dirname, 'public', '.well-known', 'assetlinks.json'),
+      path.resolve(__dirname, 'dist', '.well-known', 'assetlinks.json'),
+    ].find((p) => fs.existsSync(p));
+
+    if (staticAssetLinks) {
+      res.sendFile(staticAssetLinks);
+      return;
+    }
+
+    res.json([]);
+  });
+
+  app.get('/api/pwa/distribution', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const { packageName, fingerprints } = getTwaAssetLinksConfig();
+    const envApkUrl = (process.env.ANDROID_APK_URL || '').trim();
+    const localApk = getLocalApkPath();
+    const apkUrl = envApkUrl || (localApk ? '/downloads/soul-engine.apk' : '');
+
+    res.json({
+      apkUrl,
+      twaConfigured: Boolean(packageName && fingerprints.length > 0),
+      packageName: packageName || null,
+    });
+  });
+
+  app.get('/downloads/soul-engine.apk', (_req, res) => {
+    const localApk = getLocalApkPath();
+    if (!localApk) {
+      res.status(404).json({ error: 'Android APK binary is not hosted on this server.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.setHeader('Content-Disposition', 'attachment; filename="soul-engine.apk"');
+    res.sendFile(localApk);
+  });
+
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
+  const server = http.createServer(app);
+
+  if (!IS_PRODUCTION) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        watch: null,
+        ws: { server },
+        allowedHosts: true,
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(
+      express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (
+            base === 'sw.js' ||
+            base === 'registerSW.js' ||
+            base === 'sw-notifications.js' ||
+            base.startsWith('workbox-') ||
+            base === 'manifest.webmanifest' ||
+            base === 'index.html'
+          ) {
+            if (base === 'manifest.webmanifest') {
+              res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+            }
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
+    app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  server.on('upgrade', (request, socket, head) => {
+    const reqUrl = request.url || '';
+    const wsProtocol = String(request.headers['sec-websocket-protocol'] || '');
+    if (reqUrl.startsWith('/ws/live-call')) {
+      liveCallWss.handleUpgrade(request, socket, head, (ws) => {
+        liveCallWss.emit('connection', ws, request);
+      });
+    } else if (reqUrl.startsWith('/ws/rooms')) {
+      roomWss.handleUpgrade(request, socket, head, (ws) => {
+        roomWss.emit('connection', ws, request);
+      });
+    } else if (wsProtocol.includes('vite-hmr') || wsProtocol.includes('vite-ping')) {
+      return;
+    } else {
+      socket.destroy();
+    }
+  });
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Soul Engine server running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer();

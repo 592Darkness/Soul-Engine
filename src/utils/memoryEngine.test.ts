@@ -1,0 +1,537 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildGeminiContents,
+  buildSoulSystemInstruction,
+  buildTimeAwarenessContext,
+  cosineSimilarity,
+  extractUrls,
+  filterActiveCalendarEvents,
+  formatCompactLocalTime,
+  formatElapsedTimeSince,
+  getTimeOfDayPhase,
+  inferExpressionFromText,
+  isCalendarEventExpired,
+  isWithinQuietHours,
+  matchJournalEntries,
+  retrieveRelevantMemories,
+} from './memoryEngine';
+import {
+  buildFullSoulUploadTemplate,
+  embedCardInPngBytes,
+  exportSoulCard,
+  extractPngCardJson,
+  parseImportedCard,
+} from './cardFormat';
+import { INITIAL_SOUL_ENGINE_STATE } from '../data/emptyState';
+import { SOUL_STARTER_TEMPLATES, buildSoulFromTemplate } from '../data/starterTemplates';
+import type { JournalEntry, MemoryItem, Soul } from '../types/soul';
+
+const sampleSoul: Soul = {
+  ...buildSoulFromTemplate(SOUL_STARTER_TEMPLATES[0]),
+  id: 'soul-aria',
+  name: 'Aria Vance',
+  traits: [
+    { label: 'Observant', locked: true },
+    { label: 'Wry warmth', locked: true },
+    { label: 'Honest', locked: true },
+  ],
+  createdAt: 1000,
+  updatedAt: 1000,
+};
+
+const sampleJournals: JournalEntry[] = [
+  {
+    id: 'jour-aria-1',
+    soulId: 'soul-aria',
+    title: 'Revox B77 Tape Deck',
+    keywords: ['revox', 'tape deck'],
+    content: 'Studio tape machine kept near the north window.',
+    pinnedAlways: false,
+    createdAt: 1000,
+  },
+];
+
+const sampleMemories: MemoryItem[] = [
+  {
+    id: 'mem-aria-1',
+    soulId: 'soul-aria',
+    summary: 'Loves quiet late-night chats about design.',
+    category: 'preference',
+    tier: 'long',
+    importance: 3,
+    pinned: true,
+    createdAt: 1000,
+  },
+  {
+    id: 'mem-aria-2',
+    soulId: 'soul-aria',
+    summary: 'Drinks roasted barley tea before sleep.',
+    category: 'preference',
+    tier: 'medium',
+    importance: 2,
+    pinned: false,
+    createdAt: 1001,
+  },
+];
+
+const samplePersona = INITIAL_SOUL_ENGINE_STATE.personas[0];
+const sampleSettings = INITIAL_SOUL_ENGINE_STATE.settings;
+
+test('system instruction strictly enforces WhatsApp texting without roleplay asterisks and includes 6-layer Mind Map', () => {
+  const prompt = buildSoulSystemInstruction({
+    soul: sampleSoul,
+    persona: samplePersona,
+    settings: sampleSettings,
+    activeJournals: [],
+    relevantMemories: [],
+    calendarEvents: [],
+    oocDirective: 'Keep replies under 2 sentences.',
+  });
+  assert.ok(prompt.includes('NEVER use asterisks'));
+  assert.ok(prompt.includes("Author's Note / Live OOC Direction"));
+  assert.ok(prompt.includes('Keep replies under 2 sentences.'));
+  assert.ok(prompt.includes('Locked Immutable Core Traits: Observant, Wry warmth, Honest'));
+  assert.ok(prompt.includes('[6-Layer Evolving Mind Map]'));
+});
+
+test('matchJournalEntries triggers keyword and global entries for matching Soul', () => {
+  const matched = matchJournalEntries(
+    sampleJournals,
+    'How is the Revox tape deck doing today?',
+    sampleSoul.id
+  );
+  assert.equal(matched.length, 1);
+  assert.equal(matched[0].id, 'jour-aria-1');
+});
+
+test('retrieveRelevantMemories ranks pinned and lexical matches first', () => {
+  const ranked = retrieveRelevantMemories(
+    sampleMemories,
+    sampleSoul.id,
+    'barley tea before sleep',
+    undefined,
+    3
+  );
+  assert.equal(ranked[0].id, 'mem-aria-1');
+  assert.equal(ranked[1].id, 'mem-aria-2');
+});
+
+test('buildTimeAwarenessContext detects sleep window, gap, upcoming calendar events, and schedule conflicts', () => {
+  const lateNight = new Date('2026-12-05T02:15:00');
+  const ctx = buildTimeAwarenessContext({
+    lastMessageAt: lateNight.getTime() - 3 * 3600000,
+    sleepStart: '00:30',
+    wakeTime: '08:30',
+    calendarEvents: [
+      {
+        id: 'c1',
+        soulId: 'soul-aria',
+        title: 'Studio check-in',
+        dateTimeISO: new Date('2026-12-05T02:30:00').toISOString(),
+        notes: 'Bring notes',
+      },
+      {
+        id: 'c2',
+        soulId: 'soul-aria',
+        title: 'Mastering call',
+        dateTimeISO: new Date('2026-12-05T02:45:00').toISOString(),
+        notes: '',
+      },
+    ],
+    now: lateNight,
+  });
+  assert.equal(ctx.isSleepingWindow, true);
+  assert.ok(ctx.summaryLine.includes('3 hours since last message'));
+  assert.ok(ctx.upcomingEventsText.includes('Studio check-in'));
+  assert.ok(ctx.conflicts.some((c) => c.includes('Studio check-in')));
+  assert.ok(ctx.conflicts.some((c) => c.includes('overlap')));
+});
+
+test('isWithinQuietHours handles overnight spans accurately', () => {
+  assert.equal(isWithinQuietHours('23:00', '07:30', new Date('2026-12-05T23:45:00')), true);
+  assert.equal(isWithinQuietHours('23:00', '07:30', new Date('2026-12-05T14:00:00')), false);
+});
+
+test('extractUrls and inferExpressionFromText work cleanly', () => {
+  assert.deepEqual(extractUrls('Check https://example.com/docs and http://test.org/a.'), [
+    'https://example.com/docs',
+    'http://test.org/a.',
+  ]);
+  assert.equal(inferExpressionFromText('haha no way that actually worked 😂'), 'amused');
+  assert.equal(inferExpressionFromText('Wait seriously? How did that happen?'), 'curious');
+});
+
+test('cosineSimilarity and buildGeminiContents handle image + OOC exclusion', () => {
+  assert.equal(Math.round(cosineSimilarity([1, 0], [1, 0]) * 100), 100);
+  const contents = buildGeminiContents(
+    [
+      {
+        id: '1',
+        role: 'user',
+        variants: ['[OOC: jump ahead]'],
+        activeVariantIndex: 0,
+        createdAt: 1,
+        isOOC: true,
+      },
+      {
+        id: '2',
+        role: 'user',
+        variants: ['Look at this photo'],
+        activeVariantIndex: 0,
+        imageUrl: 'data:image/png;base64,AAAA',
+        createdAt: 2,
+      },
+    ],
+    sampleSoul.id,
+    { [sampleSoul.id]: sampleSoul },
+    10
+  );
+  assert.equal(contents.length, 1);
+  assert.equal(contents[0].parts.length, 2);
+  assert.equal(contents[0].parts[0].inlineData?.mimeType, 'image/png');
+});
+
+test('exportSoulCard, PNG chara metadata embed/extract, and parseImportedCard round-trip', () => {
+  const exported = exportSoulCard(sampleSoul, [], []);
+  const imported = parseImportedCard(JSON.stringify(exported));
+  assert.equal(imported.soul.name, 'Aria Vance');
+  assert.equal(imported.soul.traits[0].locked, true);
+
+  const minimalPng = new Uint8Array([
+    137, 80, 78, 71, 13, 10, 26, 10,
+    0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137,
+    0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+  ]);
+  const withMeta = embedCardInPngBytes(minimalPng, exported);
+  const extractedJson = extractPngCardJson(withMeta);
+  const fromPng = parseImportedCard(extractedJson);
+  assert.equal(fromPng.soul.name, 'Aria Vance');
+  assert.equal(fromPng.soul.proactive.autoDiaryEnabled, true);
+});
+
+test('buildFullSoulUploadTemplate and parseImportedCard preserve all Soul fields, diaries, and calendarEvents in both V2 and flat JSON formats', () => {
+  const templateV2 = buildFullSoulUploadTemplate();
+  const parsedV2 = parseImportedCard(JSON.stringify(templateV2));
+
+  assert.equal(parsedV2.soul.name, 'Maren Voss');
+  assert.equal(parsedV2.soul.aliases, 'Mare, Voss');
+  assert.equal(parsedV2.soul.agePresence, templateV2.data.soul_engine_ext.agePresence);
+  assert.equal(parsedV2.soul.worldview, templateV2.data.soul_engine_ext.worldview);
+  assert.equal(parsedV2.soul.astrologySign, 'Scorpio Sun · Capricorn Moon · Virgo Rising');
+  assert.equal(parsedV2.soul.temperament, templateV2.data.soul_engine_ext.temperament);
+  assert.equal(parsedV2.soul.shadowTraits, templateV2.data.soul_engine_ext.shadowTraits);
+  assert.equal(parsedV2.soul.vocalDelivery, 'Soft & Late-Night');
+  assert.deepEqual(parsedV2.soul.psychology, templateV2.data.soul_engine_ext.psychology);
+  assert.deepEqual(parsedV2.soul.cadence, templateV2.data.soul_engine_ext.cadence);
+  assert.deepEqual(parsedV2.soul.permissions, templateV2.data.soul_engine_ext.permissions);
+  assert.equal(parsedV2.journals.length, 1);
+  assert.equal(parsedV2.memories.length, 1);
+  assert.equal(parsedV2.diaries.length, 1);
+  assert.equal(parsedV2.diaries[0].mood, 'reflective');
+  assert.equal(parsedV2.calendarEvents.length, 1);
+  assert.equal(parsedV2.calendarEvents[0].title, 'Weekly Friday Check-In');
+
+  // Verify flat Soul JSON (no spec / data / soul_engine_ext wrapper) parses identically
+  const flatPayload = {
+    ...templateV2.data.soul_engine_ext,
+    journals: templateV2.data.journals,
+    memories: templateV2.data.memories,
+    diaries: templateV2.data.diaries,
+    calendarEvents: templateV2.data.calendarEvents,
+  };
+  const parsedFlat = parseImportedCard(JSON.stringify(flatPayload));
+  assert.deepEqual(parsedFlat.soul, parsedV2.soul);
+  assert.deepEqual(parsedFlat.journals, parsedV2.journals);
+  assert.deepEqual(parsedFlat.memories, parsedV2.memories);
+  assert.deepEqual(parsedFlat.diaries, parsedV2.diaries);
+  assert.deepEqual(parsedFlat.calendarEvents, parsedV2.calendarEvents);
+});
+
+test('parseImportedCard maps Tavern/V2 character_book entries and creator_notes cleanly', () => {
+  const v2External = {
+    spec: 'chara_card_v2',
+    spec_version: '2.0',
+    data: {
+      name: 'Kael',
+      description: 'Harbor cartographer who maps submerged ruins.',
+      personality: 'Analytical, Patient, Dry wit',
+      scenario: 'Comparing sonar charts over late-night tea.',
+      first_mes: 'Look at this depth contour.',
+      mes_example: 'That shelf shouldn’t drop off so steeply.',
+      system_prompt: 'Speak naturally and concisely.',
+      creator_notes: 'Always stay grounded in nautical facts.',
+      character_book: {
+        entries: [
+          {
+            name: 'Sunken Breakwater',
+            keys: ['breakwater', 'harbor', 'ruins'],
+            content: 'Old granite seawall submerged in 1924.',
+            constant: true,
+          },
+        ],
+      },
+    },
+  };
+
+  const imported = parseImportedCard(JSON.stringify(v2External));
+  assert.equal(imported.soul.name, 'Kael');
+  assert.equal(imported.soul.authorsNote, 'Always stay grounded in nautical facts.');
+  assert.equal(imported.soul.traits.length, 3);
+  assert.equal(imported.journals.length, 1);
+  assert.equal(imported.journals[0].title, 'Sunken Breakwater');
+  assert.deepEqual(imported.journals[0].keywords, ['breakwater', 'harbor', 'ruins']);
+  assert.equal(imported.journals[0].pinnedAlways, true);
+});
+
+test('context retrieval and prompt builder preserve ALL pinned items and cap non-pinned items at 6 each', () => {
+  const manyJournals: JournalEntry[] = [
+    ...Array.from({ length: 7 }, (_, i) => ({
+      id: `pin-j-${i}`,
+      soulId: sampleSoul.id,
+      title: `Pinned Lore ${i}`,
+      keywords: ['unused'],
+      content: `Pinned lore content ${i}`,
+      pinnedAlways: true,
+      createdAt: 100 + i,
+    })),
+    ...Array.from({ length: 8 }, (_, i) => ({
+      id: `trig-j-${i}`,
+      soulId: sampleSoul.id,
+      title: `Triggered Lore ${i}`,
+      keywords: ['studio', i < 3 ? 'synth' : 'extra'],
+      content: `Triggered lore content ${i}`,
+      pinnedAlways: false,
+      createdAt: 200 + i,
+    })),
+  ];
+
+  const matchedJournals = matchJournalEntries(manyJournals, 'studio synth session', sampleSoul.id);
+  const matchedPinnedJournals = matchedJournals.filter((j) => j.pinnedAlways);
+  const matchedNonPinnedJournals = matchedJournals.filter((j) => !j.pinnedAlways);
+  assert.equal(matchedPinnedJournals.length, 7);
+  assert.equal(matchedNonPinnedJournals.length, 6);
+
+  const manyMemories: MemoryItem[] = [
+    ...Array.from({ length: 7 }, (_, i) => ({
+      id: `pin-m-${i}`,
+      soulId: sampleSoul.id,
+      summary: `Pinned Memory ${i}`,
+      category: 'fact' as const,
+      tier: 'long' as const,
+      importance: 3 as const,
+      pinned: true,
+      createdAt: 100 + i,
+    })),
+    ...Array.from({ length: 8 }, (_, i) => ({
+      id: `dyn-m-${i}`,
+      soulId: sampleSoul.id,
+      summary: `Dynamic espresso studio memory ${i}`,
+      category: 'episode' as const,
+      tier: 'medium' as const,
+      importance: 2 as const,
+      pinned: false,
+      createdAt: 200 + i,
+    })),
+  ];
+
+  const matchedMemories = retrieveRelevantMemories(
+    manyMemories,
+    sampleSoul.id,
+    'espresso studio'
+  );
+  assert.equal(matchedMemories.filter((m) => m.pinned).length, 7);
+  assert.equal(matchedMemories.filter((m) => !m.pinned).length, 6);
+
+  // Also ensure buildSoulSystemInstruction itself enforces the 6 non-pinned cap if larger arrays are passed
+  const prompt = buildSoulSystemInstruction({
+    soul: sampleSoul,
+    persona: samplePersona,
+    settings: sampleSettings,
+    activeJournals: manyJournals,
+    relevantMemories: manyMemories,
+    calendarEvents: [],
+  });
+  for (let i = 0; i < 7; i++) {
+    assert.ok(prompt.includes(`Pinned Lore ${i}`));
+    assert.ok(prompt.includes(`Pinned Memory ${i}`));
+  }
+  assert.equal(prompt.includes('Triggered Lore 6:'), false);
+  assert.equal(prompt.includes('Triggered Lore 7:'), false);
+  assert.equal(prompt.includes('Dynamic espresso studio memory 6'), false);
+  assert.equal(prompt.includes('Dynamic espresso studio memory 7'), false);
+});
+
+test('buildSoulSystemInstruction injects [LIVE TEMPORAL CONTEXT], elapsed time, phases, and anti-bracket rule', () => {
+  const guyanaNow = new Date('2026-12-08T19:24:00.000Z'); // 3:24 PM America/Guyana (UTC-4)
+  const fourHours18MinAgo = guyanaNow.getTime() - (4 * 60 + 18) * 60000;
+
+  const prompt = buildSoulSystemInstruction({
+    soul: {
+      ...sampleSoul,
+      sharedNotes: '- Ceiling repair quote due Friday\n- Test warm 2700K LEDs',
+    },
+    persona: samplePersona,
+    settings: sampleSettings,
+    activeJournals: [],
+    relevantMemories: [],
+    calendarEvents: [],
+    lastMessageAt: fourHours18MinAgo,
+    timeZone: 'America/Guyana',
+    now: guyanaNow,
+  });
+
+  assert.ok(prompt.includes('[LIVE TEMPORAL CONTEXT]'));
+  assert.ok(prompt.includes('Tuesday, December 8, 2026'));
+  assert.ok(prompt.includes('3:24 PM (15:24)'));
+  assert.ok(prompt.includes('America/Guyana'));
+  assert.ok(prompt.includes('Time-of-Day Phase: afternoon'));
+  assert.ok(prompt.includes('Time Since Previous Message: 4 hours 18 minutes ago'));
+  assert.ok(prompt.includes('NEVER output timestamp brackets'));
+  assert.ok(prompt.includes('[LIVING TRACKER & SHARED NOTES]'));
+  assert.ok(prompt.includes('Ceiling repair quote due Friday'));
+
+  assert.equal(formatElapsedTimeSince(undefined, guyanaNow), 'first message in thread');
+  assert.equal(formatElapsedTimeSince(guyanaNow.getTime() - 3 * 60000, guyanaNow), '3 minutes ago');
+  assert.equal(getTimeOfDayPhase(2), 'late night / post-midnight');
+  assert.equal(getTimeOfDayPhase(9), 'morning');
+  assert.equal(getTimeOfDayPhase(14), 'afternoon');
+  assert.equal(getTimeOfDayPhase(19), 'evening');
+});
+
+test('buildGeminiContents includes compact local time prefixes on history entries', () => {
+  const msgTime = new Date('2026-12-08T19:24:00.000Z').getTime(); // 3:24 PM America/Guyana
+  const contents = buildGeminiContents(
+    [
+      {
+        id: 'm1',
+        role: 'user',
+        variants: ['Heading out now'],
+        activeVariantIndex: 0,
+        createdAt: msgTime,
+      },
+      {
+        id: 'm2',
+        role: 'soul',
+        speakerSoulId: sampleSoul.id,
+        variants: ['Safe travels!'],
+        activeVariantIndex: 0,
+        createdAt: msgTime + 60000,
+      },
+    ],
+    sampleSoul.id,
+    { [sampleSoul.id]: sampleSoul },
+    10,
+    { timeZone: 'America/Guyana' }
+  );
+  assert.equal(formatCompactLocalTime(msgTime, 'America/Guyana'), '3:24 PM');
+  assert.equal(contents[0].parts[0].text, '[3:24 PM] Heading out now');
+  assert.equal(contents[1].parts[0].text, '[3:25 PM] Safe travels!');
+});
+
+test('time-based expiration filters past events while injecting today/tomorrow schedule and Google Tasks', () => {
+  const now = new Date('2026-12-08T18:00:00.000Z'); // 2:00 PM America/Guyana
+  const expiredNoEnd = {
+    id: 'ev-past-default',
+    soulId: sampleSoul.id,
+    title: 'Morning Standup',
+    dateTimeISO: '2026-12-08T16:30:00.000Z', // ended at 17:30Z (+1h) <= 18:00Z
+    notes: '',
+  };
+  const expiredWithEnd = {
+    id: 'ev-past-end',
+    soulId: sampleSoul.id,
+    title: 'Lunch Errand',
+    dateTimeISO: '2026-12-08T17:15:00.000Z',
+    endDateTimeISO: '2026-12-08T17:45:00.000Z', // explicit end <= 18:00Z
+    notes: '',
+  };
+  const activeUpcoming = {
+    id: 'ev-upcoming',
+    soulId: sampleSoul.id,
+    title: 'Zoe Portfolio Review',
+    dateTimeISO: '2026-12-08T20:00:00.000Z', // 4:00 PM Guyana
+    notes: 'Today',
+  };
+
+  assert.equal(isCalendarEventExpired(expiredNoEnd, now), true);
+  assert.equal(isCalendarEventExpired(expiredWithEnd, now), true);
+  assert.equal(isCalendarEventExpired(activeUpcoming, now), false);
+  assert.deepEqual(
+    filterActiveCalendarEvents([expiredNoEnd, expiredWithEnd, activeUpcoming], now).map((e) => e.id),
+    ['ev-upcoming']
+  );
+
+  const prompt = buildSoulSystemInstruction({
+    soul: {
+      ...sampleSoul,
+      permissions: {
+        gmail: 'off',
+        calendar: 'read',
+        tasks: 'read',
+        drive: 'off',
+        contacts: 'off',
+        icsCalendar: 'off',
+        github: 'off',
+        localNotes: 'off',
+        customWebhook: 'off',
+      },
+    },
+    persona: samplePersona,
+    settings: sampleSettings,
+    activeJournals: [],
+    relevantMemories: [],
+    calendarEvents: [expiredNoEnd, expiredWithEnd, activeUpcoming],
+    workspaceSnapshot: {
+      gmail: { items: [], lastSynced: null },
+      calendar: {
+        lastSynced: now.getTime(),
+        items: [
+          {
+            id: 'g-past',
+            summary: 'Old Sync Call',
+            start: '2026-12-08T15:00:00.000Z',
+            end: '2026-12-08T15:30:00.000Z',
+          },
+          {
+            id: 'g-tomorrow',
+            summary: 'Contractor Walkthrough',
+            start: '2026-12-09T14:00:00.000Z', // Tomorrow 10:00 AM Guyana
+            end: '2026-12-09T15:00:00.000Z',
+          },
+        ],
+      },
+      tasks: {
+        lastSynced: now.getTime(),
+        items: [
+          {
+            id: 't-open',
+            title: 'Send invoice to client',
+            status: 'needsAction',
+            due: '2026-12-08T21:00:00.000Z',
+            updated: '2026-12-08T18:00:00.000Z',
+          },
+          {
+            id: 't-done',
+            title: 'Already completed task',
+            status: 'completed',
+            updated: '2026-12-08T17:00:00.000Z',
+          },
+        ],
+      },
+      drive: { items: [], selectedIds: [], lastSynced: null },
+      contacts: { items: [], lastSynced: null },
+    },
+    timeZone: 'America/Guyana',
+    now,
+  });
+
+  assert.ok(prompt.includes('Zoe Portfolio Review'));
+  assert.ok(prompt.includes('Contractor Walkthrough'));
+  assert.equal(prompt.includes('Morning Standup'), false);
+  assert.equal(prompt.includes('Lunch Errand'), false);
+  assert.equal(prompt.includes('Old Sync Call'), false);
+  assert.ok(prompt.includes('[OPEN GOOGLE TASKS]'));
+  assert.ok(prompt.includes('Send invoice to client'));
+  assert.equal(prompt.includes('Already completed task'), false);
+});

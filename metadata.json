@@ -1,0 +1,6 @@
+{
+  "name": "Soul Engine",
+  "description": "Android-first AI companion studio with fine-tuned Souls, 6-layer Mind Maps, layered memory, keyword journals, voice playback, and group rooms powered by Gemini Flash.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

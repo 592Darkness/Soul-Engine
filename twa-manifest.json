@@ -1,0 +1,44 @@
+{
+  "packageId": "app.soulengine.twa",
+  "host": "YOUR-APP.up.railway.app",
+  "name": "Soul Engine — AI Companion Studio",
+  "launcherName": "Soul Engine",
+  "display": "standalone",
+  "themeColor": "#570b1f",
+  "themeColorDark": "#0E0E11",
+  "navigationColor": "#0E0E11",
+  "navigationColorDark": "#0E0E11",
+  "navigationDividerColor": "#272730",
+  "navigationDividerColorDark": "#272730",
+  "backgroundColor": "#0E0E11",
+  "enableNotifications": true,
+  "startUrl": "/",
+  "iconUrl": "https://YOUR-APP.up.railway.app/icon-512x512.png",
+  "maskableIconUrl": "https://YOUR-APP.up.railway.app/maskable-icon-512x512.png",
+  "splashScreenFadeOutDuration": 300,
+  "signingKey": {
+    "path": "./android.keystore",
+    "alias": "soulengine"
+  },
+  "appVersionName": "1.0.0",
+  "appVersionCode": 1,
+  "shortcuts": [
+    {
+      "name": "Open Soul Chats",
+      "shortName": "Chats",
+      "url": "https://YOUR-APP.up.railway.app/",
+      "chosenIconUrl": "https://YOUR-APP.up.railway.app/icon-192x192.png"
+    }
+  ],
+  "generatorApp": "bubblewrap-cli",
+  "webManifestUrl": "https://YOUR-APP.up.railway.app/manifest.webmanifest",
+  "fallbackType": "customtabs",
+  "features": {},
+  "alphaDependencies": {
+    "enabled": false
+  },
+  "enableSiteSettingsShortcut": true,
+  "isChromeOSOnly": false,
+  "orientation": "default",
+  "fingerprints": []
+}
