@@ -42,6 +42,7 @@ import {
   buildSoulNotificationPayload,
   dispatchSoulNotification,
   getNotificationPermissionState,
+  registerPushSubscription,
   shouldDispatchOutreachNotification,
 } from './utils/notifications';
 import { voiceNoteAudio } from './utils/voiceNoteAudio';
@@ -328,6 +329,16 @@ export default function App() {
       clearAuthNotice();
     }
   }, [authNotice, clearAuthNotice, showToast]);
+
+  useEffect(() => {
+    if (
+      user &&
+      state.settings.notificationsEnabled &&
+      getNotificationPermissionState() === 'granted'
+    ) {
+      void registerPushSubscription();
+    }
+  }, [user, state.settings.notificationsEnabled]);
 
   const activeMessages = activeGroup
     ? activeGroup.messages

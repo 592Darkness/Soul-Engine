@@ -287,6 +287,62 @@ export async function fetchGmailInbox(maxResults = 10): Promise<GmailMessageSumm
   return items;
 }
 
+/**
+ * Fetches a lightweight snapshot of the top 3-5 recent unread/important Gmail messages
+ * using silent auth (no popup). Returns '' if unauthenticated, offline, or empty.
+ */
+export async function fetchUrgentUnreadGmailSummary(maxResults = 5): Promise<string> {
+  try {
+    const token = await getValidGoogleAccessToken([GMAIL_READ_SCOPE], {
+      allowInteractivePopup: false,
+    });
+    if (!token) return '';
+
+    const cap = Math.max(1, Math.min(5, maxResults));
+    const listUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=${cap}&q=${encodeURIComponent('in:inbox is:unread')}`;
+    const listResp = await fetch(listUrl, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!listResp.ok) return '';
+
+    const listData = (await listResp.json()) as {
+      messages?: Array<{ id: string; threadId: string }>;
+    };
+    const rawList = listData.messages || [];
+    if (rawList.length === 0) return '';
+
+    const entries = await Promise.all(
+      rawList.slice(0, cap).map(async (msg) => {
+        try {
+          const itemUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${msg.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`;
+          const itemResp = await fetch(itemUrl, {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (!itemResp.ok) return null;
+          const data = (await itemResp.json()) as {
+            snippet?: string;
+            labelIds?: string[];
+            payload?: { headers?: Array<{ name: string; value: string }> };
+          };
+          const headers = data.payload?.headers || [];
+          const from = headers.find((h) => h.name.toLowerCase() === 'from')?.value || 'Unknown Sender';
+          const subject = headers.find((h) => h.name.toLowerCase() === 'subject')?.value || '(No Subject)';
+          const isImportant = Array.isArray(data.labelIds) && data.labelIds.includes('IMPORTANT');
+          const snippet = (data.snippet || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+          return `- ${isImportant ? '[IMPORTANT] ' : ''}From: ${from} | Subject: ${subject}${snippet ? ` | Preview: ${snippet}` : ''}`;
+        } catch {
+          return null;
+        }
+      })
+    );
+
+    const lines = entries.filter((line): line is string => Boolean(line));
+    return lines.join('\n');
+  } catch {
+    return '';
+  }
+}
+
 export async function createGmailDraft(params: {
   to?: string;
   subject: string;

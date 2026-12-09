@@ -188,6 +188,7 @@ export function buildSoulFromTemplate(tpl: SoulTemplate): Omit<Soul, 'id' | 'cre
     proactive: {
       actOnItsOwn: false,
       directive: 'Send occasional brief, thoughtful check-ins based on recent topics.',
+      outreachDirective: 'Send occasional brief, thoughtful check-ins based on recent topics.',
       frequencyMinutes: 0,
       quietStart: '23:00',
       quietEnd: '07:30',

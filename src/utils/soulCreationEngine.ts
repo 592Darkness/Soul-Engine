@@ -408,6 +408,10 @@ export function normalizeGeneratedSoulPayload(
       ...base.proactive,
       actOnItsOwn: Boolean(rawProactive.actOnItsOwn),
       directive: asCleanStr(rawProactive.directive, base.proactive.directive),
+      outreachDirective: asCleanStr(
+        rawProactive.outreachDirective || rawProactive.directive,
+        base.proactive.outreachDirective || base.proactive.directive
+      ),
       quietStart,
       quietEnd,
       sleepStart,

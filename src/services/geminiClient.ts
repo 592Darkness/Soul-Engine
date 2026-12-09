@@ -409,9 +409,14 @@ export async function fetchProactiveThoughtOrOutreach(params: {
   userName: string;
   mood: string;
   directive?: string;
+  outreachDirective?: string;
   timeSummary?: string;
   upcomingSchedule?: string;
   sharedNotes?: string;
+  unreadGmailSnapshot?: string;
+  minutesSinceLastUserMessage?: number | null;
+  systemInstruction?: string;
+  model?: string;
   mode: 'thought' | 'outreach';
   recentTranscript?: string;
   signal?: AbortSignal;

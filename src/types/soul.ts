@@ -45,7 +45,8 @@ export type VoiceNoteFrequency = 'off' | 'rare' | 'occasional' | 'frequent';
 export interface ProactiveConfig {
   actOnItsOwn: boolean;
   directive: string;
-  frequencyMinutes: number; // 0 = off, 1 = 1m demo, 15, 60
+  outreachDirective?: string;
+  frequencyMinutes: number; // 0 = off, 1 = 1m demo, 15, 30, 60, 180, 360, 1440
   quietStart: string; // HH:MM
   quietEnd: string; // HH:MM
   sleepStart: string; // HH:MM
@@ -351,6 +352,7 @@ export interface AppSettings {
   webSearchEnabled: boolean;
   notificationsEnabled: boolean;
   theme: 'dark' | 'light';
+  timeZone?: string;
 }
 
 export interface ParsedIcsEvent {

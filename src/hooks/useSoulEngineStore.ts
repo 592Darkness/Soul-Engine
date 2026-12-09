@@ -65,8 +65,11 @@ import {
   upsertUserSettings,
 } from '../services/supabaseStorageService';
 import {
+  deserializeMessageRow,
   hydrateBootCloudStateIntoLocal,
   hydrateCloudStateIntoLocal,
+  sanitizeUserSettingsForCloud,
+  type SupabaseMessageRow,
 } from '../utils/supabaseSyncUtils';
 import {
   createEmptyMindMap,
@@ -631,6 +634,11 @@ export function useSoulEngineStore(
       purgeExpiredLocalEventsInternal(hydrated);
       scheduleLegacyPortraitScrubSweep(hydrated.souls);
 
+      // Ensure user's IANA timeZone & chatModel are persisted to user_settings for the 24/7 server heartbeat
+      if (!boot.settingsRow?.timeZone || !boot.settingsRow?.chatModel) {
+        void upsertUserSettings(client, uidValue, sanitizeUserSettingsForCloud(hydrated)).catch(() => {});
+      }
+
       setCloudSync({
         status: 'synced',
         lastSyncedAt: Date.now(),
@@ -660,6 +668,53 @@ export function useSoulEngineStore(
     }
     void syncWithCloud();
   }, [userId, options?.isSupabaseConfigured, syncWithCloud]);
+
+  // Realtime listener for server-inserted autonomous Soul messages (avoids polling & duplicate outreach)
+  useEffect(() => {
+    const client = getSupabaseClient();
+    if (!userId || !client || options?.isSupabaseConfigured === false) return;
+
+    const channel = client
+      .channel(`soul-messages-realtime-${userId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: 'INSERT',
+          schema: 'public',
+          table: 'messages',
+          filter: `user_id=eq.${userId}`,
+        },
+        (payload) => {
+          const row = payload.new as Partial<SupabaseMessageRow> | null;
+          if (!row) return;
+          const soulId = String(row.soul_id || '').trim();
+          const incoming = deserializeMessageRow(row);
+          if (!soulId || !incoming) return;
+
+          const existingThread = stateRef.current.threads[soulId] || [];
+          if (existingThread.some((m) => m.id === incoming.id)) return;
+
+          const next = commitState((prev) => {
+            const current = prev.threads[soulId] || [];
+            if (current.some((m) => m.id === incoming.id)) return prev;
+            const merged = [...current, incoming].sort((a, b) => a.createdAt - b.createdAt);
+            return {
+              ...prev,
+              threads: {
+                ...prev.threads,
+                [soulId]: merged,
+              },
+            };
+          });
+          syncCacheForSoul(next, soulId, { bumpEpoch: false });
+        }
+      )
+      .subscribe();
+
+    return () => {
+      void client.removeChannel(channel);
+    };
+  }, [userId, options?.isSupabaseConfigured, syncCacheForSoul]);
 
   useEffect(() => {
     const root = document.documentElement;

@@ -35,12 +35,18 @@ import {
   normalizeCoreVoice,
 } from './src/constants/geminiVoices';
 import {
+  DEFAULT_TEXT_MODEL,
+  TEXT_GENERATION_MODELS,
+} from './src/constants/modelRegistry';
+import {
   createWorkspaceServerDeps,
   exchangeWorkspaceCodeForUser,
   extractBearerJwt,
   getOrRefreshWorkspaceTokenForUser,
+  getSupabaseAdminClient,
   verifySupabaseUserJwt,
 } from './src/utils/googleWorkspaceServer';
+import { startAutonomousHeartbeatLoop } from './src/utils/autonomousHeartbeat';
 import {
   executeLockedVoiceTtsWithFallback,
   isRateLimitOrQuotaError,
@@ -55,11 +61,8 @@ const IS_PRODUCTION =
   process.env.NODE_ENV === 'production' ||
   Boolean(process.env.RAILWAY_ENVIRONMENT || process.env.RAILWAY_PUBLIC_DOMAIN);
 const PORT = IS_PRODUCTION ? Number(process.env.PORT || 3000) : 3000;
-const DEFAULT_CHAT_MODEL = 'gemini-3.1-flash-lite';
-const ALLOWED_CHAT_MODELS = new Set([
-  'gemini-3.1-flash-lite',
-  'gemini-4-hydrogen',
-]);
+const DEFAULT_CHAT_MODEL = DEFAULT_TEXT_MODEL;
+const ALLOWED_CHAT_MODELS = new Set<string>(TEXT_GENERATION_MODELS.map((m) => m.id));
 const VALID_VOICES = ALL_VOICE_IDS;
 
 function ensureWavBuffer(
@@ -995,9 +998,14 @@ app.post('/api/soul/thought', async (req, res) => {
       userName,
       mood,
       directive,
+      outreachDirective,
       timeSummary,
       upcomingSchedule,
       sharedNotes,
+      unreadGmailSnapshot,
+      minutesSinceLastUserMessage,
+      systemInstruction,
+      model: reqModel,
       mode,
       recentTranscript,
     } = req.body as {
@@ -1005,12 +1013,19 @@ app.post('/api/soul/thought', async (req, res) => {
       userName: string;
       mood: string;
       directive?: string;
+      outreachDirective?: string;
       timeSummary?: string;
       upcomingSchedule?: string;
       sharedNotes?: string;
+      unreadGmailSnapshot?: string;
+      minutesSinceLastUserMessage?: number | null;
+      systemInstruction?: string;
+      model?: string;
       mode: 'thought' | 'outreach';
       recentTranscript?: string;
     };
+
+    const targetModel = reqModel && ALLOWED_CHAT_MODELS.has(reqModel) ? reqModel : DEFAULT_CHAT_MODEL;
 
     const ac = new AbortController();
     res.on('close', () => {
@@ -1021,7 +1036,7 @@ app.post('/api/soul/thought', async (req, res) => {
       const response = await withAutoRetry(
         () =>
           ai.models.generateContent({
-            model: DEFAULT_CHAT_MODEL,
+            model: targetModel,
             contents: `Write a quick 1-sentence unspoken inner thought bubble for ${soulName} right now (mood: ${mood}, ${timeSummary || ''}) about ${userName || 'the user'} or their day. Keep it natural and concise. Never output timestamp brackets like [3:24 PM].`,
             config: {
               thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
@@ -1033,20 +1048,44 @@ app.post('/api/soul/thought', async (req, res) => {
       return;
     }
 
+    const activeDirective = (outreachDirective || directive || '').trim();
+    const silenceText =
+      typeof minutesSinceLastUserMessage === 'number' && Number.isFinite(minutesSinceLastUserMessage)
+        ? `Minutes since ${userName || 'the user'}'s last reply: ${minutesSinceLastUserMessage} minutes${
+            minutesSinceLastUserMessage > 60 ? ' (exceeds 60-minute threshold)' : ''
+          }`
+        : minutesSinceLastUserMessage === null
+          ? `Minutes since ${userName || 'the user'}'s last reply: No user reply yet in thread`
+          : '';
+
+    const resolvedSystemInstruction = systemInstruction?.trim()
+      ? systemInstruction.trim()
+      : `You are ${soulName} texting ${userName || 'your friend'} spontaneously on WhatsApp. Obey your persona, formatting rules, and voice completely. Keep it concise, natural, zero asterisks or roleplay, ZERO generic assistant phrasing ("Just a quick reminder", "Thinking of you", "Hope you're doing well"), and NEVER output timestamp brackets like [3:24 PM]. Everything in the schedule or Gmail snapshot belongs strictly to ${userName || 'the user'}, never to you.`;
+
+    const promptSections = [
+      `Write ${soulName}'s spontaneous unprompted text message to ${userName || 'the user'} right now.`,
+      timeSummary?.trim() ? timeSummary.trim() : '[LIVE TEMPORAL CONTEXT]\nToday',
+      silenceText && !timeSummary?.includes("Minutes since user's last reply") ? silenceText : '',
+      upcomingSchedule?.trim() && !timeSummary?.includes('UPCOMING SCHEDULE')
+        ? `[${(userName || 'USER').toUpperCase()}'S PERSONAL UPCOMING SCHEDULE]\n${upcomingSchedule.trim()}`
+        : '',
+      unreadGmailSnapshot?.trim() && !timeSummary?.includes('UNREAD GMAIL SNAPSHOT')
+        ? `[${(userName || 'USER').toUpperCase()}'S UNREAD GMAIL SNAPSHOT]\n${unreadGmailSnapshot.trim()}`
+        : '',
+      sharedNotes?.trim() ? `[LIVING TRACKER & SHARED NOTES]\n${sharedNotes.trim()}` : '',
+      activeDirective
+        ? `[PROACTIVE OUTREACH DIRECTIVE — MANDATORY]\n${activeDirective}\nMatch the current local time and silence duration above to any matching time window or condition in this directive.`
+        : '',
+      `[RECENT CHAT CONTEXT]\n${recentTranscript || 'No recent messages.'}`,
+    ].filter(Boolean);
+
     const response = await withAutoRetry(
       () =>
         ai.models.generateContent({
-          model: DEFAULT_CHAT_MODEL,
-          contents: `Send a natural unprompted WhatsApp text to ${userName || 'your friend'}.
-Live temporal context:
-${timeSummary || 'Today'}
-${upcomingSchedule ? `\nActive schedule:\n${upcomingSchedule}` : ''}
-${sharedNotes?.trim() ? `\nLiving Tracker & Shared Notes:\n${sharedNotes.trim()}` : ''}
-Proactive directive: ${directive || 'Quick casual check-in'}
-Recent chat context:
-${recentTranscript || 'No recent messages.'}`,
+          model: targetModel,
+          contents: promptSections.join('\n\n'),
           config: {
-            systemInstruction: `You are ${soulName} sending a spontaneous WhatsApp text. Keep it 1-2 short, natural sentences with zero asterisks or roleplay, and NEVER output timestamp brackets like [3:24 PM] in your message.`,
+            systemInstruction: resolvedSystemInstruction,
             thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
           },
         }),
@@ -2849,6 +2888,65 @@ app.get('/api/push/vapid-public-key', (_req, res) => {
   res.json({ publicKey: vapidKeys.publicKey });
 });
 
+app.post('/api/push/subscribe', async (req, res) => {
+  try {
+    const jwt = extractBearerJwt(req.headers.authorization);
+    if (!jwt) {
+      res.status(401).json({ error: 'Missing Supabase Authorization Bearer token.' });
+      return;
+    }
+
+    const supabaseAdmin = getSupabaseAdminClient();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Server Supabase admin client is not configured.' });
+      return;
+    }
+
+    const verifiedUser = await verifySupabaseUserJwt(supabaseAdmin, jwt);
+    if (!verifiedUser) {
+      res.status(401).json({ error: 'Invalid or expired Supabase user session.' });
+      return;
+    }
+
+    const { subscription, userAgent } = (req.body || {}) as {
+      subscription?: webPush.PushSubscription & { expirationTime?: number | null };
+      userAgent?: string;
+    };
+    const endpoint = String(subscription?.endpoint || '').trim();
+    if (!endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
+      res.status(400).json({ error: 'Valid Web Push subscription object with keys is required.' });
+      return;
+    }
+
+    const subId = `push-${verifiedUser.userId.slice(0, 8)}-${crypto
+      .createHash('sha256')
+      .update(endpoint)
+      .digest('hex')
+      .slice(0, 16)}`;
+
+    const { error: upsertErr } = await supabaseAdmin.from('push_subscriptions').upsert(
+      {
+        id: subId,
+        user_id: verifiedUser.userId,
+        endpoint,
+        subscription,
+        user_agent: String(userAgent || req.headers['user-agent'] || '').slice(0, 240),
+      },
+      { onConflict: 'user_id,endpoint' }
+    );
+
+    if (upsertErr) {
+      res.status(500).json({ error: upsertErr.message });
+      return;
+    }
+
+    res.json({ success: true, id: subId });
+  } catch (err) {
+    console.error('[WebPush] Error saving push subscription:', err);
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }
+});
+
 app.post('/api/push/send', async (req, res) => {
   try {
     const { subscription, payload } = req.body as {
@@ -3031,6 +3129,11 @@ async function startServer() {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`Soul Engine server running on http://0.0.0.0:${PORT}`);
+    startAutonomousHeartbeatLoop({
+      ai,
+      webPushModule: webPush,
+      vapidConfigured: Boolean(vapidKeys.publicKey && vapidKeys.privateKey),
+    });
   });
 }
 

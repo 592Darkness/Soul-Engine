@@ -4,6 +4,7 @@ import {
   buildGeminiContents,
   buildSoulSystemInstruction,
   buildTimeAwarenessContext,
+  computeMinutesSinceLastUserMessage,
   cosineSimilarity,
   extractUrls,
   filterActiveCalendarEvents,
@@ -534,4 +535,71 @@ test('time-based expiration filters past events while injecting today/tomorrow s
   assert.ok(prompt.includes('[OPEN GOOGLE TASKS]'));
   assert.ok(prompt.includes('Send invoice to client'));
   assert.equal(prompt.includes('Already completed task'), false);
+});
+
+test('computeMinutesSinceLastUserMessage and buildSoulSystemInstruction inject proactive outreach directive, user silence, user-scoped schedule, and unread Gmail snapshot', () => {
+  const now = new Date('2026-12-09T19:30:00.000Z'); // 3:30 PM America/Guyana
+  const userMsgAt = now.getTime() - 74 * 60000;
+
+  const mins = computeMinutesSinceLastUserMessage(
+    [
+      {
+        id: 'm-user',
+        role: 'user',
+        variants: ['Running out quickly'],
+        activeVariantIndex: 0,
+        createdAt: userMsgAt,
+      },
+      {
+        id: 'm-soul',
+        role: 'soul',
+        speakerSoulId: sampleSoul.id,
+        variants: ['Safe drive'],
+        activeVariantIndex: 0,
+        createdAt: now.getTime() - 70 * 60000,
+      },
+      {
+        id: 'm-ooc',
+        role: 'user',
+        isOOC: true,
+        variants: ['[OOC: skip forward]'],
+        activeVariantIndex: 0,
+        createdAt: now.getTime() - 5 * 60000,
+      },
+    ],
+    now
+  );
+  assert.equal(mins, 74);
+  assert.equal(computeMinutesSinceLastUserMessage([], now), null);
+
+  const prompt = buildSoulSystemInstruction({
+    soul: {
+      ...sampleSoul,
+      proactive: {
+        ...sampleSoul.proactive,
+        outreachDirective:
+          '08:00-10:00 ask about breakfast; 15:00-17:00 surface urgent emails; >60m silence wish goodnight.',
+      },
+    },
+    persona: { ...samplePersona, name: 'Zack' },
+    settings: sampleSettings,
+    activeJournals: [],
+    relevantMemories: [],
+    calendarEvents: [],
+    lastMessageAt: now.getTime() - 70 * 60000,
+    minutesSinceLastUserMessage: mins,
+    unreadGmailSnapshot: '- [IMPORTANT] From: Boss | Subject: Contract deadline today',
+    isProactiveOutreach: true,
+    timeZone: 'America/Guyana',
+    now,
+  });
+
+  assert.ok(prompt.includes('[PROACTIVE OUTREACH DIRECTIVE — MANDATORY]'));
+  assert.ok(prompt.includes('surface urgent emails'));
+  assert.ok(prompt.includes("Minutes since user's last reply: 74 minutes (exceeds 60-minute threshold)"));
+  assert.ok(prompt.includes("[USER'S PERSONAL UPCOMING SCHEDULE (Today & Tomorrow — belongs to the user, NOT you)]"));
+  assert.ok(prompt.includes("[USER'S UNREAD GMAIL SNAPSHOT]"));
+  assert.ok(prompt.includes('Contract deadline today'));
+  assert.equal(isWithinQuietHours('23:00', '07:00', new Date('2026-12-09T03:30:00.000Z'), 'America/Guyana'), true); // 23:30 in Guyana
+  assert.equal(isWithinQuietHours('23:00', '07:00', new Date('2026-12-09T16:30:00.000Z'), 'America/Guyana'), false); // 12:30 PM in Guyana
 });

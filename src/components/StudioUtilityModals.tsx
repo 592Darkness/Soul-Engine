@@ -25,7 +25,9 @@ import {
   buildSoulNotificationPayload,
   dispatchSoulNotification,
   getNotificationPermissionState,
+  registerPushSubscription,
   requestBrowserNotificationPermission,
+  unregisterPushSubscription,
 } from '../utils/notifications';
 import { HelpTip } from './HelpTip';
 import { TEXT_GENERATION_MODELS } from '../constants/modelRegistry';
@@ -212,13 +214,19 @@ export const SystemSettingsModal: React.FC<{
     setNotifMsg(null);
     if (!enabled) {
       onUpdateSettings({ notificationsEnabled: false });
+      void unregisterPushSubscription();
       return;
     }
     const perm = await requestBrowserNotificationPermission();
     setNotifPerm(perm);
     if (perm === 'granted') {
       onUpdateSettings({ notificationsEnabled: true });
-      setNotifMsg('Notifications enabled.');
+      const pushOk = await registerPushSubscription();
+      setNotifMsg(
+        pushOk
+          ? 'Notifications & background Web Push enabled.'
+          : 'Notifications enabled.'
+      );
     } else {
       onUpdateSettings({ notificationsEnabled: false });
       setNotifMsg('Notification permission denied or unavailable.');
@@ -234,6 +242,7 @@ export const SystemSettingsModal: React.FC<{
       setNotifMsg('Please allow notifications first.');
       return;
     }
+    void registerPushSubscription();
     const ok = await dispatchSoulNotification(
       buildSoulNotificationPayload({
         soul: activeSoul || { id: '', name: 'Soul Engine', avatarUrl: '/pwa-192x192.png' },

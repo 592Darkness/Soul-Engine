@@ -487,7 +487,11 @@ export const ControlCenterSidebar: React.FC<ControlCenterSidebarProps> = ({
                         <option value={0}>Off</option>
                         <option value={1}>1 min (Live)</option>
                         <option value={15}>15 min</option>
-                        <option value={60}>60 min</option>
+                        <option value={30}>30 min</option>
+                        <option value={60}>1 hour</option>
+                        <option value={180}>3 hours</option>
+                        <option value={360}>6 hours</option>
+                        <option value={1440}>Daily</option>
                       </select>
                     </div>
 

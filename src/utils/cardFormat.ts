@@ -391,6 +391,10 @@ export function parseImportedCard(rawJson: string): ParsedImportedCardPayload {
         rawProactive.directive,
         'Send casual texts or quick check-ins naturally.'
       ),
+      outreachDirective: cleanStr(
+        rawProactive.outreachDirective || rawProactive.directive,
+        ''
+      ),
       frequencyMinutes:
         typeof rawProactive.frequencyMinutes === 'number' &&
         Number.isFinite(rawProactive.frequencyMinutes)
@@ -650,6 +654,7 @@ export function buildFullSoulUploadTemplate(): SoulEngineCardExport {
     proactive: {
       actOnItsOwn: false,
       directive: 'Send brief, natural evening check-ins tied to open workspace threads.',
+      outreachDirective: 'Send brief, natural evening check-ins tied to open workspace threads.',
       frequencyMinutes: 0,
       quietStart: '23:30',
       quietEnd: '07:30',

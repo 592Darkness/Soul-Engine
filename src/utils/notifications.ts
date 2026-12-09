@@ -1,4 +1,5 @@
 import type { Soul } from '../types/soul';
+import { getSupabaseClient } from '../services/supabaseClient';
 import { isWithinQuietHours } from './memoryEngine';
 
 export interface SoulNotificationPayload {
@@ -126,5 +127,128 @@ export async function dispatchSoulNotification(
     return true;
   } catch {
     return false;
+  }
+}
+
+function urlBase64ToUint8Array(base64String: string): Uint8Array<ArrayBuffer> {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const rawData = window.atob(base64);
+  const buffer = new ArrayBuffer(rawData.length);
+  const outputArray = new Uint8Array(buffer);
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i);
+  }
+  return outputArray;
+}
+
+/**
+ * Registers the browser's PushManager subscription with the active Service Worker
+ * and persists it to Supabase (`public.push_subscriptions`) + `/api/push/subscribe`
+ * so the 24/7 server heartbeat can deliver background push notifications.
+ */
+export async function registerPushSubscription(): Promise<boolean> {
+  if (
+    typeof window === 'undefined' ||
+    !('serviceWorker' in navigator) ||
+    !('PushManager' in window) ||
+    !('Notification' in window) ||
+    window.Notification.permission !== 'granted'
+  ) {
+    return false;
+  }
+
+  try {
+    const reg = await Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+    ]);
+    if (!reg || !reg.pushManager) return false;
+
+    let subscription = await reg.pushManager.getSubscription();
+    if (!subscription) {
+      const keyRes = await fetch('/api/push/vapid-public-key');
+      if (!keyRes.ok) return false;
+      const { publicKey } = (await keyRes.json()) as { publicKey?: string };
+      if (!publicKey) return false;
+
+      subscription = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(publicKey),
+      });
+    }
+
+    const subJson = subscription.toJSON();
+    const endpoint = subJson.endpoint || subscription.endpoint;
+    if (!endpoint) return false;
+
+    const supabase = getSupabaseClient();
+    const sessionRes = supabase ? await supabase.auth.getSession() : null;
+    const session = sessionRes?.data?.session || null;
+    if (!session?.access_token || !session.user?.id) {
+      return true;
+    }
+
+    const apiResp = await fetch('/api/push/subscribe', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${session.access_token}`,
+      },
+      body: JSON.stringify({
+        subscription: subJson,
+        userAgent: navigator.userAgent,
+      }),
+    }).catch(() => null);
+
+    if (apiResp && apiResp.ok) {
+      return true;
+    }
+
+    // Fallback: save directly via authenticated Supabase client (RLS allows own user_id)
+    if (supabase) {
+      await supabase.from('push_subscriptions').upsert(
+        {
+          id: `push-${session.user.id.slice(0, 8)}-${btoa(endpoint).slice(0, 16).replace(/[^a-zA-Z0-9]/g, '')}`,
+          user_id: session.user.id,
+          endpoint,
+          subscription: subJson,
+          user_agent: navigator.userAgent.slice(0, 240),
+        },
+        { onConflict: 'user_id,endpoint' }
+      );
+    }
+
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function unregisterPushSubscription(): Promise<void> {
+  if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+  try {
+    const reg = await Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+    ]);
+    if (!reg || !reg.pushManager) return;
+    const sub = await reg.pushManager.getSubscription();
+    if (!sub) return;
+    const endpoint = sub.endpoint;
+    await sub.unsubscribe().catch(() => {});
+
+    const supabase = getSupabaseClient();
+    const sessionRes = supabase ? await supabase.auth.getSession() : null;
+    const session = sessionRes?.data?.session || null;
+    if (supabase && session?.user?.id && endpoint) {
+      await supabase
+        .from('push_subscriptions')
+        .delete()
+        .eq('user_id', session.user.id)
+        .eq('endpoint', endpoint);
+    }
+  } catch {
+    // fail soft
   }
 }

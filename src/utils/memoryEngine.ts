@@ -234,18 +234,34 @@ function formatScheduleDateTime(
   }
 }
 
+export function computeMinutesSinceLastUserMessage(
+  messages: ChatMessage[],
+  now = new Date()
+): number | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role === 'user' && !m.isOOC && typeof m.createdAt === 'number' && Number.isFinite(m.createdAt)) {
+      return Math.max(0, Math.floor((now.getTime() - m.createdAt) / 60000));
+    }
+  }
+  return null;
+}
+
 /**
  * Computes real-time temporal awareness: local clock + timezone, phase of day,
  * elapsed time since previous message, sleep/wake window, active today/tomorrow
- * schedule events, and open Google Tasks.
+ * schedule events, open Google Tasks, and unread Gmail snapshot.
  */
 export function buildTimeAwarenessContext(params: {
   lastMessageAt?: number;
+  lastUserMessageAt?: number;
+  minutesSinceLastUserMessage?: number | null;
   sleepStart: string;
   wakeTime: string;
   calendarEvents: CalendarEvent[];
   workspaceSnapshot?: WorkspaceContextSnapshot;
   permissions?: SoulServicePermissions;
+  unreadGmailSnapshot?: string;
   timeZone?: string;
   now?: Date;
 }): {
@@ -257,6 +273,9 @@ export function buildTimeAwarenessContext(params: {
   timeZone: string;
   phase: TimeOfDayPhase;
   elapsedLabel: string;
+  localTime24h: string;
+  localTime12h: string;
+  minutesSinceLastUserMessage: number | null;
   liveTemporalBlock: string;
 } {
   const now = params.now ?? new Date();
@@ -279,6 +298,22 @@ export function buildTimeAwarenessContext(params: {
 
   const phase = getTimeOfDayPhase(nowParts.hour24);
   const elapsedLabel = formatElapsedTimeSince(params.lastMessageAt, now);
+
+  let minutesSinceLastUserMessage: number | null = null;
+  if (
+    typeof params.minutesSinceLastUserMessage === 'number' &&
+    Number.isFinite(params.minutesSinceLastUserMessage)
+  ) {
+    minutesSinceLastUserMessage = Math.max(0, Math.floor(params.minutesSinceLastUserMessage));
+  } else if (
+    typeof params.lastUserMessageAt === 'number' &&
+    Number.isFinite(params.lastUserMessageAt)
+  ) {
+    minutesSinceLastUserMessage = Math.max(
+      0,
+      Math.floor((now.getTime() - params.lastUserMessageAt) / 60000)
+    );
+  }
 
   let gapLabel = 'Start of conversation';
   if (params.lastMessageAt) {
@@ -396,6 +431,13 @@ export function buildTimeAwarenessContext(params: {
         .join('\n')
     : '';
 
+  const replySilenceLine =
+    typeof minutesSinceLastUserMessage === 'number'
+      ? `Minutes since user's last reply: ${minutesSinceLastUserMessage} ${minutesSinceLastUserMessage === 1 ? 'minute' : 'minutes'}${
+          minutesSinceLastUserMessage > 60 ? ' (exceeds 60-minute threshold)' : ''
+        }`
+      : 'Minutes since user\'s last reply: No user reply yet in thread';
+
   const liveLines = [
     '[LIVE TEMPORAL CONTEXT]',
     `Current Local Date: ${nowParts.weekday}, ${nowParts.fullDate}`,
@@ -406,11 +448,15 @@ export function buildTimeAwarenessContext(params: {
         : ''
     }`,
     `Time Since Previous Message: ${elapsedLabel}`,
-    '[UPCOMING SCHEDULE (Today & Tomorrow)]',
+    replySilenceLine,
+    '[USER\'S PERSONAL UPCOMING SCHEDULE (Today & Tomorrow — belongs to the user, NOT you)]',
     upcomingEventsText,
   ];
   if (openTasksText) {
     liveLines.push('[OPEN GOOGLE TASKS]', openTasksText);
+  }
+  if (params.unreadGmailSnapshot?.trim()) {
+    liveLines.push('[USER\'S UNREAD GMAIL SNAPSHOT]', params.unreadGmailSnapshot.trim());
   }
   const liveTemporalBlock = liveLines.join('\n');
 
@@ -425,16 +471,28 @@ export function buildTimeAwarenessContext(params: {
     timeZone,
     phase,
     elapsedLabel,
+    localTime24h: nowParts.time24h,
+    localTime12h: nowParts.time12h,
+    minutesSinceLastUserMessage,
     liveTemporalBlock,
   };
 }
 
-export function isWithinQuietHours(quietStart: string, quietEnd: string, now = new Date()): boolean {
+export function isWithinQuietHours(
+  quietStart: string,
+  quietEnd: string,
+  now = new Date(),
+  explicitTimeZone?: string
+): boolean {
   const parseHHMM = (val: string, fallback: number): number => {
     const [h, m] = (val || '').split(':').map(Number);
     return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : fallback;
   };
-  const current = now.getHours() * 60 + now.getMinutes();
+  let current = now.getHours() * 60 + now.getMinutes();
+  if (explicitTimeZone && explicitTimeZone.trim()) {
+    const parts = getLocalClockParts(now, explicitTimeZone.trim());
+    current = parts.hour24 * 60 + parts.minute;
+  }
   const start = parseHHMM(quietStart, 23 * 60);
   const end = parseHHMM(quietEnd, 7 * 60);
   return start > end ? current >= start || current < end : current >= start && current < end;
@@ -540,6 +598,10 @@ export function buildSoulSystemInstruction(params: {
   calendarEvents: CalendarEvent[];
   workspaceSnapshot?: WorkspaceContextSnapshot;
   lastMessageAt?: number;
+  lastUserMessageAt?: number;
+  minutesSinceLastUserMessage?: number | null;
+  unreadGmailSnapshot?: string;
+  isProactiveOutreach?: boolean;
   timeZone?: string;
   now?: Date;
   oocDirective?: string;
@@ -561,6 +623,10 @@ export function buildSoulSystemInstruction(params: {
     calendarEvents,
     workspaceSnapshot,
     lastMessageAt,
+    lastUserMessageAt,
+    minutesSinceLastUserMessage,
+    unreadGmailSnapshot,
+    isProactiveOutreach,
     timeZone,
     now,
     oocDirective,
@@ -571,11 +637,14 @@ export function buildSoulSystemInstruction(params: {
   const permissions = resolveSoulPermissions(soul);
   const timeInfo = buildTimeAwarenessContext({
     lastMessageAt,
+    lastUserMessageAt,
+    minutesSinceLastUserMessage,
     sleepStart: soul.proactive.sleepStart,
     wakeTime: soul.proactive.wakeTime,
     calendarEvents,
     workspaceSnapshot,
     permissions,
+    unreadGmailSnapshot,
     timeZone,
     now,
   });
@@ -692,6 +761,15 @@ export function buildSoulSystemInstruction(params: {
   }
 
   lines.push(`\n${timeInfo.liveTemporalBlock}`);
+
+  if (isProactiveOutreach) {
+    const outreachRule = (soul.proactive.outreachDirective || soul.proactive.directive || '').trim();
+    lines.push(
+      `\n[PROACTIVE OUTREACH DIRECTIVE — MANDATORY]\n${
+        outreachRule || 'Initiate a brief, natural unprompted text consistent with your persona and current context.'
+      }\nEXECUTION RULES FOR THIS PROACTIVE CHECK-IN:\n- Match the current local time (${timeInfo.localTime24h} / ${timeInfo.localTime12h}) and silence duration to the exact window and conditions in the directive above.\n- Obey ${soul.name}'s full persona, emotional cadence, formatting rules, and voice—never use generic assistant phrasing ("Just a quick reminder", "Thinking of you", "Hope you're doing well").\n- Any events, tasks, or unread emails listed above belong strictly to ${userName}, never to ${soul.name}.`
+    );
+  }
 
   lines.push(
     `\n[Talking With: ${userName} (${persona.pronouns || 'they/them'})]\n${persona.bio.trim() || 'No extra user bio.'}`

@@ -57,6 +57,7 @@ import {
   buildGeminiContents,
   buildSoulSystemInstruction,
   buildTimeAwarenessContext,
+  computeMinutesSinceLastUserMessage,
   extractUrls,
   filterActiveCalendarEvents,
   getActiveMessageText,
@@ -76,6 +77,7 @@ import {
   createGmailDraft,
   createGoogleCalendarEvent,
   createGoogleTask,
+  fetchUrgentUnreadGmailSummary,
   getWorkspaceSnapshot,
   isValidEmailAddress,
   sanitizeEmailRecipient,
@@ -479,33 +481,94 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const ms = Math.max(1, activeSoul.proactive.frequencyMinutes) * 60000;
     const timer = window.setInterval(async () => {
       if (isStreaming) return;
-      if (isWithinQuietHours(activeSoul.proactive.quietStart, activeSoul.proactive.quietEnd)) {
+      const now = new Date();
+      if (
+        isWithinQuietHours(
+          activeSoul.proactive.quietStart,
+          activeSoul.proactive.quietEnd,
+          now,
+          settings.timeZone
+        )
+      ) {
+        return;
+      }
+      // Prevent duplicate ping if a recent message (e.g. from server 24/7 heartbeat via Realtime) arrived within this interval
+      const latestMsg = messages[messages.length - 1];
+      if (latestMsg && now.getTime() - latestMsg.createdAt < ms * 0.85) {
         return;
       }
       try {
         const recentTranscript = messages
-          .slice(-4)
-          .map((m) => getActiveMessageText(m))
+          .slice(-6)
+          .map((m) => `${m.role === 'user' ? persona.name || 'User' : activeSoul.name}: ${getActiveMessageText(m)}`)
           .join('\n');
+        const permissions = resolveSoulPermissions(activeSoul);
+        const workspaceSnapshot = getWorkspaceSnapshot();
+        const unreadGmailSnapshot =
+          permissions.gmail !== 'off' ? await fetchUrgentUnreadGmailSummary(5) : '';
+        const minutesSinceLastUserMessage = computeMinutesSinceLastUserMessage(messages, now);
+        const soulCalendarEvents = calendarEvents.filter((c) => c.soulId === activeSoul.id);
+
         const timeCtx = buildTimeAwarenessContext({
           lastMessageAt: messages[messages.length - 1]?.createdAt,
+          minutesSinceLastUserMessage,
           sleepStart: activeSoul.proactive.sleepStart,
           wakeTime: activeSoul.proactive.wakeTime,
-          calendarEvents: calendarEvents.filter((c) => c.soulId === activeSoul.id),
-          workspaceSnapshot: getWorkspaceSnapshot(),
-          permissions: resolveSoulPermissions(activeSoul),
+          calendarEvents: soulCalendarEvents,
+          workspaceSnapshot,
+          permissions,
+          unreadGmailSnapshot,
+          timeZone: settings.timeZone,
+          now,
+        });
+
+        const liveContextResult = compileLiveSoulContext({
+          soul: activeSoul,
+          workspace: workspaceSnapshot,
+          personalContext,
+        });
+        const soulMemories = retrieveRelevantMemories(
+          memories,
+          activeSoul.id,
+          activeSoul.proactive.outreachDirective || activeSoul.proactive.directive || recentTranscript,
+          undefined,
+          6
+        );
+        const soulJournals = matchJournalEntries(journals, recentTranscript, activeSoul.id);
+        const systemInstruction = buildSoulSystemInstruction({
+          soul: activeSoul,
+          persona,
+          settings,
+          activeJournals: soulJournals,
+          relevantMemories: soulMemories,
+          calendarEvents: soulCalendarEvents,
+          workspaceSnapshot,
+          lastMessageAt: messages[messages.length - 1]?.createdAt,
+          minutesSinceLastUserMessage,
+          unreadGmailSnapshot,
+          isProactiveOutreach: true,
+          timeZone: settings.timeZone,
+          now,
+          liveContextBlock: liveContextResult.promptBlock,
         });
 
         const roll = Math.random();
+        const activeDirective =
+          activeSoul.proactive.outreachDirective || activeSoul.proactive.directive;
 
         const res = await fetchProactiveThoughtOrOutreach({
           soulName: activeSoul.name,
           userName: persona.name,
           mood: activeSoul.mindMap.emotionalTrajectory || 'Calm',
-          directive: activeSoul.proactive.directive,
+          directive: activeDirective,
+          outreachDirective: activeDirective,
           timeSummary: timeCtx.liveTemporalBlock,
           upcomingSchedule: timeCtx.upcomingEventsText,
           sharedNotes: activeSoul.sharedNotes,
+          unreadGmailSnapshot,
+          minutesSinceLastUserMessage,
+          systemInstruction,
+          model: settings.model,
           mode: 'outreach',
           recentTranscript,
         });
@@ -1261,17 +1324,31 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setMenuOpen(false);
     setAttachOpen(false);
 
+    const now = new Date();
     const recentTranscript = messages
-      .slice(-4)
-      .map((m) => getActiveMessageText(m))
+      .slice(-6)
+      .map((m) => `${m.role === 'user' ? persona.name || 'User' : activeSoul.name}: ${getActiveMessageText(m)}`)
       .join('\n');
+    const permissions = resolveSoulPermissions(activeSoul);
+    const workspaceSnapshot = getWorkspaceSnapshot();
+    const soulCalendarEvents = calendarEvents.filter((c) => c.soulId === activeSoul.id);
+    const minutesSinceLastUserMessage = computeMinutesSinceLastUserMessage(messages, now);
+    const unreadGmailSnapshot =
+      mode === 'outreach' && permissions.gmail !== 'off'
+        ? await fetchUrgentUnreadGmailSummary(5)
+        : '';
+
     const timeCtx = buildTimeAwarenessContext({
       lastMessageAt: messages[messages.length - 1]?.createdAt,
+      minutesSinceLastUserMessage,
       sleepStart: activeSoul.proactive.sleepStart,
       wakeTime: activeSoul.proactive.wakeTime,
-      calendarEvents: calendarEvents.filter((c) => c.soulId === activeSoul.id),
-      workspaceSnapshot: getWorkspaceSnapshot(),
-      permissions: resolveSoulPermissions(activeSoul),
+      calendarEvents: soulCalendarEvents,
+      workspaceSnapshot,
+      permissions,
+      unreadGmailSnapshot,
+      timeZone: settings.timeZone,
+      now,
     });
 
     if (mode === 'thought') {
@@ -1283,6 +1360,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
           timeSummary: timeCtx.liveTemporalBlock,
           upcomingSchedule: timeCtx.upcomingEventsText,
           sharedNotes: activeSoul.sharedNotes,
+          minutesSinceLastUserMessage,
+          model: settings.model,
           mode: 'thought',
         });
         if (res.thought) setThoughtBubble(res.thought);
@@ -1295,14 +1374,51 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setIsStreaming(true);
     setStreamingSpeaker(activeSoul);
     try {
+      const liveContextResult = compileLiveSoulContext({
+        soul: activeSoul,
+        workspace: workspaceSnapshot,
+        personalContext,
+      });
+      const activeDirective =
+        activeSoul.proactive.outreachDirective || activeSoul.proactive.directive;
+      const soulMemories = retrieveRelevantMemories(
+        memories,
+        activeSoul.id,
+        activeDirective || recentTranscript,
+        undefined,
+        6
+      );
+      const soulJournals = matchJournalEntries(journals, recentTranscript, activeSoul.id);
+      const systemInstruction = buildSoulSystemInstruction({
+        soul: activeSoul,
+        persona,
+        settings,
+        activeJournals: soulJournals,
+        relevantMemories: soulMemories,
+        calendarEvents: soulCalendarEvents,
+        workspaceSnapshot,
+        lastMessageAt: messages[messages.length - 1]?.createdAt,
+        minutesSinceLastUserMessage,
+        unreadGmailSnapshot,
+        isProactiveOutreach: true,
+        timeZone: settings.timeZone,
+        now,
+        liveContextBlock: liveContextResult.promptBlock,
+      });
+
       const res = await fetchProactiveThoughtOrOutreach({
         soulName: activeSoul.name,
         userName: persona.name,
         mood: activeSoul.mindMap.emotionalTrajectory || 'Calm',
-        directive: activeSoul.proactive.directive,
+        directive: activeDirective,
+        outreachDirective: activeDirective,
         timeSummary: timeCtx.liveTemporalBlock,
         upcomingSchedule: timeCtx.upcomingEventsText,
         sharedNotes: activeSoul.sharedNotes,
+        unreadGmailSnapshot,
+        minutesSinceLastUserMessage,
+        systemInstruction,
+        model: settings.model,
         mode: 'outreach',
         recentTranscript,
       });

@@ -734,3 +734,49 @@ drop trigger if exists set_google_workspace_tokens_updated_at on public.google_w
 create trigger set_google_workspace_tokens_updated_at
   before update on public.google_workspace_tokens
   for each row execute function public.set_updated_at();
+
+-- 18. Web Push Subscriptions (for 24/7 autonomous Soul outreach push alerts)
+create table if not exists public.push_subscriptions (
+  id text not null,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  endpoint text not null,
+  subscription jsonb not null,
+  user_agent text not null default '',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (user_id, endpoint)
+);
+
+alter table public.push_subscriptions enable row level security;
+
+drop policy if exists "Users can manage own push subscriptions" on public.push_subscriptions;
+create policy "Users can manage own push subscriptions"
+  on public.push_subscriptions
+  for all
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+grant all on public.push_subscriptions to authenticated;
+grant all on public.push_subscriptions to service_role;
+
+drop trigger if exists set_push_subscriptions_updated_at on public.push_subscriptions;
+create trigger set_push_subscriptions_updated_at
+  before update on public.push_subscriptions
+  for each row execute function public.set_updated_at();
+
+-- Enable Supabase Realtime replication for 1-on-1 messages (server 24/7 autonomous outreach -> live client sync)
+do $$
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime') then
+    if not exists (
+      select 1 from pg_publication_tables
+      where pubname = 'supabase_realtime'
+        and schemaname = 'public'
+        and tablename = 'messages'
+    ) then
+      alter publication supabase_realtime add table public.messages;
+    end if;
+  end if;
+end $$;
+
+

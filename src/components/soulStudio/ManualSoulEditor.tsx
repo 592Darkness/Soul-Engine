@@ -1912,14 +1912,20 @@ export const ManualSoulEditor: React.FC<ManualSoulEditorProps> = ({
                     />
                     <textarea
                       id="ms-proactive-dir"
-                      rows={2}
-                      value={form.proactive.directive}
-                      onChange={(e) =>
+                      rows={3}
+                      value={form.proactive.outreachDirective ?? form.proactive.directive}
+                      onChange={(e) => {
+                        const val = e.target.value;
                         setForm((p) => ({
                           ...p,
-                          proactive: { ...p.proactive, directive: e.target.value },
-                        }))
-                      }
+                          proactive: {
+                            ...p.proactive,
+                            directive: val,
+                            outreachDirective: val,
+                          },
+                        }));
+                      }}
+                      placeholder="e.g. Between 08:00-10:00 check in on sleep/breakfast; afternoon mention unread urgent emails; if no reply for 60+ minutes send goodnight."
                       className={textareaClass}
                     />
                   </div>
@@ -1948,7 +1954,11 @@ export const ManualSoulEditor: React.FC<ManualSoulEditorProps> = ({
                       <option value={0}>Manual / On-demand only</option>
                       <option value={1}>Every 1 minute (Live testing)</option>
                       <option value={15}>Every 15 minutes</option>
+                      <option value={30}>Every 30 minutes</option>
                       <option value={60}>Every 1 hour</option>
+                      <option value={180}>Every 3 hours</option>
+                      <option value={360}>Every 6 hours</option>
+                      <option value={1440}>Daily (24 hours)</option>
                     </select>
                   </div>
                 </div>

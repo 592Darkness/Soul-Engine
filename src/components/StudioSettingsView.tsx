@@ -51,7 +51,9 @@ import {
   buildSoulNotificationPayload,
   dispatchSoulNotification,
   getNotificationPermissionState,
+  registerPushSubscription,
   requestBrowserNotificationPermission,
+  unregisterPushSubscription,
 } from '../utils/notifications';
 import { HelpTip } from './HelpTip';
 
@@ -142,13 +144,19 @@ export const StudioSettingsView: React.FC<StudioSettingsViewProps> = ({
     setNotifStatusMsg(null);
     if (!enable) {
       onUpdateSettings({ notificationsEnabled: false });
+      void unregisterPushSubscription();
       return;
     }
     const perm = await requestBrowserNotificationPermission();
     setNotifPerm(perm);
     if (perm === 'granted') {
       onUpdateSettings({ notificationsEnabled: true });
-      setNotifStatusMsg('Text notifications enabled.');
+      const pushOk = await registerPushSubscription();
+      setNotifStatusMsg(
+        pushOk
+          ? 'Text notifications & background Web Push enabled.'
+          : 'Text notifications enabled.'
+      );
     } else if (perm === 'unsupported') {
       setNotifStatusMsg('Notifications are not supported in this browser.');
     } else {
@@ -168,6 +176,7 @@ export const StudioSettingsView: React.FC<StudioSettingsViewProps> = ({
       setNotifStatusMsg('Grant browser notification permission first.');
       return;
     }
+    void registerPushSubscription();
     const payload = buildSoulNotificationPayload({
       soul: activeSoul || { id: '', name: 'Soul Engine', avatarUrl: '/pwa-192x192.png' },
       previewText: activeSoul

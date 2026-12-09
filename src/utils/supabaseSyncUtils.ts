@@ -185,6 +185,9 @@ export interface SupabaseCommunitySoulRow {
  */
 export interface CloudUserSettingsPayload {
   appSettings: AppSettings;
+  timeZone?: string;
+  timezone?: string;
+  chatModel?: string;
   connectors: {
     icsCalendar: {
       url: string;
@@ -331,6 +334,11 @@ export function deserializeSoulRow(row: Partial<SupabaseSoulRow>): Soul | null {
       directive: String(
         raw.proactive?.directive ||
           'Send occasional brief, thoughtful check-ins based on recent topics.'
+      ),
+      outreachDirective: String(
+        raw.proactive?.outreachDirective ||
+          raw.proactive?.directive ||
+          ''
       ),
       frequencyMinutes:
         typeof raw.proactive?.frequencyMinutes === 'number' &&
@@ -522,7 +530,7 @@ export function deserializeMessageRow(row: Partial<SupabaseMessageRow>): ChatMes
     return {
       ...cleanRaw,
       id,
-      role: raw.role === 'soul' || row.role === 'soul' ? 'soul' : 'user',
+      role: raw.role === 'user' || row.role === 'user' ? 'user' : 'soul',
       variants,
       activeVariantIndex:
         typeof raw.activeVariantIndex === 'number' ? raw.activeVariantIndex : 0,
@@ -535,7 +543,7 @@ export function deserializeMessageRow(row: Partial<SupabaseMessageRow>): ChatMes
   const fallbackVoiceNote = normalizeVoiceNote(row.voice_note);
   return {
     id: String(row.id),
-    role: row.role === 'soul' ? 'soul' : 'user',
+    role: row.role === 'user' ? 'user' : 'soul',
     variants: [String(row.content || '')],
     activeVariantIndex: 0,
     createdAt: parseMs(row.created_at),
@@ -869,9 +877,22 @@ export function sanitizeUserSettingsForCloud(state: SoulEngineState): CloudUserS
     };
   }
 
+  const detectedTimeZone =
+    state.settings.timeZone ||
+    (typeof Intl !== 'undefined' && Intl.DateTimeFormat
+      ? Intl.DateTimeFormat().resolvedOptions().timeZone
+      : 'America/Guyana') ||
+    'America/Guyana';
+
   const personal = state.personalContext;
   return {
-    appSettings: { ...state.settings },
+    appSettings: {
+      ...state.settings,
+      timeZone: detectedTimeZone,
+    },
+    timeZone: detectedTimeZone,
+    timezone: detectedTimeZone,
+    chatModel: state.settings.model || 'gemini-3.1-flash-lite',
     connectors: {
       icsCalendar: {
         url: String(personal?.icsCalendar?.url || '').trim(),
