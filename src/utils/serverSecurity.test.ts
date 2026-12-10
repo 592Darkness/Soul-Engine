@@ -1409,9 +1409,9 @@ test('POST /api/ai/image rejects unlocked/incomplete visual anchors with 400 and
     assert.equal(typeof flowAJson.visualSeed, 'number');
     assert.ok((flowAJson.visualSeed ?? 0) > 0);
 
-    // Gemini 2.5 Flash analyzed the generated profile image once
+    // Ordered Vision fallback chain starts on gemini-2.5-flash-lite
     assert.equal(geminiCalls.length, 1);
-    assert.equal(geminiCalls[0].model, 'gemini-2.5-flash');
+    assert.equal(geminiCalls[0].model, 'gemini-2.5-flash-lite');
 
     // 1 profile generation + 4 torso-up anchor generations = 5 Cloudflare calls, ALL sharing identical deterministic seed
     assert.equal(cfRequests.length, 5);
@@ -1689,3 +1689,315 @@ test('Turnaround 2x2 quadrant swap helper preserves bijective 4-angle mapping', 
     back: 'https://cdn.example.com/br.webp',
   });
 });
+
+test('POST /api/ai/anchors/analyze falls back through gemini-2.5-flash-lite -> gemini-3.1-flash-lite-preview -> gemini-2.5-flash, caches working model, and returns 502 (never 404) when all fail', async () => {
+  const samplePngBytes = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489',
+    'hex'
+  );
+  const sampleDataUrl = `data:image/png;base64,${samplePngBytes.toString('base64')}`;
+
+  const triedModels: string[] = [];
+  let failAllModels = false;
+
+  const mockAiClient = {
+    models: {
+      generateContent: async (req: { model: string }) => {
+        triedModels.push(req.model);
+        if (failAllModels || req.model === 'gemini-2.5-flash-lite') {
+          const err = new Error(`models/${req.model} is not found for API version v1beta`);
+          (err as Error & { status?: number }).status = 404;
+          throw err;
+        }
+        return {
+          text: 'Oval face, cool ivory skin, slate grey eyes, straight dark brows, ash brown collarbone hair.',
+        };
+      },
+    },
+  };
+
+  const app = createSoulEngineApp({
+    verifyJwt: async (jwt: string) =>
+      jwt === 'vision-jwt' ? { userId: 'vision-user', email: 'vision@example.com' } : null,
+    verifySoulOwnership: async () => true,
+    aiClient: mockAiClient as unknown as NonNullable<Parameters<typeof createSoulEngineApp>[0]>['aiClient'],
+  });
+
+  const { baseUrl, close } = await startEphemeralServer(app);
+  try {
+    // 1. First request tries gemini-2.5-flash-lite (404), falls back to gemini-3.1-flash-lite-preview (200)
+    const firstRes = await fetch(`${baseUrl}/api/ai/anchors/analyze`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer vision-jwt',
+      },
+      body: JSON.stringify({
+        soulName: 'Kael',
+        anchors: { front: sampleDataUrl },
+      }),
+    });
+    assert.equal(firstRes.status, 200);
+    const firstJson = (await firstRes.json()) as {
+      visualAnchorSpec?: string;
+      modelUsed?: string;
+    };
+    assert.equal(firstJson.modelUsed, 'gemini-3.1-flash-lite-preview');
+    assert.ok(firstJson.visualAnchorSpec?.includes('slate grey eyes'));
+    assert.deepEqual(triedModels, [
+      'gemini-2.5-flash-lite',
+      'gemini-3.1-flash-lite-preview',
+    ]);
+
+    // 2. Second request uses cached working model (gemini-3.1-flash-lite-preview) directly
+    triedModels.length = 0;
+    const cachedRes = await fetch(`${baseUrl}/api/ai/anchors/analyze`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer vision-jwt',
+      },
+      body: JSON.stringify({
+        soulName: 'Kael',
+        anchors: { front: sampleDataUrl },
+      }),
+    });
+    assert.equal(cachedRes.status, 200);
+    assert.deepEqual(triedModels, ['gemini-3.1-flash-lite-preview']);
+
+    // 3. When all models in chain fail with 404, server returns 502 Bad Gateway (never 404) with clear upstream message
+    triedModels.length = 0;
+    failAllModels = true;
+    const allFailRes = await fetch(`${baseUrl}/api/ai/anchors/analyze`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer vision-jwt',
+      },
+      body: JSON.stringify({
+        soulName: 'Kael',
+        anchors: { front: sampleDataUrl },
+      }),
+    });
+    assert.equal(allFailRes.status, 502);
+    const failJson = (await allFailRes.json()) as { error?: string };
+    assert.ok(failJson.error?.includes('is not found'));
+    assert.deepEqual(triedModels, [
+      'gemini-3.1-flash-lite-preview',
+      'gemini-2.5-flash-lite',
+      'gemini-2.5-flash',
+    ]);
+  } finally {
+    await close();
+  }
+});
+
+test('POST /api/ai/image trims CF env vars, parses JSON result.image and binary images, falls back on rejected img2img, and surfaces Cloudflare HTTP status errors', async () => {
+  const samplePngBytes = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489',
+    'hex'
+  );
+  const sampleJpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+  const sampleBase64Png = samplePngBytes.toString('base64');
+  const sampleBase64Jpeg = sampleJpegBytes.toString('base64');
+  const frontDataUrl = `data:image/png;base64,${sampleBase64Png}`;
+
+  const lockedAnchorConfig = {
+    anchors: {
+      front: frontDataUrl,
+      left: frontDataUrl,
+      right: frontDataUrl,
+      back: frontDataUrl,
+    },
+    visualAnchorSpec: 'Square jaw, amber eyes, messy black hair, charcoal jacket',
+    visualSeed: 777111,
+    anchorLocked: true,
+  };
+
+  const prevAccountId = process.env.CF_ACCOUNT_ID;
+  const prevApiToken = process.env.CF_API_TOKEN;
+  process.env.CF_ACCOUNT_ID = '  cf-trimmed-acct-9999 \n';
+  process.env.CF_API_TOKEN = ' \tcf-trimmed-token-secret  ';
+
+  const cfCalls: Array<{ url: string; authHeader: string; body: Record<string, unknown> }> = [];
+  let scenario: 'flux-json' | 'sdxl-binary-jpeg' | 'img2img-rejected-fallback' | 'all-error' =
+    'flux-json';
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const headers = new Headers(init?.headers);
+    const authHeader = headers.get('Authorization') || '';
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    cfCalls.push({ url, authHeader, body });
+
+    if (scenario === 'flux-json') {
+      return new Response(
+        JSON.stringify({
+          success: true,
+          result: { image: `data:image/png;base64,${sampleBase64Png}` },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (scenario === 'sdxl-binary-jpeg') {
+      return new Response(sampleJpegBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'image/jpeg' },
+      });
+    }
+
+    if (scenario === 'img2img-rejected-fallback') {
+      if (Array.isArray(body.image)) {
+        return new Response(
+          JSON.stringify({
+            success: false,
+            errors: [{ message: 'Invalid img2img dimensions for SDXL' }],
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(samplePngBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'image/png' },
+      });
+    }
+
+    return new Response(
+      JSON.stringify({
+        success: false,
+        errors: [{ message: 'Upstream Workers AI inference overloaded' }],
+      }),
+      { status: 500, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  const app = createSoulEngineApp({
+    verifyJwt: async (jwt: string) =>
+      jwt === 'cf-jwt' ? { userId: 'cf-user', email: 'cf@example.com' } : null,
+    verifySoulOwnership: async () => true,
+    fetchFn: mockFetch,
+  });
+
+  const { baseUrl, close } = await startEphemeralServer(app);
+  try {
+    // 1. JSON result.image response from Flux + trimmed CF env vars
+    scenario = 'flux-json';
+    const jsonRes = await fetch(`${baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer cf-jwt',
+      },
+      body: JSON.stringify({
+        mode: 'scene',
+        prompt: 'Night street rain reflection',
+        anchorConfig: lockedAnchorConfig,
+      }),
+    });
+    assert.equal(jsonRes.status, 200);
+    const jsonBody = (await jsonRes.json()) as {
+      imageBase64?: string;
+      mimeType?: string;
+      modelUsed?: string;
+    };
+    assert.equal(jsonBody.imageBase64, sampleBase64Png);
+    assert.equal(jsonBody.mimeType, 'image/png');
+    assert.equal(jsonBody.modelUsed, '@cf/black-forest-labs/flux-1-schnell');
+    assert.equal(
+      cfCalls[0].url,
+      'https://api.cloudflare.com/client/v4/accounts/cf-trimmed-acct-9999/ai/run/@cf/black-forest-labs/flux-1-schnell'
+    );
+    assert.equal(cfCalls[0].authHeader, 'Bearer cf-trimmed-token-secret');
+
+    // 2. Binary image/jpeg response from SDXL
+    cfCalls.length = 0;
+    scenario = 'sdxl-binary-jpeg';
+    const binRes = await fetch(`${baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer cf-jwt',
+      },
+      body: JSON.stringify({
+        mode: 'scene',
+        model: '@cf/stabilityai/stable-diffusion-xl-base-1.0',
+        prompt: 'Morning studio portrait',
+        anchorConfig: lockedAnchorConfig,
+      }),
+    });
+    assert.equal(binRes.status, 200);
+    const binBody = (await binRes.json()) as {
+      imageBase64?: string;
+      mimeType?: string;
+      modelUsed?: string;
+      img2imgUsed?: boolean;
+    };
+    assert.equal(binBody.imageBase64, sampleBase64Jpeg);
+    assert.equal(binBody.mimeType, 'image/jpeg');
+    assert.equal(binBody.modelUsed, '@cf/stabilityai/stable-diffusion-xl-base-1.0');
+    assert.equal(binBody.img2imgUsed, false);
+
+    // 3. Rejected SDXL img2img falls back automatically to clean text+seed generation
+    cfCalls.length = 0;
+    scenario = 'img2img-rejected-fallback';
+    const fallbackRes = await fetch(`${baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer cf-jwt',
+      },
+      body: JSON.stringify({
+        mode: 'scene',
+        model: '@cf/stabilityai/stable-diffusion-xl-base-1.0',
+        prompt: 'Rooftop evening light',
+        useFrontAnchorImg2Img: true,
+        anchorConfig: lockedAnchorConfig,
+      }),
+    });
+    assert.equal(fallbackRes.status, 200);
+    const fbBody = (await fallbackRes.json()) as {
+      imageBase64?: string;
+      modelUsed?: string;
+      img2imgUsed?: boolean;
+      visualSeed?: number;
+    };
+    assert.equal(fbBody.imageBase64, sampleBase64Png);
+    assert.equal(fbBody.modelUsed, '@cf/stabilityai/stable-diffusion-xl-base-1.0');
+    assert.equal(fbBody.img2imgUsed, false);
+    assert.equal(fbBody.visualSeed, 777111);
+    assert.equal(cfCalls.length, 2);
+    assert.ok(Array.isArray(cfCalls[0].body.image));
+    assert.equal(cfCalls[0].body.strength, 0.65);
+    assert.equal(cfCalls[1].body.image, undefined);
+    assert.equal(cfCalls[1].body.strength, undefined);
+    assert.equal(cfCalls[1].body.seed, 777111);
+
+    // 4. Upstream error surfaces HTTP status + Cloudflare message clearly
+    cfCalls.length = 0;
+    scenario = 'all-error';
+    const errRes = await fetch(`${baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer cf-jwt',
+      },
+      body: JSON.stringify({
+        mode: 'scene',
+        prompt: 'Library desk lamp glow',
+        anchorConfig: lockedAnchorConfig,
+      }),
+    });
+    assert.equal(errRes.status, 502);
+    const errJson = (await errRes.json()) as { error?: string };
+    assert.ok(errJson.error?.includes('HTTP 500'));
+    assert.ok(errJson.error?.includes('Upstream Workers AI inference overloaded'));
+  } finally {
+    await close();
+    if (prevAccountId === undefined) delete process.env.CF_ACCOUNT_ID;
+    else process.env.CF_ACCOUNT_ID = prevAccountId;
+    if (prevApiToken === undefined) delete process.env.CF_API_TOKEN;
+    else process.env.CF_API_TOKEN = prevApiToken;
+  }
+});
+
