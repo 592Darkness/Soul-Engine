@@ -1,33 +1,25 @@
 import React, { Suspense, lazy, useRef, useState } from 'react';
 import {
   AudioLines,
-  Camera,
-  Check,
-  ChevronDown,
-  ChevronRight,
   ImagePlus,
   Loader2,
   Mic,
   Play,
   Plus,
-  RotateCcw,
   Sparkles,
-  Square,
-  Trash2,
   Upload,
   Volume2,
   Wand2,
 } from 'lucide-react';
-import type { JournalEntry, MemoryItem, Soul, UserPersona, VoiceName } from '../types/soul';
-import { uploadOrCompressPortrait } from '../utils/assetUpload';
+import type { JournalEntry, MemoryItem, Soul, UserPersona } from '../types/soul';
 import {
   createEmptySoulDraft,
   normalizeSoulDraft,
-  type SoulDraft,
 } from '../utils/soulCreationEngine';
 import { analyzeVoiceCloneSample, synthesizeSoulVoice } from '../services/geminiClient';
 import { DarkSuspenseFallback } from './DarkSuspenseFallback';
 import { HelpTip } from './HelpTip';
+import { PortraitStudioPanel } from './PortraitStudioPanel';
 import { VoiceAuditionSelector } from './soulStudio/VoiceAuditionSelector';
 import { VoiceNotePlayer } from './VoiceNotePlayer';
 
@@ -76,11 +68,6 @@ export const SoulStudioView: React.FC<SoulStudioViewProps> = ({
   // Selected Soul for tuning
   const selectedSoul = isCreatingNew ? null : activeSoul || souls[0] || null;
 
-  // Portrait upload state
-  const portraitFileRef = useRef<HTMLInputElement | null>(null);
-  const [uploadingPortrait, setUploadingPortrait] = useState(false);
-  const [portraitError, setPortraitError] = useState<string | null>(null);
-
   // Voice Lab state
   const [sampleSentence, setSampleSentence] = useState(
     `Hey, just leaving you a quick voice note—how is your day holding up so far?`
@@ -100,39 +87,6 @@ export const SoulStudioView: React.FC<SoulStudioViewProps> = ({
   const handleSelectExisting = (soulId: string) => {
     setIsCreatingNew(false);
     onSelectSoul(soulId);
-  };
-
-  const handleUploadPortrait = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !selectedSoul) return;
-    e.target.value = '';
-    setPortraitError(null);
-    setUploadingPortrait(true);
-    try {
-      const result = await uploadOrCompressPortrait(file, { soulId: selectedSoul.id });
-      onUpdateSoulPatch(selectedSoul.id, {
-        avatarUrl: result.url,
-        avatarConfig: {
-          ...selectedSoul.avatarConfig,
-          portraitUrl: result.url,
-        },
-      });
-    } catch (err) {
-      setPortraitError(err instanceof Error ? err.message : 'Could not upload portrait picture.');
-    } finally {
-      setUploadingPortrait(false);
-    }
-  };
-
-  const handleRemovePortrait = () => {
-    if (!selectedSoul) return;
-    onUpdateSoulPatch(selectedSoul.id, {
-      avatarUrl: '',
-      avatarConfig: {
-        ...selectedSoul.avatarConfig,
-        portraitUrl: undefined,
-      },
-    });
   };
 
   const handleVoiceSampleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -379,117 +333,14 @@ export const SoulStudioView: React.FC<SoulStudioViewProps> = ({
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                  {/* Portrait Card */}
-                  <div className="rounded-2xl border border-[#E1E6F0] dark:border-[#272730] bg-white dark:bg-[#16161B] p-5 space-y-4">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold uppercase tracking-wider text-[#5F677A] dark:text-[#9898A6]">
-                        Profile Picture
-                      </span>
-                      <span className="text-[11px] text-[#5F677A] dark:text-[#9898A6]">
-                        Lightweight WebP (&lt;180 KB)
-                      </span>
-                    </div>
-
-                    <div className="flex items-center gap-4">
-                      <div className="h-28 w-28 rounded-2xl overflow-hidden border border-[#E1E6F0] bg-slate-100 dark:border-[#272730] dark:bg-[#1C1C22] shrink-0 shadow-sm">
-                        {selectedSoul.avatarUrl ? (
-                          <img
-                            src={selectedSoul.avatarUrl}
-                            alt={selectedSoul.name}
-                            className="h-full w-full object-cover"
-                          />
-                        ) : (
-                          <div className="h-full w-full flex items-center justify-center text-2xl font-bold text-[#D94A56]">
-                            {selectedSoul.name.slice(0, 2).toUpperCase()}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="space-y-2.5 flex-1">
-                        <div className="flex flex-wrap gap-2">
-                          <button
-                            type="button"
-                            onClick={() => portraitFileRef.current?.click()}
-                            disabled={uploadingPortrait}
-                            className="px-3.5 py-2 rounded-xl bg-[#D94A56] hover:bg-[#C33B47] text-white text-xs font-semibold flex items-center gap-2 transition-colors disabled:opacity-50"
-                          >
-                            {uploadingPortrait ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                            ) : (
-                              <ImagePlus className="w-3.5 h-3.5" />
-                            )}
-                            <span>{uploadingPortrait ? 'Processing…' : 'Upload Portrait'}</span>
-                          </button>
-                          <input
-                            ref={portraitFileRef}
-                            type="file"
-                            accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
-                            onChange={handleUploadPortrait}
-                            className="hidden"
-                          />
-
-                          {selectedSoul.avatarUrl && (
-                            <button
-                              type="button"
-                              onClick={handleRemovePortrait}
-                              className="px-3 py-2 rounded-xl border border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#121217] text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/20 flex items-center gap-1.5 transition-colors"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              <span>Remove</span>
-                            </button>
-                          )}
-                        </div>
-
-                        <p className="text-[11px] text-[#5F677A] dark:text-[#9898A6]">
-                          Upload a portrait or character image to represent {selectedSoul.name} in 1-on-1 chats and group rooms.
-                        </p>
-
-                        {portraitError && (
-                          <p className="text-xs text-rose-600 dark:text-rose-400 font-medium">
-                            {portraitError}
-                          </p>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Physical Appearance Card */}
-                  <div className="rounded-2xl border border-[#E1E6F0] dark:border-[#272730] bg-white dark:bg-[#16161B] p-5 space-y-3 flex flex-col justify-between">
-                    <div>
-                      <div className="flex items-center justify-between mb-2">
-                        <label
-                          htmlFor="studio-appearance"
-                          className="text-xs font-semibold uppercase tracking-wider text-[#5F677A] dark:text-[#9898A6]"
-                        >
-                          Physical Appearance &amp; Aesthetic
-                        </label>
-                        <HelpTip
-                          title="Aesthetic Description"
-                          body="Shapes how this Soul describes themselves, their clothing, hair, style, and physical mannerisms in chats."
-                        />
-                      </div>
-                      <textarea
-                        id="studio-appearance"
-                        rows={4}
-                        value={selectedSoul.appearance || ''}
-                        onChange={(e) =>
-                          onUpdateSoulPatch(selectedSoul.id, { appearance: e.target.value })
-                        }
-                        placeholder="e.g. Dark wavy hair, amber eyes, charcoal ribbed knit sweater, silver ring, relaxed posture..."
-                        className="w-full rounded-xl border border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#0E0E11] p-3 text-xs leading-relaxed focus:outline-none focus:border-[#D94A56]"
-                      />
-                    </div>
-
-                    <div className="text-[11px] text-[#5F677A] dark:text-[#9898A6] pt-1">
-                      Updates are automatically saved to {selectedSoul.name}&apos;s profile.
-                    </div>
-                  </div>
-                </div>
-              </>
-            )}
-          </div>
-        )}
+                  <PortraitStudioPanel
+                    soul={selectedSoul}
+                    onUpdateSoulPatch={onUpdateSoulPatch}
+                  />
+                </>
+              )}
+            </div>
+          )}
 
         {/* 3. Voice Lab Sub-Tab */}
         {subTab === 'voice' && (

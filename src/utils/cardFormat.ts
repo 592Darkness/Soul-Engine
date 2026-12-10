@@ -20,6 +20,7 @@ import {
 } from '../types/soul';
 import { getVoiceMeta, isValidVoiceId } from '../constants/geminiVoices';
 import { normalizeMindMap } from './mindMapEngine';
+import { extractVisualAnchorFields } from './visualAnchor';
 
 export interface SoulEngineCardExport {
   spec: 'soul_engine_card_v2';
@@ -384,6 +385,7 @@ export function parseImportedCard(rawJson: string): ParsedImportedCardPayload {
       ...(starterPortraitId ? { starterPortraitId } : {}),
       ...(eyeY !== undefined ? { eyeY } : {}),
       ...(mouthY !== undefined ? { mouthY } : {}),
+      ...extractVisualAnchorFields(rawAvatar),
     },
     proactive: {
       actOnItsOwn: Boolean(rawProactive.actOnItsOwn),

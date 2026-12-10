@@ -1,6 +1,11 @@
 import { getSupabaseClient } from '../services/supabaseClient';
 import { uploadSoulAssetAtPath } from '../services/supabaseStorageService';
-import type { Soul } from '../types/soul';
+import type { AnchorAngle, Soul } from '../types/soul';
+import {
+  DEFAULT_TURNAROUND_ASSIGNMENTS,
+  resolveAnchorsFromTurnaroundMap,
+  type TurnaroundQuadrantId,
+} from './visualAnchor';
 
 export const MAX_LOCAL_PORTRAIT_DIM = 1024;
 export const LOCAL_PORTRAIT_QUALITY = 0.85;
@@ -357,6 +362,263 @@ export async function uploadOrCompressPortrait(
     height: compressed.height,
     bytes: compressed.bytes,
     mimeType: compressed.mimeType,
+  };
+}
+
+/**
+ * Compresses a generated base64/data-URL portrait (e.g. from Cloudflare Workers AI) to lightweight
+ * WebP (< 180 KB, max 1024px) and uploads it directly into the user's `soul-assets` Supabase Storage folder.
+ */
+export async function uploadPortraitDataUrl(
+  dataUrl: string,
+  options?: {
+    soulId?: string;
+  }
+): Promise<PortraitUploadResult> {
+  const safeSoulId = sanitizePathSegment(options?.soulId || 'soul', 'soul');
+
+  let blob: Blob | null = null;
+  let mimeType: string = 'image/png';
+  let ext = 'png';
+  let width: number | undefined;
+  let height: number | undefined;
+
+  try {
+    const compressed = await compressPortraitToBlob(dataUrl);
+    blob = compressed.blob;
+    mimeType = compressed.mimeType;
+    ext = compressed.ext;
+    width = compressed.width;
+    height = compressed.height;
+  } catch {
+    blob = dataUrlToBlob(dataUrl);
+    if (blob?.type) {
+      mimeType = blob.type;
+      ext = mimeType.includes('jpeg') ? 'jpg' : mimeType.includes('webp') ? 'webp' : 'png';
+    }
+  }
+
+  if (!blob) {
+    throw new Error('Could not decode generated portrait image.');
+  }
+
+  const relativePath = `portraits/${safeSoulId}_${Date.now()}.${ext}`;
+  try {
+    const publicUrl = await uploadBlobToUserSoulAssets(relativePath, blob, mimeType);
+    if (publicUrl) {
+      return {
+        url: publicUrl,
+        storage: 'supabase',
+        width,
+        height,
+        bytes: blob.size,
+        mimeType,
+      };
+    }
+  } catch {
+    // Storage unreachable or signed out: fall back cleanly to local compressed data URL
+  }
+
+  const fallbackUrl = await blobToDataUrl(blob);
+  return {
+    url: fallbackUrl,
+    storage: 'local',
+    width,
+    height,
+    bytes: blob.size,
+    mimeType,
+  };
+}
+
+export interface QuadrantCropRect {
+  angle: AnchorAngle;
+  sx: number;
+  sy: number;
+  sw: number;
+  sh: number;
+}
+
+export function compute2x2QuadrantRects(width: number, height: number): QuadrantCropRect[] {
+  const safeW = Math.max(2, Math.round(width));
+  const safeH = Math.max(2, Math.round(height));
+  const halfW = Math.floor(safeW / 2);
+  const halfH = Math.floor(safeH / 2);
+
+  return [
+    { angle: 'front', sx: 0, sy: 0, sw: halfW, sh: halfH },
+    { angle: 'left', sx: halfW, sy: 0, sw: safeW - halfW, sh: halfH },
+    { angle: 'right', sx: 0, sy: halfH, sw: halfW, sh: safeH - halfH },
+    { angle: 'back', sx: halfW, sy: halfH, sw: safeW - halfW, sh: safeH - halfH },
+  ];
+}
+
+export interface TurnaroundQuadrantCrop {
+  blob: Blob;
+  dataUrl: string;
+  mimeType: string;
+}
+
+const RECT_TO_QUADRANT: Record<AnchorAngle, TurnaroundQuadrantId> = {
+  front: 'tl',
+  left: 'tr',
+  right: 'bl',
+  back: 'br',
+};
+
+/**
+ * Slices a 2x2 turnaround image into 4 quadrant crops keyed by canvas position (`tl`, `tr`, `bl`, `br`).
+ */
+export async function extract2x2TurnaroundQuadrants(
+  fileOrSource: File | Blob | string
+): Promise<Record<TurnaroundQuadrantId, TurnaroundQuadrantCrop>> {
+  if (fileOrSource instanceof File) {
+    const check = isSupportedPortraitFile(fileOrSource);
+    if (!check.valid) {
+      throw new Error(check.reason || 'Unsupported turnaround sheet file.');
+    }
+  }
+
+  const sourceBlob =
+    typeof fileOrSource === 'string' ? dataUrlToBlob(fileOrSource) : fileOrSource;
+  if (!sourceBlob) {
+    throw new Error('Could not read 2x2 turnaround sheet image.');
+  }
+
+  const loaded = await loadImageElementFromBlob(sourceBlob);
+  try {
+    if (loaded.width < 64 || loaded.height < 64) {
+      throw new Error('Turnaround sheet image is too small (minimum 64x64 pixels).');
+    }
+
+    const rects = compute2x2QuadrantRects(loaded.width, loaded.height);
+    const out = {} as Record<TurnaroundQuadrantId, TurnaroundQuadrantCrop>;
+
+    for (const rect of rects) {
+      const target = computeScaledDimensions(rect.sw, rect.sh, MAX_LOCAL_PORTRAIT_DIM);
+      const canvas = document.createElement('canvas');
+      canvas.width = target.width;
+      canvas.height = target.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        throw new Error('2D canvas unavailable for cropping turnaround sheet.');
+      }
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(
+        loaded.source,
+        rect.sx,
+        rect.sy,
+        rect.sw,
+        rect.sh,
+        0,
+        0,
+        target.width,
+        target.height
+      );
+
+      const encoded =
+        (await encodeCanvasToBlob(canvas, 'image/webp', LOCAL_PORTRAIT_QUALITY)) ||
+        (await encodeCanvasToBlob(canvas, 'image/jpeg', LOCAL_PORTRAIT_QUALITY));
+      if (!encoded) {
+        throw new Error(`Could not encode ${rect.angle} anchor quadrant.`);
+      }
+      const compressed = await compressPortraitToBlob(encoded);
+      const dataUrl = await blobToDataUrl(compressed.blob);
+      const quadrantId = RECT_TO_QUADRANT[rect.angle];
+      out[quadrantId] = {
+        blob: compressed.blob,
+        dataUrl,
+        mimeType: compressed.mimeType,
+      };
+    }
+
+    return out;
+  } finally {
+    loaded.cleanup();
+  }
+}
+
+/**
+ * Auto-crops a 2x2 character turnaround sheet into 4 quadrants:
+ * Top-Left -> front, Top-Right -> left, Bottom-Left -> right, Bottom-Right -> back.
+ */
+export async function split2x2TurnaroundSheet(
+  fileOrSource: File | Blob | string
+): Promise<Record<AnchorAngle, TurnaroundQuadrantCrop>> {
+  const byQuadrant = await extract2x2TurnaroundQuadrants(fileOrSource);
+  return resolveAnchorsFromTurnaroundMap(byQuadrant, DEFAULT_TURNAROUND_ASSIGNMENTS);
+}
+
+/**
+ * Compresses and uploads a torso-up visual anchor view to
+ * `soul-assets/{userId}/{soulId}/anchors/{angle}_{timestamp}.{ext}`,
+ * falling back cleanly to a local compressed data URL when signed out or offline.
+ */
+export async function uploadSoulAnchorImage(
+  input: File | Blob | string,
+  options: {
+    soulId: string;
+    angle: AnchorAngle;
+  }
+): Promise<PortraitUploadResult> {
+  if (input instanceof File) {
+    const check = isSupportedPortraitFile(input);
+    if (!check.valid) {
+      throw new Error(check.reason || 'Unsupported anchor image file.');
+    }
+  }
+
+  const safeSoulId = sanitizePathSegment(options.soulId || 'soul', 'soul');
+  let blob: Blob | null = null;
+  let mimeType = 'image/webp';
+  let ext = 'webp';
+  let width: number | undefined;
+  let height: number | undefined;
+
+  try {
+    const compressed = await compressPortraitToBlob(input);
+    blob = compressed.blob;
+    mimeType = compressed.mimeType;
+    ext = compressed.ext;
+    width = compressed.width;
+    height = compressed.height;
+  } catch {
+    blob = typeof input === 'string' ? dataUrlToBlob(input) : input;
+    if (blob?.type) {
+      mimeType = blob.type;
+      ext = mimeType.includes('jpeg') ? 'jpg' : mimeType.includes('webp') ? 'webp' : 'png';
+    }
+  }
+
+  if (!blob) {
+    throw new Error('Could not process anchor image.');
+  }
+
+  const relativePath = `${safeSoulId}/anchors/${options.angle}_${Date.now()}.${ext}`;
+  try {
+    const publicUrl = await uploadBlobToUserSoulAssets(relativePath, blob, mimeType);
+    if (publicUrl) {
+      return {
+        url: publicUrl,
+        storage: 'supabase',
+        width,
+        height,
+        bytes: blob.size,
+        mimeType,
+      };
+    }
+  } catch {
+    // Storage unreachable or offline: preserve local compressed fallback
+  }
+
+  const fallbackUrl = await blobToDataUrl(blob);
+  return {
+    url: fallbackUrl,
+    storage: 'local',
+    width,
+    height,
+    bytes: blob.size,
+    mimeType,
   };
 }
 

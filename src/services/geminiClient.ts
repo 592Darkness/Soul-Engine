@@ -1,10 +1,13 @@
 import type {
+  AnchorAngle,
+  AvatarConfig,
   ExpressionState,
   GeminiModelId,
   MemoryCategory,
   MemoryTier,
   MindMapState,
   Soul,
+  SoulVisualAnchors,
   ThinkingMode,
   VoiceName,
   VoiceNoteAttachment,
@@ -808,6 +811,291 @@ export async function previewVoiceSample(params: {
     },
     'Voice preview generation failed.',
     { signal }
+  );
+}
+
+export interface FreeAiPortraitResult {
+  imageBase64: string;
+  mimeType: string;
+  dataUrl: string;
+  modelUsed?: string;
+  visualSeed?: number;
+  appliedAnchorSpec?: string;
+  img2imgUsed?: boolean;
+}
+
+export interface AnalyzeVisualAnchorsResult {
+  visualAnchorSpec: string;
+  externalTurnaroundPrompt: string;
+  visualSeed: number;
+  analyzedAngles: string[];
+}
+
+export interface GeneratedAnchorViewPayload {
+  imageBase64: string;
+  mimeType: string;
+  dataUrl: string;
+  modelUsed?: string;
+}
+
+export interface ProfileAndAnchorsResult {
+  profile: GeneratedAnchorViewPayload;
+  anchors: Record<AnchorAngle, GeneratedAnchorViewPayload>;
+  visualAnchorSpec: string;
+  externalTurnaroundPrompt: string;
+  visualSeed: number;
+  modelUsed: string;
+}
+
+export interface CompleteAnchorsResult {
+  anchors: Partial<Record<AnchorAngle, GeneratedAnchorViewPayload>>;
+  visualAnchorSpec: string;
+  externalTurnaroundPrompt: string;
+  visualSeed: number;
+  modelUsed: string;
+}
+
+export async function analyzeSoulVisualAnchors(params: {
+  soulId?: string;
+  soulName?: string;
+  appearance?: string;
+  tagline?: string;
+  traits?: string[];
+  visualSeed?: number;
+  anchors?: SoulVisualAnchors;
+  portrait?: string;
+  signal?: AbortSignal;
+}): Promise<AnalyzeVisualAnchorsResult> {
+  const { signal, ...body } = params;
+  return fetchJsonWithRetry<AnalyzeVisualAnchorsResult>(
+    '/api/ai/anchors/analyze',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+    'Visual anchor identity analysis failed.',
+    { signal }
+  );
+}
+
+export async function generateProfileAndAnchors(params: {
+  soulId?: string;
+  soulName?: string;
+  appearance?: string;
+  tagline?: string;
+  traits?: string[];
+  prompt?: string;
+  model?: string;
+  steps?: number;
+  visualSeed?: number;
+  signal?: AbortSignal;
+}): Promise<ProfileAndAnchorsResult> {
+  const { signal, ...rest } = params;
+  const raw = await fetchJsonWithRetry<{
+    profile: { imageBase64: string; mimeType: string };
+    anchors: Record<AnchorAngle, { imageBase64: string; mimeType: string; modelUsed?: string }>;
+    visualAnchorSpec: string;
+    externalTurnaroundPrompt: string;
+    visualSeed: number;
+    modelUsed: string;
+  }>(
+    '/api/ai/image',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'profile_and_anchors',
+        ...rest,
+      }),
+    },
+    'Profile and 4-angle anchor generation failed.',
+    { signal }
+  );
+
+  const toPayload = (item: { imageBase64: string; mimeType: string; modelUsed?: string }): GeneratedAnchorViewPayload => {
+    const mimeType = item.mimeType || 'image/png';
+    return {
+      imageBase64: item.imageBase64,
+      mimeType,
+      dataUrl: `data:${mimeType};base64,${item.imageBase64}`,
+      modelUsed: item.modelUsed,
+    };
+  };
+
+  return {
+    profile: toPayload(raw.profile),
+    anchors: {
+      front: toPayload(raw.anchors.front),
+      left: toPayload(raw.anchors.left),
+      right: toPayload(raw.anchors.right),
+      back: toPayload(raw.anchors.back),
+    },
+    visualAnchorSpec: raw.visualAnchorSpec,
+    externalTurnaroundPrompt: raw.externalTurnaroundPrompt,
+    visualSeed: raw.visualSeed,
+    modelUsed: raw.modelUsed,
+  };
+}
+
+export async function completeSoulVisualAnchors(params: {
+  soulId?: string;
+  soulName?: string;
+  appearance?: string;
+  tagline?: string;
+  traits?: string[];
+  visualAnchorSpec?: string;
+  visualSeed?: number;
+  anchors?: SoulVisualAnchors;
+  angles?: AnchorAngle[];
+  portraitImage?: string;
+  model?: string;
+  steps?: number;
+  signal?: AbortSignal;
+}): Promise<CompleteAnchorsResult> {
+  const { signal, ...rest } = params;
+  const raw = await fetchJsonWithRetry<{
+    anchors: Partial<Record<AnchorAngle, { imageBase64: string; mimeType: string; modelUsed?: string }>>;
+    visualAnchorSpec: string;
+    externalTurnaroundPrompt: string;
+    visualSeed: number;
+    modelUsed: string;
+  }>(
+    '/api/ai/image',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'complete_anchors',
+        ...rest,
+      }),
+    },
+    'Could not generate missing torso-up anchors.',
+    { signal }
+  );
+
+  const mapped: Partial<Record<AnchorAngle, GeneratedAnchorViewPayload>> = {};
+  for (const angle of ['front', 'left', 'right', 'back'] as const) {
+    const item = raw.anchors?.[angle];
+    if (item?.imageBase64) {
+      const mimeType = item.mimeType || 'image/png';
+      mapped[angle] = {
+        imageBase64: item.imageBase64,
+        mimeType,
+        dataUrl: `data:${mimeType};base64,${item.imageBase64}`,
+        modelUsed: item.modelUsed,
+      };
+    }
+  }
+
+  return {
+    anchors: mapped,
+    visualAnchorSpec: raw.visualAnchorSpec,
+    externalTurnaroundPrompt: raw.externalTurnaroundPrompt,
+    visualSeed: raw.visualSeed,
+    modelUsed: raw.modelUsed,
+  };
+}
+
+export async function generateFreeAiPortrait(params: {
+  prompt: string;
+  soulId?: string;
+  soulName?: string;
+  model?: string;
+  steps?: number;
+  anchorConfig?: Pick<AvatarConfig, 'anchors' | 'visualAnchorSpec' | 'visualSeed' | 'anchorLocked'>;
+  useFrontAnchorImg2Img?: boolean;
+  signal?: AbortSignal;
+  onRetryStatus?: (status: RetryStatusInfo | null) => void;
+}): Promise<FreeAiPortraitResult> {
+  const cleanPrompt = params.prompt.trim();
+  if (!cleanPrompt) {
+    throw new FatalApiError('Please enter a visual prompt first.', 400);
+  }
+
+  return withAutoRetry(
+    async () => {
+      const token = await getSupabaseAccessToken();
+      if (!token) {
+        throw new FatalApiError('Please sign in to your Soul Engine account first.', 401);
+      }
+
+      const res = await fetch('/api/ai/image', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          mode: 'scene',
+          prompt: cleanPrompt,
+          ...(params.soulId ? { soulId: params.soulId } : {}),
+          ...(params.soulName ? { soulName: params.soulName } : {}),
+          ...(params.model ? { model: params.model } : {}),
+          ...(typeof params.steps === 'number' ? { steps: params.steps } : {}),
+          ...(params.anchorConfig ? { anchorConfig: params.anchorConfig } : {}),
+          ...(params.useFrontAnchorImg2Img ? { useFrontAnchorImg2Img: true } : {}),
+        }),
+        signal: params.signal,
+      });
+
+      let data: {
+        imageBase64?: string;
+        mimeType?: string;
+        modelUsed?: string;
+        visualSeed?: number;
+        appliedAnchorSpec?: string;
+        img2imgUsed?: boolean;
+        error?: string;
+      } = {};
+      try {
+        data = (await res.json()) as typeof data;
+      } catch {
+        // non-json response body
+      }
+
+      if (!res.ok) {
+        const cleanErr = data.error ? unwrapApiErrorMessage(data.error) : undefined;
+        if (res.status === 503) {
+          throw new FatalApiError(
+            cleanErr || 'Free AI portrait generation is not configured on this server yet.',
+            503
+          );
+        }
+        throwClassifiedHttpError(
+          res,
+          `Portrait generation failed (${res.status})`,
+          cleanErr
+        );
+      }
+
+      if (!data.imageBase64) {
+        throw new FatalApiError('Image generator returned an empty image.', 502);
+      }
+
+      params.onRetryStatus?.(null);
+      const mimeType = data.mimeType || 'image/png';
+      return {
+        imageBase64: data.imageBase64,
+        mimeType,
+        dataUrl: `data:${mimeType};base64,${data.imageBase64}`,
+        modelUsed: data.modelUsed,
+        visualSeed: data.visualSeed,
+        appliedAnchorSpec: data.appliedAnchorSpec,
+        img2imgUsed: data.img2imgUsed,
+      };
+    },
+    {
+      signal: params.signal,
+      maxRetries: 1,
+      onRetry: (info) => {
+        params.onRetryStatus?.({
+          attempt: info.attempt,
+          delayMs: info.delayMs,
+          reason: info.reason,
+        });
+      },
+    }
   );
 }
 

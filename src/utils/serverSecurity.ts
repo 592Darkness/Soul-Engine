@@ -1085,7 +1085,7 @@ export function sanitizeErrorMessage(
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [redacted]')
     .replace(/\b(?:AIza[0-9A-Za-z_-]{10,}|ya29\.[0-9A-Za-z_-]+|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+|1\/\/[0-9A-Za-z_-]+)\b/g, '[redacted]')
     .replace(/(?:key|token|secret|password|apikey)=[^\s&;,]+/gi, '$1=[redacted]')
-    .replace(/\b(?:SUPABASE_SERVICE_ROLE_KEY|GOOGLE_CLIENT_SECRET|VAPID_PRIVATE_KEY|GEMINI_API_KEY|OAUTH_STATE_SECRET)\b/g, '[secret]');
+    .replace(/\b(?:SUPABASE_SERVICE_ROLE_KEY|GOOGLE_CLIENT_SECRET|VAPID_PRIVATE_KEY|GEMINI_API_KEY|OAUTH_STATE_SECRET|CF_API_TOKEN|CF_ACCOUNT_ID)\b/g, '[secret]');
 
   if (
     /PGRST\d+|relation\s+"|column\s+"|constraint\s+"|syntax error at or near|select\s+.*\s+from|insert\s+into|update\s+.*\s+set|delete\s+from|ECONNREFUSED|ENOTFOUND|stack/i.test(

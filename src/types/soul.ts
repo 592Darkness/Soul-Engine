@@ -21,6 +21,15 @@ export type OutfitPreset = 'knit' | 'blazer' | 'hoodie' | 'linen';
 export type AccessoryPreset = 'none' | 'glasses' | 'headphones';
 export type RoomPreset = 'studio' | 'cafe' | 'conservatory' | 'loft';
 
+export type AnchorAngle = 'front' | 'left' | 'right' | 'back';
+
+export interface SoulVisualAnchors {
+  front?: string;
+  left?: string;
+  right?: string;
+  back?: string;
+}
+
 export interface AvatarConfig {
   hairColor: string;
   skinTone: string;
@@ -33,6 +42,10 @@ export interface AvatarConfig {
   starterPortraitId?: string;
   eyeY?: number;
   mouthY?: number;
+  anchors?: SoulVisualAnchors;
+  visualAnchorSpec?: string;
+  visualSeed?: number;
+  anchorLocked?: boolean;
 }
 
 export interface SoulTrait {

@@ -59,16 +59,20 @@ import {
   isRateLimitOrQuotaError,
 } from './src/utils/ttsModelFallback';
 import {
+  ALLOWED_IMAGE_MIME_TYPES,
   createCorsMiddleware,
   createRateLimitMiddleware,
   createSecurityHeadersMiddleware,
+  MAX_MULTIMODAL_IMAGE_BYTES,
   MAX_STANDARD_JSON_BYTES,
+  normalizeBase64Payload,
   parseAllowedOrigins,
   sanitizeErrorMessage,
   signOAuthStateToken,
   SlidingWindowRateLimiter,
   validateAudioBase64Payload,
   validateChatRequestPayload,
+  validateImageAttachmentMimeAndSize,
   verifyOAuthStateToken,
 } from './src/utils/serverSecurity';
 import {
@@ -86,7 +90,25 @@ import {
   condenseMindMapAnchor,
 } from './src/utils/mindMapEngine';
 import { normalizePostTurnExtractionResult } from './src/utils/serverPostTurnExtractor';
-import type { MemoryCategory, MemoryItem, Soul } from './src/types/soul';
+import {
+  ANCHOR_ANGLES,
+  ANCHOR_LOCK_REQUIRED_ERROR,
+  buildAnchorFramingPrompt,
+  buildEnforcedScenePrompt,
+  buildExternalTurnaroundPrompt,
+  deriveDeterministicVisualSeed,
+  extractVisualAnchorFields,
+  isVisualAnchorComplete,
+  normalizeVisualSeed,
+} from './src/utils/visualAnchor';
+import type {
+  AnchorAngle,
+  AvatarConfig,
+  MemoryCategory,
+  MemoryItem,
+  Soul,
+  SoulVisualAnchors,
+} from './src/types/soul';
 
 dotenv.config();
 
@@ -326,7 +348,13 @@ export interface SoulEngineAppOptions {
   rateLimitNow?: () => number;
   aiClient?: { models: GoogleGenAI['models'] };
   ttsAiClient?: { models: GoogleGenAI['models'] };
+  fetchFn?: typeof fetch;
+  cloudflareConfig?: { accountId?: string; apiToken?: string };
 }
+
+const CF_FLUX_SCHNELL_MODEL = '@cf/black-forest-labs/flux-1-schnell';
+const CF_SDXL_MODEL = '@cf/stabilityai/stable-diffusion-xl-base-1.0';
+const ALLOWED_CF_IMAGE_MODELS = new Set<string>([CF_FLUX_SCHNELL_MODEL, CF_SDXL_MODEL]);
 
 const STREAM_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 
@@ -482,6 +510,7 @@ export function createSoulEngineApp(options?: SoulEngineAppOptions) {
   const activeTtsAi = options?.ttsAiClient || ttsAi;
   const hasInjectedAi = Boolean(options?.aiClient);
   const hasInjectedTtsAi = Boolean(options?.ttsAiClient);
+  const activeFetch = options?.fetchFn || fetch;
 
   const allowedOrigins = parseAllowedOrigins();
   app.use(createSecurityHeadersMiddleware());
@@ -504,7 +533,15 @@ export function createSoulEngineApp(options?: SoulEngineAppOptions) {
 
   // Multimodal routes permit up to 20 MB JSON; all other routes are capped at 1 MB
   app.use(
-    ['/api/ai/chat', '/api/chat', '/api/chat/stream', '/api/voice-clone-analyze', '/api/transcribe'],
+    [
+      '/api/ai/chat',
+      '/api/chat',
+      '/api/chat/stream',
+      '/api/ai/image',
+      '/api/ai/anchors/analyze',
+      '/api/voice-clone-analyze',
+      '/api/transcribe',
+    ],
     express.json({ limit: '20mb' })
   );
   app.use(express.json({ limit: MAX_STANDARD_JSON_BYTES }));
@@ -1774,6 +1811,877 @@ app.post(['/api/ai/tts', '/api/tts'], aiRateLimit, async (req, res) => {
       Boolean(process.env.GEMINI_API_KEY) || hasInjectedTtsAi
     );
     res.status(upstreamErr.status).json({ error: upstreamErr.message });
+  }
+});
+
+// 7b. Visual Identity Anchor Extraction (Gemini 2.5 Flash Vision) & Anchor-Enforced Image Generation
+const ANCHOR_VISION_MODEL = 'gemini-2.5-flash';
+
+interface ResolvedInlineImage {
+  mimeType: string;
+  data: string;
+}
+
+class AnchorInputError extends Error {
+  status: number;
+  constructor(message: string, status = 400) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function resolveInlineImageInput(
+  rawInput: unknown,
+  fetchFn: typeof fetch
+): Promise<ResolvedInlineImage> {
+  if (!rawInput) {
+    throw new AnchorInputError('Image payload cannot be empty.', 400);
+  }
+
+  if (typeof rawInput === 'object' && !Array.isArray(rawInput)) {
+    const obj = rawInput as { mimeType?: unknown; mime_type?: unknown; data?: unknown };
+    const mime = obj.mimeType ?? obj.mime_type ?? 'image/png';
+    const check = validateImageAttachmentMimeAndSize(mime, obj.data);
+    if (!check.valid) {
+      throw new AnchorInputError(check.error, 400);
+    }
+    return {
+      mimeType: String(mime).trim().toLowerCase(),
+      data: normalizeBase64Payload(String(obj.data)),
+    };
+  }
+
+  if (typeof rawInput !== 'string') {
+    throw new AnchorInputError('Unsupported image attachment format.', 400);
+  }
+
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    throw new AnchorInputError('Image attachment string cannot be empty.', 400);
+  }
+
+  const dataUrlMatch = trimmed.match(/^data:([^;]+);base64,(.+)$/i);
+  if (dataUrlMatch) {
+    const mime = dataUrlMatch[1].trim().toLowerCase();
+    const check = validateImageAttachmentMimeAndSize(mime, dataUrlMatch[2]);
+    if (!check.valid) {
+      throw new AnchorInputError(check.error, 400);
+    }
+    return {
+      mimeType: mime,
+      data: normalizeBase64Payload(dataUrlMatch[2]),
+    };
+  }
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    let parsedUrl: URL;
+    try {
+      parsedUrl = validateExternalHttpUrl(trimmed);
+    } catch (urlErr) {
+      throw new AnchorInputError(
+        sanitizeErrorMessage(urlErr, 'Anchor image URL is invalid or blocked.'),
+        400
+      );
+    }
+
+    const upstream =
+      fetchFn === fetch
+        ? await fetchWithSsrfProtection(parsedUrl.toString(), { method: 'GET' })
+        : await fetchFn(parsedUrl.toString(), { method: 'GET', redirect: 'manual' });
+
+    if (!upstream.ok) {
+      throw new AnchorInputError(
+        `Could not download reference image (${upstream.status}).`,
+        400
+      );
+    }
+
+    const rawCt = (upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    const guessedMime = ALLOWED_IMAGE_MIME_TYPES.has(rawCt)
+      ? rawCt
+      : parsedUrl.pathname.toLowerCase().endsWith('.webp')
+        ? 'image/webp'
+        : parsedUrl.pathname.toLowerCase().endsWith('.jpg') ||
+            parsedUrl.pathname.toLowerCase().endsWith('.jpeg')
+          ? 'image/jpeg'
+          : 'image/png';
+
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    if (buf.length === 0 || buf.length > MAX_MULTIMODAL_IMAGE_BYTES) {
+      throw new AnchorInputError('Reference image size exceeds allowed limits.', 400);
+    }
+    return {
+      mimeType: guessedMime,
+      data: buf.toString('base64'),
+    };
+  }
+
+  // Raw base64 fallback assumed PNG
+  const check = validateImageAttachmentMimeAndSize('image/png', trimmed);
+  if (!check.valid) {
+    throw new AnchorInputError(check.error, 400);
+  }
+  return {
+    mimeType: 'image/png',
+    data: normalizeBase64Payload(trimmed),
+  };
+}
+
+async function synthesizeVisualAnchorSpec(params: {
+  aiClient: { models: GoogleGenAI['models'] };
+  images: Array<{ label: string; image: ResolvedInlineImage }>;
+  soulName?: string;
+  appearance?: string;
+  tagline?: string;
+  traits?: string[];
+}): Promise<string> {
+  const parts: Array<
+    | { text: string }
+    | { inlineData: { mimeType: string; data: string } }
+  > = [];
+
+  for (const item of params.images) {
+    parts.push({ text: `Reference view (${item.label}):` });
+    parts.push({
+      inlineData: {
+        mimeType: item.image.mimeType,
+        data: item.image.data,
+      },
+    });
+  }
+
+  const contextLines = [
+    params.soulName ? `Character name: ${params.soulName}` : '',
+    params.appearance ? `Author appearance notes: ${params.appearance}` : '',
+    params.tagline ? `Vibe/tagline: ${params.tagline}` : '',
+    params.traits && params.traits.length > 0
+      ? `Core personality traits: ${params.traits.join(', ')}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  parts.push({
+    text:
+      `Analyze the attached character reference image(s) carefully and produce ONE concise, immutable physical description ("visualAnchorSpec") to lock their visual identity across future image generations.\n` +
+      `${contextLines ? `${contextLines}\n` : ''}` +
+      `Strictly cover ONLY concrete visible physical details in plain natural English (60 to 120 words, single paragraph, no markdown, no bullets, no headings):\n` +
+      `- exact face shape, jawline, and cheekbones\n` +
+      `- exact skin tone and undertone\n` +
+      `- eye shape, iris color, and eyebrow thickness/arch\n` +
+      `- nose shape and lip fullness\n` +
+      `- exact hair color, texture, length, parting, and hairstyle\n` +
+      `- neck/shoulder build and upper-body proportions\n` +
+      `- signature markings or baseline accessories/clothing (freckles, moles, glasses, earrings, collar/sweater).\n` +
+      `Output ONLY the canonical physical specification paragraph.`,
+  });
+
+  const result = await params.aiClient.models.generateContent({
+    model: ANCHOR_VISION_MODEL,
+    contents: [{ role: 'user', parts }],
+    config: {
+      temperature: 0.2,
+    },
+  });
+
+  const specText = extractResponseText(
+    result as {
+      text?: string;
+      candidates?: Array<{
+        content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+      }>;
+    }
+  )
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!specText) {
+    throw new Error('Gemini Vision returned an empty visual anchor specification.');
+  }
+
+  return specText.slice(0, 1100);
+}
+
+class CloudflareProxyError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+async function runCloudflareImageGeneration(params: {
+  accountId: string;
+  apiToken: string;
+  prompt: string;
+  candidateModels: string[];
+  steps: number;
+  seed?: number;
+  initImageBytes?: number[];
+  signal: AbortSignal;
+  fetchFn: typeof fetch;
+}): Promise<{ imageBase64: string; mimeType: string; modelUsed: string }> {
+  const boundedPrompt = params.prompt.replace(/\s+/g, ' ').trim().slice(0, 2000);
+  let lastStatus = 502;
+  let lastError = 'Cloudflare Workers AI image generation failed.';
+
+  for (const candidateModel of params.candidateModels) {
+    if (params.signal.aborted) {
+      throw new CloudflareProxyError('Request aborted.', 499);
+    }
+
+    const timeoutSignal = AbortSignal.timeout(45000);
+    const requestSignal = AbortSignal.any
+      ? AbortSignal.any([params.signal, timeoutSignal])
+      : timeoutSignal;
+
+    const cfUrl = `https://api.cloudflare.com/client/v4/accounts/${params.accountId}/ai/run/${candidateModel}`;
+    const cfBody: Record<string, unknown> =
+      candidateModel === CF_FLUX_SCHNELL_MODEL
+        ? {
+            prompt: boundedPrompt,
+            steps: params.steps,
+            ...(typeof params.seed === 'number' ? { seed: params.seed } : {}),
+          }
+        : {
+            prompt: boundedPrompt,
+            num_steps: Math.max(4, Math.min(20, params.steps * 5)),
+            ...(typeof params.seed === 'number' ? { seed: params.seed } : {}),
+            ...(Array.isArray(params.initImageBytes) && params.initImageBytes.length > 0
+              ? { image: params.initImageBytes, strength: 0.65 }
+              : {}),
+          };
+
+    let upstreamRes: Response;
+    try {
+      upstreamRes = await params.fetchFn(cfUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${params.apiToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(cfBody),
+        signal: requestSignal,
+      });
+    } catch (fetchErr) {
+      if (params.signal.aborted || isAbortError(fetchErr)) {
+        throw new CloudflareProxyError('Request aborted.', 499);
+      }
+      lastStatus = 502;
+      lastError = sanitizeErrorMessage(fetchErr, 'Cloudflare Workers AI request failed.');
+      continue;
+    }
+
+    const contentType = (upstreamRes.headers.get('content-type') || '').toLowerCase();
+
+    if (!upstreamRes.ok) {
+      let rawErrText = '';
+      try {
+        if (contentType.includes('application/json')) {
+          const errJson = (await upstreamRes.json()) as {
+            errors?: Array<{ message?: string }>;
+            error?: string;
+          };
+          rawErrText =
+            errJson?.errors?.[0]?.message || errJson?.error || `HTTP ${upstreamRes.status}`;
+        } else {
+          rawErrText = (await upstreamRes.text()).slice(0, 300);
+        }
+      } catch {
+        rawErrText = `HTTP ${upstreamRes.status}`;
+      }
+
+      if (upstreamRes.status === 401 || upstreamRes.status === 403) {
+        throw new CloudflareProxyError(
+          'Cloudflare Workers AI authentication failed. Check CF_ACCOUNT_ID and CF_API_TOKEN.',
+          502
+        );
+      }
+      lastStatus = upstreamRes.status === 429 ? 429 : 502;
+      lastError = sanitizeErrorMessage(
+        rawErrText,
+        `Cloudflare Workers AI returned HTTP ${upstreamRes.status}.`
+      );
+      continue;
+    }
+
+    if (contentType.includes('application/json')) {
+      let jsonBody: {
+        success?: boolean;
+        result?: { image?: string };
+        errors?: Array<{ message?: string }>;
+      };
+      try {
+        jsonBody = (await upstreamRes.json()) as typeof jsonBody;
+      } catch {
+        lastStatus = 502;
+        lastError = 'Invalid JSON response from Cloudflare Workers AI.';
+        continue;
+      }
+      const rawImage = typeof jsonBody?.result?.image === 'string' ? jsonBody.result.image : '';
+      const cleanBase64 = rawImage
+        .replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/i, '')
+        .replace(/\s+/g, '');
+      if (!cleanBase64 || jsonBody?.success === false) {
+        lastStatus = 502;
+        lastError = sanitizeErrorMessage(
+          jsonBody?.errors?.[0]?.message,
+          'Cloudflare Workers AI returned an empty image payload.'
+        );
+        continue;
+      }
+      return {
+        imageBase64: cleanBase64,
+        mimeType: 'image/png',
+        modelUsed: candidateModel,
+      };
+    }
+
+    const arrBuf = await upstreamRes.arrayBuffer();
+    const imgBuffer = Buffer.from(arrBuf);
+    if (imgBuffer.length === 0) {
+      lastStatus = 502;
+      lastError = 'Cloudflare Workers AI returned an empty binary image.';
+      continue;
+    }
+
+    return {
+      imageBase64: imgBuffer.toString('base64'),
+      mimeType: 'image/png',
+      modelUsed: candidateModel,
+    };
+  }
+
+  throw new CloudflareProxyError(lastError, lastStatus);
+}
+
+app.post('/api/ai/anchors/analyze', aiRateLimit, async (req, res) => {
+  try {
+    if (!(await enforceSoulOwnership(req, res))) {
+      return;
+    }
+
+    if (!process.env.GEMINI_API_KEY && !hasInjectedAi) {
+      res.status(500).json({
+        error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      soulId?: unknown;
+      soulName?: unknown;
+      appearance?: unknown;
+      tagline?: unknown;
+      traits?: unknown;
+      visualSeed?: unknown;
+      anchors?: unknown;
+      portrait?: unknown;
+    };
+
+    const soulId = typeof body.soulId === 'string' ? body.soulId.trim() : '';
+    const soulName = typeof body.soulName === 'string' ? body.soulName.trim() : '';
+    const appearance = typeof body.appearance === 'string' ? body.appearance.trim() : '';
+    const tagline = typeof body.tagline === 'string' ? body.tagline.trim() : '';
+    const traits = Array.isArray(body.traits)
+      ? body.traits.map((t) => (typeof t === 'string' ? t : (t as { label?: string })?.label || '').trim()).filter(Boolean)
+      : [];
+
+    const rawAnchors =
+      body.anchors && typeof body.anchors === 'object' && !Array.isArray(body.anchors)
+        ? (body.anchors as Record<string, unknown>)
+        : {};
+
+    const resolvedImages: Array<{ label: string; image: ResolvedInlineImage }> = [];
+    for (const angle of ANCHOR_ANGLES) {
+      const candidate = rawAnchors[angle];
+      if (!candidate) continue;
+      const resolved = await resolveInlineImageInput(candidate, activeFetch);
+      resolvedImages.push({ label: angle, image: resolved });
+    }
+
+    if (resolvedImages.length === 0 && body.portrait) {
+      const resolved = await resolveInlineImageInput(body.portrait, activeFetch);
+      resolvedImages.push({ label: 'portrait', image: resolved });
+    }
+
+    if (resolvedImages.length === 0) {
+      res.status(400).json({
+        error: 'Provide 1 to 4 anchor images (or a reference portrait) to analyze visual identity.',
+      });
+      return;
+    }
+
+    const visualAnchorSpec = await synthesizeVisualAnchorSpec({
+      aiClient: activeAi,
+      images: resolvedImages,
+      soulName,
+      appearance,
+      tagline,
+      traits,
+    });
+
+    const visualSeed =
+      normalizeVisualSeed(body.visualSeed) ??
+      deriveDeterministicVisualSeed(soulId || soulName || visualAnchorSpec);
+
+    const externalTurnaroundPrompt = buildExternalTurnaroundPrompt({
+      soulName,
+      appearance,
+      visualAnchorSpec,
+      traits,
+    });
+
+    res.json({
+      visualAnchorSpec,
+      externalTurnaroundPrompt,
+      visualSeed,
+      analyzedAngles: resolvedImages.map((item) => item.label),
+    });
+  } catch (err) {
+    if (err instanceof AnchorInputError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    const apiErr = formatApiError(err, Boolean(process.env.GEMINI_API_KEY) || hasInjectedAi);
+    res.status(apiErr.status).json({ error: apiErr.message });
+  }
+});
+
+// Zero-Cost Cloudflare Workers AI Image Generation Proxy (with Mandatory 4-Angle Visual Anchor System)
+app.post('/api/ai/image', aiRateLimit, async (req, res) => {
+  try {
+    if (!(await enforceSoulOwnership(req, res))) {
+      return;
+    }
+
+    const accountId = (
+      options?.cloudflareConfig?.accountId ??
+      process.env.CF_ACCOUNT_ID ??
+      ''
+    ).trim();
+    const apiToken = (
+      options?.cloudflareConfig?.apiToken ??
+      process.env.CF_API_TOKEN ??
+      ''
+    ).trim();
+
+    if (!accountId || !apiToken) {
+      res.status(503).json({
+        error:
+          'Cloudflare Workers AI image generation is not configured. Set CF_ACCOUNT_ID and CF_API_TOKEN on the server to enable free portrait generation.',
+      });
+      return;
+    }
+
+    if (!/^[a-zA-Z0-9_-]{8,128}$/.test(accountId)) {
+      res.status(500).json({
+        error: 'Cloudflare Workers AI account identifier format is invalid.',
+      });
+      return;
+    }
+
+    const body = (req.body || {}) as {
+      mode?: unknown;
+      prompt?: unknown;
+      model?: unknown;
+      steps?: unknown;
+      soulId?: unknown;
+      soulName?: unknown;
+      appearance?: unknown;
+      tagline?: unknown;
+      traits?: unknown;
+      anchorConfig?: unknown;
+      anchors?: unknown;
+      visualAnchorSpec?: unknown;
+      visualSeed?: unknown;
+      anchorLocked?: unknown;
+      angles?: unknown;
+      portraitImage?: unknown;
+      useFrontAnchorImg2Img?: unknown;
+    };
+
+    const rawMode = typeof body.mode === 'string' ? body.mode.trim() : 'scene';
+    if (rawMode !== 'scene' && rawMode !== 'profile_and_anchors' && rawMode !== 'complete_anchors') {
+      res.status(400).json({
+        error: 'Invalid image generation mode. Expected scene, profile_and_anchors, or complete_anchors.',
+      });
+      return;
+    }
+
+    const soulId = typeof body.soulId === 'string' ? body.soulId.trim() : '';
+    const soulName = typeof body.soulName === 'string' ? body.soulName.trim() : '';
+    const appearance = typeof body.appearance === 'string' ? body.appearance.trim() : '';
+    const tagline = typeof body.tagline === 'string' ? body.tagline.trim() : '';
+    const traits = Array.isArray(body.traits)
+      ? body.traits.map((t) => (typeof t === 'string' ? t : (t as { label?: string })?.label || '').trim()).filter(Boolean)
+      : [];
+
+    const parsedSteps = Number(body.steps);
+    const steps =
+      Number.isFinite(parsedSteps) && parsedSteps >= 1
+        ? Math.min(8, Math.max(1, Math.round(parsedSteps)))
+        : 4;
+
+    let candidateModels: string[] = [CF_FLUX_SCHNELL_MODEL, CF_SDXL_MODEL];
+    if (body.model !== undefined && body.model !== null && String(body.model).trim() !== '') {
+      const requestedModel = String(body.model).trim();
+      if (!ALLOWED_CF_IMAGE_MODELS.has(requestedModel)) {
+        res.status(400).json({
+          error: 'Unsupported Cloudflare image generation model.',
+        });
+        return;
+      }
+      candidateModels =
+        requestedModel === CF_SDXL_MODEL
+          ? [CF_SDXL_MODEL]
+          : [CF_FLUX_SCHNELL_MODEL, CF_SDXL_MODEL];
+    }
+
+    const ac = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) ac.abort();
+    });
+
+    // Flow A: Generate Primary Profile + Canonical Spec + All 4 Torso-Up Anchors with Shared Deterministic Seed
+    if (rawMode === 'profile_and_anchors') {
+      if (!process.env.GEMINI_API_KEY && !hasInjectedAi) {
+        res.status(500).json({
+          error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
+        });
+        return;
+      }
+
+      const rawPrompt = typeof body.prompt === 'string' ? body.prompt.replace(/\s+/g, ' ').trim() : '';
+      const baseProfilePrompt =
+        rawPrompt ||
+        [
+          appearance,
+          soulName ? `Portrait of ${soulName}` : '',
+          tagline,
+          traits.length > 0 ? `expression feels ${traits.slice(0, 4).join(', ')}` : '',
+          'editorial torso-up portrait photography, soft natural ambient studio lighting, crisp facial details, neutral clean backdrop',
+        ]
+          .filter(Boolean)
+          .join(', ');
+
+      if (!baseProfilePrompt) {
+        res.status(400).json({
+          error: 'Provide appearance details or a prompt to generate the Soul profile and anchors.',
+        });
+        return;
+      }
+
+      const visualSeed =
+        normalizeVisualSeed(body.visualSeed) ??
+        deriveDeterministicVisualSeed(soulId || soulName || baseProfilePrompt);
+
+      const profileImg = await runCloudflareImageGeneration({
+        accountId,
+        apiToken,
+        prompt: baseProfilePrompt,
+        candidateModels,
+        steps,
+        seed: visualSeed,
+        signal: ac.signal,
+        fetchFn: activeFetch,
+      });
+
+      const visualAnchorSpec = await synthesizeVisualAnchorSpec({
+        aiClient: activeAi,
+        images: [
+          {
+            label: 'generated_profile',
+            image: {
+              mimeType: profileImg.mimeType,
+              data: profileImg.imageBase64,
+            },
+          },
+        ],
+        soulName,
+        appearance,
+        tagline,
+        traits,
+      });
+
+      const anchorEntries = await Promise.all(
+        ANCHOR_ANGLES.map(async (angle) => {
+          const anglePrompt = buildAnchorFramingPrompt(visualAnchorSpec, angle, appearance);
+          const generated = await runCloudflareImageGeneration({
+            accountId,
+            apiToken,
+            prompt: anglePrompt,
+            candidateModels,
+            steps,
+            seed: visualSeed,
+            signal: ac.signal,
+            fetchFn: activeFetch,
+          });
+          return [
+            angle,
+            {
+              imageBase64: generated.imageBase64,
+              mimeType: generated.mimeType,
+              modelUsed: generated.modelUsed,
+            },
+          ] as const;
+        })
+      );
+
+      const anchorsMap = Object.fromEntries(anchorEntries) as Record<
+        AnchorAngle,
+        { imageBase64: string; mimeType: string; modelUsed: string }
+      >;
+
+      res.json({
+        mode: 'profile_and_anchors',
+        imageBase64: profileImg.imageBase64,
+        mimeType: profileImg.mimeType,
+        profile: {
+          imageBase64: profileImg.imageBase64,
+          mimeType: profileImg.mimeType,
+        },
+        anchors: anchorsMap,
+        visualAnchorSpec,
+        externalTurnaroundPrompt: buildExternalTurnaroundPrompt({
+          soulName,
+          appearance,
+          visualAnchorSpec,
+          traits,
+        }),
+        visualSeed,
+        modelUsed: profileImg.modelUsed,
+      });
+      return;
+    }
+
+    // Flow B: Complete missing torso-up angles from an uploaded custom portrait & visualAnchorSpec
+    if (rawMode === 'complete_anchors') {
+      let resolvedSpec =
+        typeof body.visualAnchorSpec === 'string' ? body.visualAnchorSpec.trim() : '';
+
+      let refImage: ResolvedInlineImage | null = null;
+      if (body.portraitImage) {
+        refImage = await resolveInlineImageInput(body.portraitImage, activeFetch);
+      }
+
+      if (!resolvedSpec) {
+        if (!refImage) {
+          res.status(400).json({
+            error: 'Provide either visualAnchorSpec or a reference portrait image to generate anchors.',
+          });
+          return;
+        }
+        if (!process.env.GEMINI_API_KEY && !hasInjectedAi) {
+          res.status(500).json({
+            error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
+          });
+          return;
+        }
+        resolvedSpec = await synthesizeVisualAnchorSpec({
+          aiClient: activeAi,
+          images: [{ label: 'uploaded_portrait', image: refImage }],
+          soulName,
+          appearance,
+          tagline,
+          traits,
+        });
+      }
+
+      const rawExistingAnchors =
+        body.anchors && typeof body.anchors === 'object' && !Array.isArray(body.anchors)
+          ? (body.anchors as Record<string, unknown>)
+          : {};
+
+      const requestedAngles: AnchorAngle[] = Array.isArray(body.angles)
+        ? body.angles.filter(
+            (a): a is AnchorAngle =>
+              typeof a === 'string' && (ANCHOR_ANGLES as readonly string[]).includes(a)
+          )
+        : ANCHOR_ANGLES.filter(
+            (angle) => typeof rawExistingAnchors[angle] !== 'string' || !rawExistingAnchors[angle]
+          );
+
+      const targetAngles = requestedAngles.length > 0 ? requestedAngles : [...ANCHOR_ANGLES];
+      const visualSeed =
+        normalizeVisualSeed(body.visualSeed) ??
+        deriveDeterministicVisualSeed(soulId || soulName || resolvedSpec);
+
+      const explicitFluxOnly =
+        typeof body.model === 'string' && body.model.trim() === CF_FLUX_SCHNELL_MODEL;
+      const completeModels =
+        refImage && !explicitFluxOnly
+          ? [CF_SDXL_MODEL, CF_FLUX_SCHNELL_MODEL]
+          : candidateModels;
+
+      const initImageBytes =
+        refImage && completeModels.includes(CF_SDXL_MODEL)
+          ? Array.from(Buffer.from(refImage.data, 'base64'))
+          : undefined;
+
+      const generatedEntries = await Promise.all(
+        targetAngles.map(async (angle) => {
+          const anglePrompt = buildAnchorFramingPrompt(resolvedSpec, angle, appearance);
+          const generated = await runCloudflareImageGeneration({
+            accountId,
+            apiToken,
+            prompt: anglePrompt,
+            candidateModels: completeModels,
+            steps,
+            seed: visualSeed,
+            initImageBytes,
+            signal: ac.signal,
+            fetchFn: activeFetch,
+          });
+          return [
+            angle,
+            {
+              imageBase64: generated.imageBase64,
+              mimeType: generated.mimeType,
+              modelUsed: generated.modelUsed,
+            },
+          ] as const;
+        })
+      );
+
+      const generatedAnchors = Object.fromEntries(generatedEntries) as Partial<
+        Record<AnchorAngle, { imageBase64: string; mimeType: string; modelUsed: string }>
+      >;
+
+      res.json({
+        mode: 'complete_anchors',
+        anchors: generatedAnchors,
+        visualAnchorSpec: resolvedSpec,
+        externalTurnaroundPrompt: buildExternalTurnaroundPrompt({
+          soulName,
+          appearance,
+          visualAnchorSpec: resolvedSpec,
+          traits,
+        }),
+        visualSeed,
+        modelUsed: generatedEntries[0]?.[1]?.modelUsed || candidateModels[0],
+      });
+      return;
+    }
+
+    // Standard Scene / Selfie / Portrait Mode: Strictly enforce Mandatory 4-Angle Visual Anchor Lock
+    const rawAnchorSource =
+      body.anchorConfig && typeof body.anchorConfig === 'object' && !Array.isArray(body.anchorConfig)
+        ? (body.anchorConfig as Record<string, unknown>)
+        : {
+            ...(body.anchors !== undefined ? { anchors: body.anchors } : {}),
+            ...(body.visualAnchorSpec !== undefined ? { visualAnchorSpec: body.visualAnchorSpec } : {}),
+            ...(body.visualSeed !== undefined ? { visualSeed: body.visualSeed } : {}),
+            ...(body.anchorLocked !== undefined ? { anchorLocked: body.anchorLocked } : {}),
+          };
+
+    let resolvedAnchorCfg: Pick<
+      AvatarConfig,
+      'anchors' | 'visualAnchorSpec' | 'visualSeed' | 'anchorLocked'
+    > = extractVisualAnchorFields(rawAnchorSource);
+
+    // Fallback: look up persisted Soul avatarConfig in Supabase if body did not include anchors
+    const hasExplicitAnchorPayload =
+      body.anchorConfig !== undefined ||
+      body.anchors !== undefined ||
+      body.anchorLocked !== undefined;
+
+    if (
+      !hasExplicitAnchorPayload &&
+      !isVisualAnchorComplete(resolvedAnchorCfg) &&
+      soulId &&
+      typeof res.locals.verifiedUserId === 'string' &&
+      res.locals.verifiedUserId
+    ) {
+      const supabaseAdmin = getSupabaseAdminClient();
+      if (supabaseAdmin) {
+        const { data: soulRow } = await supabaseAdmin
+          .from('souls')
+          .select('data')
+          .eq('user_id', res.locals.verifiedUserId)
+          .eq('id', soulId)
+          .maybeSingle();
+        const storedAvatar =
+          soulRow?.data && typeof soulRow.data === 'object'
+            ? (soulRow.data as { avatarConfig?: Record<string, unknown> }).avatarConfig
+            : undefined;
+        if (storedAvatar && typeof storedAvatar === 'object') {
+          resolvedAnchorCfg = extractVisualAnchorFields(storedAvatar);
+        }
+      }
+    }
+
+    if (!isVisualAnchorComplete(resolvedAnchorCfg)) {
+      res.status(400).json({ error: ANCHOR_LOCK_REQUIRED_ERROR });
+      return;
+    }
+
+    const cleanPrompt =
+      typeof body.prompt === 'string' ? body.prompt.replace(/\s+/g, ' ').trim() : '';
+    if (!cleanPrompt) {
+      res.status(400).json({ error: 'Visual prompt is required for portrait generation.' });
+      return;
+    }
+
+    const lockedSpec = resolvedAnchorCfg.visualAnchorSpec!;
+    const visualSeed =
+      normalizeVisualSeed(resolvedAnchorCfg.visualSeed) ??
+      deriveDeterministicVisualSeed(soulId || soulName || lockedSpec);
+    const enforcedPrompt = buildEnforcedScenePrompt(cleanPrompt, lockedSpec);
+
+    let initImageBytes: number[] | undefined;
+    if (body.useFrontAnchorImg2Img === true && resolvedAnchorCfg.anchors?.front) {
+      try {
+        const frontImg = await resolveInlineImageInput(resolvedAnchorCfg.anchors.front, activeFetch);
+        initImageBytes = Array.from(Buffer.from(frontImg.data, 'base64'));
+      } catch {
+        // Proceed cleanly with locked text spec + deterministic seed if remote front anchor is unreachable
+      }
+    }
+
+    const sceneModels =
+      initImageBytes && body.useFrontAnchorImg2Img === true
+        ? [CF_SDXL_MODEL, CF_FLUX_SCHNELL_MODEL]
+        : candidateModels;
+
+    const generated = await runCloudflareImageGeneration({
+      accountId,
+      apiToken,
+      prompt: enforcedPrompt,
+      candidateModels: sceneModels,
+      steps,
+      seed: visualSeed,
+      initImageBytes,
+      signal: ac.signal,
+      fetchFn: activeFetch,
+    });
+
+    res.json({
+      imageBase64: generated.imageBase64,
+      mimeType: generated.mimeType,
+      modelUsed: generated.modelUsed,
+      visualSeed,
+      appliedAnchorSpec: lockedSpec,
+      img2imgUsed: Boolean(initImageBytes && generated.modelUsed === CF_SDXL_MODEL),
+    });
+  } catch (err) {
+    if (err instanceof AnchorInputError) {
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    if (err instanceof CloudflareProxyError) {
+      if (!res.writableEnded) {
+        res.status(err.status).json({ error: err.message });
+      }
+      return;
+    }
+    if (isAbortError(err)) {
+      if (!res.writableEnded) res.status(499).json({ error: 'Request aborted.' });
+      return;
+    }
+    res.status(502).json({
+      error: sanitizeErrorMessage(err, 'Cloudflare Workers AI image generation failed.'),
+    });
   }
 });
 

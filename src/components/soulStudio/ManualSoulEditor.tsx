@@ -11,7 +11,6 @@ import {
   MessageSquareText,
   Mic,
   Network,
-  Palette,
   RotateCcw,
   ShieldCheck,
   Shuffle,
@@ -64,17 +63,10 @@ import {
   randomizeVisualsSection,
   type SoulDraft,
 } from '../../utils/soulCreationEngine';
-import {
-  DEFAULT_EYE_Y,
-  DEFAULT_MOUTH_Y,
-  STARTER_PORTRAITS,
-  resolveSoulPortraitStage,
-} from '../../data/starterPortraits';
-import { uploadOrCompressPortrait } from '../../utils/assetUpload';
 import { ConfirmModal } from '../ConfirmModal';
 import { HelpTip } from '../HelpTip';
-import { LivingPortraitStage } from '../LivingPortraitStage';
 import { PermissionsMatrixPanel } from '../PermissionsMatrixPanel';
+import { PortraitStudioPanel } from '../PortraitStudioPanel';
 import { SoulAvatar } from '../SoulAvatar';
 import { MindMapSeedsEditor } from './MindMapSeedsEditor';
 import { VoiceAuditionSelector } from './VoiceAuditionSelector';
@@ -111,7 +103,7 @@ const SECTIONS: Array<{
   { id: 'identity', number: '01', label: 'Identity, Roots & Worldview', Icon: User },
   { id: 'psychology', number: '02', label: 'Psychology, Vices & Boundaries', Icon: Brain },
   { id: 'voice', number: '03', label: 'Voice, Cadence & System Prompt', Icon: MessageSquareText },
-  { id: 'visuals', number: '04', label: 'Visuals, 2.5D Portrait & Live Voice', Icon: Eye },
+  { id: 'visuals', number: '04', label: 'Visuals, Anchors & Scene Studio', Icon: Eye },
   { id: 'autonomy', number: '05', label: 'Autonomy, Mind Map & Access', Icon: Network },
 ];
 
@@ -254,36 +246,20 @@ export const ManualSoulEditor: React.FC<ManualSoulEditorProps> = ({
     }));
   };
 
-  const [uploadingPortrait, setUploadingPortrait] = useState(false);
-  const [showPortraitGuides, setShowPortraitGuides] = useState(false);
-
-  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    e.target.value = '';
-    setUploadingPortrait(true);
-    setErrorMsg(null);
-    try {
-      const result = await uploadOrCompressPortrait(file, {
-        soulId: existingSoul?.id,
-      });
-      setForm((prev) => ({
-        ...prev,
-        avatarUrl: result.url,
-        avatarConfig: {
-          ...prev.avatarConfig,
-          portraitUrl: result.url,
-          eyeY: prev.avatarConfig.eyeY ?? DEFAULT_EYE_Y,
-          mouthY: prev.avatarConfig.mouthY ?? DEFAULT_MOUTH_Y,
-        },
-      }));
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Failed to upload portrait image.'
-      );
-    } finally {
-      setUploadingPortrait(false);
-    }
+  const handleVisualDraftPatch = (_soulId: string, patch: Partial<Soul>) => {
+    setForm((prev) => ({
+      ...prev,
+      ...(patch.appearance !== undefined ? { appearance: patch.appearance } : {}),
+      ...(patch.avatarUrl !== undefined ? { avatarUrl: patch.avatarUrl } : {}),
+      ...(patch.avatarConfig !== undefined
+        ? {
+            avatarConfig: {
+              ...prev.avatarConfig,
+              ...patch.avatarConfig,
+            },
+          }
+        : {}),
+    }));
   };
 
   const handleVoiceSampleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -550,7 +526,7 @@ export const ManualSoulEditor: React.FC<ManualSoulEditorProps> = ({
               />
             </div>
             <p className="text-[11px] text-[#5F677A] dark:text-[#71717A] truncate">
-              Identity · Psychology &amp; Vices · Text Cadence · 2.5D Portrait &amp; Live Voice · Mind Map &amp; Access
+              Identity · Psychology &amp; Vices · Text Cadence · Visual Anchors &amp; Scene Studio · Mind Map &amp; Access
             </p>
           </div>
         </div>
@@ -1624,106 +1600,41 @@ export const ManualSoulEditor: React.FC<ManualSoulEditorProps> = ({
             </div>
           )}
 
-          {/* SECTION 4: Visuals (Static Profile Picture & Appearance) */}
+          {/* SECTION 4: Visuals, 4-Angle Anchors & Scene Studio */}
           {activeSection === 'visuals' && (
-            <div className="space-y-5 max-w-4xl">
+            <div className="space-y-5 max-w-5xl">
               <div className="flex items-center justify-between gap-3">
                 <span className="text-xs font-medium text-[#5F677A] dark:text-[#A1A1AA]">
-                  Section 04 · Visuals &amp; Profile Picture
+                  Section 04 · Visuals, 4-Angle Anchors &amp; Scene Studio
                 </span>
+                <button
+                  type="button"
+                  onClick={handleRandomizeVisuals}
+                  className="px-3 py-1.5 rounded-lg border border-[#D9E0EC] bg-white hover:border-[#D94A56] text-xs font-medium text-[#111318] shadow-xs dark:border-[#27272F] dark:bg-[#18181B] dark:text-[#E4E4EC] dark:shadow-none flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                >
+                  <Shuffle className="w-3.5 h-3.5 text-[#D94A56]" />
+                  <span>Randomize Appearance</span>
+                </button>
               </div>
-              {/* Portrait & Appearance */}
-              <div className="rounded-2xl border border-[#E1E6F0] bg-white shadow-xs dark:border-[#27272F] dark:bg-[#18181B] dark:shadow-none p-4 sm:p-5 space-y-4">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="text-sm font-semibold text-[#111318] dark:text-white">Profile Picture &amp; Appearance</h3>
-                  <HelpTip
-                    title="Profile Portrait"
-                    body="Displayed in the chat header, roster cards, and notifications."
-                  />
-                </div>
 
-                <div className="flex flex-col sm:flex-row sm:items-center gap-4">
-                  <div className="h-20 w-20 rounded-2xl overflow-hidden border border-[#E1E6F0] bg-[#F4F6FB] dark:border-[#27272F] dark:bg-[#09090B] shrink-0">
-                    {form.avatarUrl || form.avatarConfig?.portraitUrl ? (
-                      <img
-                        src={form.avatarConfig?.portraitUrl || form.avatarUrl}
-                        alt={form.name || 'Soul'}
-                        className="h-full w-full object-cover"
-                      />
-                    ) : (
-                      <div className="h-full w-full flex items-center justify-center text-xl font-bold text-[#D94A56]">
-                        {(form.name || 'S').slice(0, 2).toUpperCase()}
-                      </div>
-                    )}
-                  </div>
-                  <div className="flex-1 space-y-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <label className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl border border-[#D9E0EC] bg-[#F4F6FB] hover:border-[#D94A56] text-xs font-medium text-[#111318] dark:border-[#27272F] dark:bg-[#111114] dark:text-[#E4E4EC] cursor-pointer">
-                        {uploadingPortrait ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <Upload className="w-3.5 h-3.5" />
-                        )}
-                        <span>{uploadingPortrait ? 'Processing…' : 'Upload Portrait'}</span>
-                        <input
-                          type="file"
-                          accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp"
-                          onChange={handleImageUpload}
-                          className="hidden"
-                        />
-                      </label>
-                      {form.avatarUrl && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setForm((p) => ({
-                              ...p,
-                              avatarUrl: '',
-                              avatarConfig: { ...p.avatarConfig, portraitUrl: undefined },
-                            }))
-                          }
-                          className="text-xs text-[#5F677A] dark:text-[#71717A] hover:text-[#D94A56]"
-                        >
-                          Clear Portrait
-                        </button>
-                      )}
-                    </div>
-                    <input
-                      type="url"
-                      value={form.avatarUrl.startsWith('data:') ? '' : form.avatarUrl}
-                      onChange={(e) =>
-                        setForm((p) => ({
-                          ...p,
-                          avatarUrl: e.target.value,
-                          avatarConfig: {
-                            ...p.avatarConfig,
-                            portraitUrl: e.target.value.trim() || undefined,
-                          },
-                        }))
-                      }
-                      placeholder="Or paste portrait image URL"
-                      aria-label="Portrait image URL"
-                      className={inputClass}
-                    />
-                  </div>
-                </div>
+              <div className="rounded-2xl border border-[#E1E6F0] bg-white shadow-xs dark:border-[#27272F] dark:bg-[#18181B] dark:shadow-none p-4 sm:p-5">
+                <PortraitStudioPanel
+                  soul={buildExportableSoul()}
+                  requestSoulId={existingSoul?.id || ''}
+                  onUpdateSoulPatch={handleVisualDraftPatch}
+                />
+              </div>
 
+              <div className="rounded-2xl border border-[#E1E6F0] bg-white shadow-xs dark:border-[#27272F] dark:bg-[#18181B] dark:shadow-none p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
                 <div>
-                  <FieldLabel
-                    htmlFor="ms-appearance"
-                    label="Physical Appearance & Aesthetic Notes"
-                    helpTitle="Appearance Description"
-                    helpBody="Guides visual consistency across diaries and narrative callbacks."
-                  />
-                  <textarea
-                    id="ms-appearance"
-                    rows={3}
-                    value={form.appearance}
-                    onChange={(e) => setForm((p) => ({ ...p, appearance: e.target.value }))}
-                    placeholder="e.g. Charcoal knit sweater, silver rings, dark rings under tired eyes, messy espresso-dark hair"
-                    className={textareaClass}
-                  />
-
+                  <h3 className="text-sm font-semibold text-[#111318] dark:text-white">
+                    Character Card V2 Export
+                  </h3>
+                  <p className="text-xs text-[#5F677A] dark:text-[#71717A] mt-0.5">
+                    Includes profile portrait, all 4 torso-up visual anchors, seed, and locked identity spec.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
                     type="button"
                     onClick={handleExportCard}

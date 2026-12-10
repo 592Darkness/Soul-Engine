@@ -115,6 +115,7 @@ import {
   CLOUD_SYNC_DEBOUNCE_MS,
   DirtySyncTracker,
 } from '../utils/dirtySyncTracker';
+import { areVisualAnchorsEqual } from '../utils/visualAnchor';
 
 export { getScopedMetaStorageKey };
 
@@ -151,7 +152,8 @@ function isExpressionOnlySoulPatch(prevSoul: Soul | undefined, patch: Partial<So
     (nextCfg.portraitUrl || '') === (prevCfg.portraitUrl || '') &&
     (nextCfg.starterPortraitId || '') === (prevCfg.starterPortraitId || '') &&
     nextCfg.eyeY === prevCfg.eyeY &&
-    nextCfg.mouthY === prevCfg.mouthY
+    nextCfg.mouthY === prevCfg.mouthY &&
+    areVisualAnchorsEqual(nextCfg, prevCfg)
   );
 }
 

@@ -25,6 +25,7 @@ import {
   removeSafeStorageItem,
   writeSafeStorageItem,
 } from './safeStorage';
+import { extractVisualAnchorFields } from './visualAnchor';
 
 export { describeCadenceRules };
 
@@ -403,6 +404,7 @@ export function normalizeGeneratedSoulPayload(
       ...(typeof rawAvatar.mouthY === 'number' && Number.isFinite(rawAvatar.mouthY)
         ? { mouthY: Math.min(0.82, Math.max(0.38, rawAvatar.mouthY)) }
         : {}),
+      ...extractVisualAnchorFields(rawAvatar),
     },
     proactive: {
       ...base.proactive,

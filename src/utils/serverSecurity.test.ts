@@ -80,6 +80,7 @@ test('Security: Public endpoints are accessible without JWT, while private endpo
     const privateEndpoints = [
       { method: 'POST', path: '/api/ai/chat', body: { contents: [] } },
       { method: 'POST', path: '/api/ai/tts', body: { text: 'Hello' } },
+      { method: 'POST', path: '/api/ai/image', body: { prompt: 'Warm editorial portrait' } },
       { method: 'POST', path: '/api/ai/extract', body: { assistantReply: 'Hey' } },
       { method: 'POST', path: '/api/push/subscribe', body: {} },
       { method: 'POST', path: '/api/push/unsubscribe', body: { endpoint: 'https://push.example/sub' } },
@@ -1036,6 +1037,655 @@ test('POST /api/ai/tts uses gemini-2.5-flash-preview-tts (never gemini-2.5-flash
   }
 });
 
+test('POST /api/ai/image enforces JWT auth (401), CORS, IDOR, 503 unconfigured check, sliding-window rate limits (429), and proxies Cloudflare Workers AI cleanly', async () => {
+  const samplePngBytes = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489',
+    'hex'
+  );
+  const expectedBase64 = samplePngBytes.toString('base64');
 
+  // 1. Unconfigured CF_ACCOUNT_ID / CF_API_TOKEN returns clean 503 without leaking secrets
+  const unconfiguredApp = createSoulEngineApp({
+    verifyJwt: async (jwt: string) =>
+      jwt === 'valid-img-jwt' ? { userId: 'img-user-1', email: 'img@example.com' } : null,
+    verifySoulOwnership: async (userId, soulId) => userId === 'img-user-1' && soulId === 'soul-img-1',
+    cloudflareConfig: { accountId: '', apiToken: '' },
+  });
+  const unconfSrv = await startEphemeralServer(unconfiguredApp);
+  try {
+    const res503 = await fetch(`${unconfSrv.baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-img-jwt',
+      },
+      body: JSON.stringify({ prompt: 'Editorial portrait in warm evening light', soulId: 'soul-img-1' }),
+    });
+    assert.equal(res503.status, 503);
+    const json503 = (await res503.json()) as { error?: string };
+    assert.ok(json503.error?.toLowerCase().includes('not configured'));
+  } finally {
+    await unconfSrv.close();
+  }
 
+  // 2. Configured app: test 401, 403 CORS, 403 IDOR, Flux-1-Schnell binary proxy, SDXL fallback, and 429 rate limit
+  let virtualNow = 1_700_000_000_000;
+  const limiter = new SlidingWindowRateLimiter();
+  const cfCalls: Array<{ url: string; authHeader: string; body: Record<string, unknown> }> = [];
+  let mode: 'binary-primary' | 'fallback-sdxl' = 'binary-primary';
 
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const headers = new Headers(init?.headers);
+    const authHeader = headers.get('Authorization') || '';
+    const parsedBody = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    cfCalls.push({ url, authHeader, body: parsedBody });
+
+    if (mode === 'fallback-sdxl' && url.includes('flux-1-schnell')) {
+      return new Response(
+        JSON.stringify({ success: false, errors: [{ message: 'Flux temporarily unavailable' }] }),
+        { status: 502, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    return new Response(samplePngBytes, {
+      status: 200,
+      headers: { 'Content-Type': 'image/png' },
+    });
+  };
+
+  const app = createSoulEngineApp({
+    rateLimiter: limiter,
+    rateLimitNow: () => virtualNow,
+    verifyJwt: async (jwt: string) =>
+      jwt === 'valid-img-jwt' ? { userId: 'img-user-1', email: 'img@example.com' } : null,
+    verifySoulOwnership: async (userId, soulId) => userId === 'img-user-1' && soulId === 'soul-img-1',
+    fetchFn: mockFetch,
+    cloudflareConfig: {
+      accountId: 'cf-account-test-1234',
+      apiToken: 'cf-secret-token-should-never-leak',
+    },
+  });
+
+  const { baseUrl, close } = await startEphemeralServer(app);
+  try {
+    // Missing JWT -> 401
+    const unauthRes = await fetch(`${baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt: 'A quiet portrait' }),
+    });
+    assert.equal(unauthRes.status, 401);
+
+    // Disallowed CORS origin -> 403
+    const corsBlockRes = await fetch(`${baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'https://evil-attacker.example',
+        Authorization: 'Bearer valid-img-jwt',
+      },
+      body: JSON.stringify({ prompt: 'A quiet portrait' }),
+    });
+    assert.equal(corsBlockRes.status, 403);
+
+    // Cross-user Soul IDOR -> 403
+    const idorRes = await fetch(`${baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-img-jwt',
+      },
+      body: JSON.stringify({ prompt: 'A quiet portrait', soulId: 'soul-other-user' }),
+    });
+    assert.equal(idorRes.status, 403);
+
+    const lockedAnchorConfig = {
+      anchors: {
+        front: 'https://cdn.example.com/anchors/front.webp',
+        left: 'https://cdn.example.com/anchors/left.webp',
+        right: 'https://cdn.example.com/anchors/right.webp',
+        back: 'https://cdn.example.com/anchors/back.webp',
+      },
+      visualAnchorSpec:
+        'Oval face, warm olive undertone, amber almond eyes, dark arched brows, wavy shoulder-length espresso hair parted off-center, charcoal ribbed knit sweater.',
+      visualSeed: 424242,
+      anchorLocked: true,
+    };
+
+    // Valid binary response from Flux-1-Schnell automatically prepends visualAnchorSpec and passes visualSeed
+    const okRes = await fetch(`${baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'http://localhost:3000',
+        Authorization: 'Bearer valid-img-jwt',
+      },
+      body: JSON.stringify({
+        prompt: 'Warm golden hour studio cafe window lighting',
+        steps: 4,
+        soulId: 'soul-img-1',
+        anchorConfig: lockedAnchorConfig,
+      }),
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.headers.get('Access-Control-Allow-Origin'), 'http://localhost:3000');
+    const okJson = (await okRes.json()) as {
+      imageBase64?: string;
+      mimeType?: string;
+      modelUsed?: string;
+      visualSeed?: number;
+      appliedAnchorSpec?: string;
+    };
+    assert.equal(okJson.mimeType, 'image/png');
+    assert.equal(okJson.imageBase64, expectedBase64);
+    assert.equal(okJson.modelUsed, '@cf/black-forest-labs/flux-1-schnell');
+    assert.equal(okJson.visualSeed, 424242);
+    assert.equal(okJson.appliedAnchorSpec, lockedAnchorConfig.visualAnchorSpec);
+    assert.equal(cfCalls.length, 1);
+    assert.equal(
+      cfCalls[0].url,
+      'https://api.cloudflare.com/client/v4/accounts/cf-account-test-1234/ai/run/@cf/black-forest-labs/flux-1-schnell'
+    );
+    assert.equal(cfCalls[0].authHeader, 'Bearer cf-secret-token-should-never-leak');
+    assert.equal(cfCalls[0].body.steps, 4);
+    assert.equal(cfCalls[0].body.seed, 424242);
+    assert.ok(
+      String(cfCalls[0].body.prompt).includes(lockedAnchorConfig.visualAnchorSpec),
+      'Expected locked visualAnchorSpec to be prepended to scene prompt'
+    );
+    assert.ok(
+      String(cfCalls[0].body.prompt).includes('Warm golden hour studio cafe window lighting'),
+      'Expected scene prompt to follow visualAnchorSpec'
+    );
+
+    // Primary Flux failure triggers SDXL fallback cleanly
+    cfCalls.length = 0;
+    mode = 'fallback-sdxl';
+    const fallbackRes = await fetch(`${baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-img-jwt',
+      },
+      body: JSON.stringify({
+        prompt: 'Soft editorial studio portrait',
+        steps: 4,
+        anchorConfig: lockedAnchorConfig,
+      }),
+    });
+    assert.equal(fallbackRes.status, 200);
+    const fallbackJson = (await fallbackRes.json()) as {
+      imageBase64?: string;
+      mimeType?: string;
+      modelUsed?: string;
+    };
+    assert.equal(fallbackJson.imageBase64, expectedBase64);
+    assert.equal(fallbackJson.mimeType, 'image/png');
+    assert.equal(fallbackJson.modelUsed, '@cf/stabilityai/stable-diffusion-xl-base-1.0');
+    assert.equal(cfCalls.length, 2);
+    assert.ok(cfCalls[1].url.endsWith('/ai/run/@cf/stabilityai/stable-diffusion-xl-base-1.0'));
+    assert.equal(cfCalls[1].body.seed, 424242);
+
+    // Rate limit enforcement: saturate the 60/min 'ai:user:img-user-1' bucket -> 429 + Retry-After
+    mode = 'binary-primary';
+    let hit429 = false;
+    for (let i = 0; i < 65; i += 1) {
+      const rlRes = await fetch(`${baseUrl}/api/ai/image`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer valid-img-jwt',
+        },
+        body: JSON.stringify({
+          prompt: `Rate test ${i}`,
+          anchorConfig: lockedAnchorConfig,
+        }),
+      });
+      if (rlRes.status === 429) {
+        hit429 = true;
+        assert.ok(Number(rlRes.headers.get('Retry-After')) >= 1);
+        break;
+      }
+    }
+    assert.equal(hit429, true, 'Expected POST /api/ai/image to enforce sliding-window rate limits');
+
+    // Advancing clock beyond 60s window restores access
+    virtualNow += 61_000;
+    const restoredRes = await fetch(`${baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-img-jwt',
+      },
+      body: JSON.stringify({
+        prompt: 'Fresh window portrait',
+        anchorConfig: lockedAnchorConfig,
+      }),
+    });
+    assert.equal(restoredRes.status, 200);
+  } finally {
+    await close();
+  }
+});
+
+test('POST /api/ai/image rejects unlocked/incomplete visual anchors with 400 and supports profile_and_anchors + /api/ai/anchors/analyze', async () => {
+  const samplePngBytes = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489',
+    'hex'
+  );
+  const sampleBase64 = samplePngBytes.toString('base64');
+  const sampleDataUrl = `data:image/png;base64,${sampleBase64}`;
+
+  const cfRequests: Array<{ url: string; body: Record<string, unknown> }> = [];
+  const geminiCalls: Array<{ model: string; partsCount: number }> = [];
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    cfRequests.push({ url, body });
+    return new Response(samplePngBytes, {
+      status: 200,
+      headers: { 'Content-Type': 'image/png' },
+    });
+  };
+
+  const mockAiClient = {
+    models: {
+      generateContent: async (req: { model: string; contents: Array<{ parts: unknown[] }> }) => {
+        const partsCount = Array.isArray(req.contents?.[0]?.parts)
+          ? req.contents[0].parts.length
+          : 0;
+        geminiCalls.push({ model: req.model, partsCount });
+        return {
+          text: 'Heart-shaped face, warm ivory undertone, hazel-green almond eyes, neat arched dark brown brows, straight nose, medium rose lips, wavy chestnut bob parted left, slender shoulders in charcoal knit.',
+        };
+      },
+    },
+  };
+
+  const app = createSoulEngineApp({
+    verifyJwt: async (jwt: string) =>
+      jwt === 'anchor-jwt' ? { userId: 'anchor-user', email: 'anchor@example.com' } : null,
+    verifySoulOwnership: async (userId, soulId) =>
+      userId === 'anchor-user' && soulId === 'soul-anchor-1',
+    fetchFn: mockFetch,
+    aiClient: mockAiClient as unknown as NonNullable<Parameters<typeof createSoulEngineApp>[0]>['aiClient'],
+    cloudflareConfig: {
+      accountId: 'cf-anchor-acct-9999',
+      apiToken: 'cf-anchor-secret-token',
+    },
+  });
+
+  const { baseUrl, close } = await startEphemeralServer(app);
+  try {
+    // 1a. Missing 'back' anchor -> 400 rejection without calling Cloudflare
+    const missingOneRes = await fetch(`${baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer anchor-jwt',
+      },
+      body: JSON.stringify({
+        mode: 'scene',
+        soulId: 'soul-anchor-1',
+        prompt: 'Sitting on a rainy balcony',
+        anchorConfig: {
+          anchors: {
+            front: 'https://cdn.example.com/f.webp',
+            left: 'https://cdn.example.com/l.webp',
+            right: 'https://cdn.example.com/r.webp',
+          },
+          visualAnchorSpec: 'Hazel eyes, chestnut bob',
+          anchorLocked: true,
+        },
+      }),
+    });
+    assert.equal(missingOneRes.status, 400);
+    const missingJson = (await missingOneRes.json()) as { error?: string };
+    assert.equal(
+      missingJson.error,
+      'Complete all 4 torso-up visual anchors before generating Soul images.'
+    );
+    assert.equal(cfRequests.length, 0);
+
+    // 1b. All 4 anchors present but anchorLocked=false -> 400 rejection
+    const unlockedRes = await fetch(`${baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer anchor-jwt',
+      },
+      body: JSON.stringify({
+        soulId: 'soul-anchor-1',
+        prompt: 'Walking at dusk',
+        anchorConfig: {
+          anchors: {
+            front: 'https://cdn.example.com/f.webp',
+            left: 'https://cdn.example.com/l.webp',
+            right: 'https://cdn.example.com/r.webp',
+            back: 'https://cdn.example.com/b.webp',
+          },
+          visualAnchorSpec: 'Hazel eyes, chestnut bob',
+          anchorLocked: false,
+        },
+      }),
+    });
+    assert.equal(unlockedRes.status, 400);
+    assert.equal(cfRequests.length, 0);
+
+    // 2. Flow A: mode='profile_and_anchors' creates profile + Gemini Vision spec + 4 torso-up views with shared seed
+    const flowARes = await fetch(`${baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer anchor-jwt',
+      },
+      body: JSON.stringify({
+        mode: 'profile_and_anchors',
+        soulId: 'soul-anchor-1',
+        soulName: 'Maren',
+        appearance: 'Chestnut bob, hazel eyes, charcoal knit',
+        traits: ['Observant', 'Warm'],
+      }),
+    });
+    assert.equal(flowARes.status, 200);
+    const flowAJson = (await flowARes.json()) as {
+      mode?: string;
+      profile?: { imageBase64?: string };
+      anchors?: Record<'front' | 'left' | 'right' | 'back', { imageBase64?: string }>;
+      visualAnchorSpec?: string;
+      externalTurnaroundPrompt?: string;
+      visualSeed?: number;
+    };
+    assert.equal(flowAJson.mode, 'profile_and_anchors');
+    assert.equal(flowAJson.profile?.imageBase64, sampleBase64);
+    assert.equal(flowAJson.anchors?.front?.imageBase64, sampleBase64);
+    assert.equal(flowAJson.anchors?.left?.imageBase64, sampleBase64);
+    assert.equal(flowAJson.anchors?.right?.imageBase64, sampleBase64);
+    assert.equal(flowAJson.anchors?.back?.imageBase64, sampleBase64);
+    assert.ok(flowAJson.visualAnchorSpec?.includes('Heart-shaped face'));
+    assert.ok(flowAJson.externalTurnaroundPrompt?.includes('2x2 grid'));
+    assert.equal(typeof flowAJson.visualSeed, 'number');
+    assert.ok((flowAJson.visualSeed ?? 0) > 0);
+
+    // Gemini 2.5 Flash analyzed the generated profile image once
+    assert.equal(geminiCalls.length, 1);
+    assert.equal(geminiCalls[0].model, 'gemini-2.5-flash');
+
+    // 1 profile generation + 4 torso-up anchor generations = 5 Cloudflare calls, ALL sharing identical deterministic seed
+    assert.equal(cfRequests.length, 5);
+    const seeds = new Set(cfRequests.map((c) => c.body.seed));
+    assert.equal(seeds.size, 1);
+    assert.equal(seeds.has(flowAJson.visualSeed), true);
+
+    const anchorPrompts = cfRequests.slice(1).map((c) => String(c.body.prompt));
+    assert.ok(anchorPrompts.every((p) => p.includes('torso-up')));
+    assert.ok(anchorPrompts.some((p) => p.includes('front-facing')));
+    assert.ok(anchorPrompts.some((p) => p.includes('left side profile')));
+    assert.ok(anchorPrompts.some((p) => p.includes('right side profile')));
+    assert.ok(anchorPrompts.some((p) => p.includes('back-of-head')));
+
+    // 3. POST /api/ai/anchors/analyze enforces auth (401), IDOR (403), and analyzes 4 anchor views
+    const unauthAnalyze = await fetch(`${baseUrl}/api/ai/anchors/analyze`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ anchors: { front: sampleDataUrl } }),
+    });
+    assert.equal(unauthAnalyze.status, 401);
+
+    const idorAnalyze = await fetch(`${baseUrl}/api/ai/anchors/analyze`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer anchor-jwt',
+      },
+      body: JSON.stringify({
+        soulId: 'wrong-soul',
+        anchors: { front: sampleDataUrl },
+      }),
+    });
+    assert.equal(idorAnalyze.status, 403);
+
+    const analyzeRes = await fetch(`${baseUrl}/api/ai/anchors/analyze`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer anchor-jwt',
+      },
+      body: JSON.stringify({
+        soulId: 'soul-anchor-1',
+        soulName: 'Maren',
+        anchors: {
+          front: sampleDataUrl,
+          left: sampleDataUrl,
+          right: sampleDataUrl,
+          back: sampleDataUrl,
+        },
+      }),
+    });
+    assert.equal(analyzeRes.status, 200);
+    const analyzeJson = (await analyzeRes.json()) as {
+      visualAnchorSpec?: string;
+      externalTurnaroundPrompt?: string;
+      analyzedAngles?: string[];
+    };
+    assert.deepEqual(analyzeJson.analyzedAngles, ['front', 'left', 'right', 'back']);
+    assert.ok(analyzeJson.visualAnchorSpec?.includes('Heart-shaped face'));
+    assert.ok(analyzeJson.externalTurnaroundPrompt?.includes('Bottom-Right Panel'));
+
+    // 4. Flow B: complete_anchors generates requested missing torso-up views cleanly
+    cfRequests.length = 0;
+    const completeRes = await fetch(`${baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer anchor-jwt',
+      },
+      body: JSON.stringify({
+        mode: 'complete_anchors',
+        soulId: 'soul-anchor-1',
+        visualAnchorSpec: analyzeJson.visualAnchorSpec,
+        visualSeed: flowAJson.visualSeed,
+        angles: ['left', 'right', 'back'],
+      }),
+    });
+    assert.equal(completeRes.status, 200);
+    const completeJson = (await completeRes.json()) as {
+      anchors?: Record<string, { imageBase64?: string }>;
+      visualSeed?: number;
+    };
+    assert.equal(completeJson.visualSeed, flowAJson.visualSeed);
+    assert.deepEqual(Object.keys(completeJson.anchors || {}).sort(), ['back', 'left', 'right']);
+    assert.equal(cfRequests.length, 3);
+    assert.ok(cfRequests.every((r) => r.body.seed === flowAJson.visualSeed));
+  } finally {
+    await close();
+  }
+});
+
+test('Visual anchor quadrant splitter & Character Card V2 import/export preserve locked 4-angle identity cleanly', async () => {
+  const { compute2x2QuadrantRects } = await import('./assetUpload');
+  const { parseImportedCard } = await import('./cardFormat');
+
+  const rects = compute2x2QuadrantRects(1000, 1000);
+  assert.deepEqual(rects, [
+    { angle: 'front', sx: 0, sy: 0, sw: 500, sh: 500 },
+    { angle: 'left', sx: 500, sy: 0, sw: 500, sh: 500 },
+    { angle: 'right', sx: 0, sy: 500, sw: 500, sh: 500 },
+    { angle: 'back', sx: 500, sy: 500, sw: 500, sh: 500 },
+  ]);
+
+  const importedComplete = parseImportedCard(
+    JSON.stringify({
+      data: {
+        name: 'Locked Soul',
+        soul_engine_ext: {
+          avatarConfig: {
+            hairColor: '#221815',
+            skinTone: '#D8AD90',
+            eyeColor: '#5B3E28',
+            outfit: 'knit',
+            accessory: 'none',
+            room: 'studio',
+            expression: 'neutral',
+            anchors: {
+              front: 'https://cdn.example.com/f.webp',
+              left: 'https://cdn.example.com/l.webp',
+              right: 'https://cdn.example.com/r.webp',
+              back: 'https://cdn.example.com/b.webp',
+            },
+            visualAnchorSpec: 'Oval face, amber eyes, espresso hair',
+            visualSeed: 98765,
+            anchorLocked: true,
+          },
+        },
+      },
+    })
+  );
+  assert.equal(importedComplete.soul.avatarConfig.anchorLocked, true);
+  assert.equal(importedComplete.soul.avatarConfig.visualSeed, 98765);
+  assert.equal(
+    importedComplete.soul.avatarConfig.anchors?.back,
+    'https://cdn.example.com/b.webp'
+  );
+
+  // Tampered/incomplete card with anchorLocked=true must auto-unlock
+  const importedPartial = parseImportedCard(
+    JSON.stringify({
+      data: {
+        name: 'Partial Soul',
+        soul_engine_ext: {
+          avatarConfig: {
+            anchors: { front: 'https://cdn.example.com/f.webp' },
+            visualAnchorSpec: 'Oval face',
+            anchorLocked: true,
+          },
+        },
+      },
+    })
+  );
+  assert.notEqual(importedPartial.soul.avatarConfig.anchorLocked, true);
+});
+
+test('POST /api/ai/image with useFrontAnchorImg2Img prioritizes SDXL, passes Front anchor bytes + seed + visualAnchorSpec, and sets img2imgUsed', async () => {
+  const samplePngBytes = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489',
+    'hex'
+  );
+  const frontDataUrl = `data:image/png;base64,${samplePngBytes.toString('base64')}`;
+  const cfCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    cfCalls.push({ url, body });
+    return new Response(samplePngBytes, {
+      status: 200,
+      headers: { 'Content-Type': 'image/png' },
+    });
+  };
+
+  const app = createSoulEngineApp({
+    verifyJwt: async (jwt: string) =>
+      jwt === 'img2img-jwt' ? { userId: 'img2img-user', email: 'img2img@example.com' } : null,
+    verifySoulOwnership: async (userId, soulId) =>
+      userId === 'img2img-user' && soulId === 'soul-img2img-1',
+    fetchFn: mockFetch,
+    cloudflareConfig: {
+      accountId: 'cf-img2img-acct',
+      apiToken: 'cf-img2img-token',
+    },
+  });
+
+  const { baseUrl, close } = await startEphemeralServer(app);
+  try {
+    const res = await fetch(`${baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer img2img-jwt',
+      },
+      body: JSON.stringify({
+        mode: 'scene',
+        soulId: 'soul-img2img-1',
+        prompt: 'Coffee shop window seat in warm morning rain',
+        useFrontAnchorImg2Img: true,
+        anchorConfig: {
+          anchors: {
+            front: frontDataUrl,
+            left: frontDataUrl,
+            right: frontDataUrl,
+            back: frontDataUrl,
+          },
+          visualAnchorSpec: 'Oval face, amber eyes, messy espresso bob, silver ear cuff',
+          visualSeed: 424242,
+          anchorLocked: true,
+        },
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as {
+      modelUsed?: string;
+      visualSeed?: number;
+      appliedAnchorSpec?: string;
+      img2imgUsed?: boolean;
+    };
+    assert.equal(json.modelUsed, '@cf/stabilityai/stable-diffusion-xl-base-1.0');
+    assert.equal(json.visualSeed, 424242);
+    assert.equal(json.img2imgUsed, true);
+    assert.ok(json.appliedAnchorSpec?.includes('Oval face, amber eyes'));
+
+    assert.equal(cfCalls.length, 1);
+    assert.ok(cfCalls[0].url.includes('stable-diffusion-xl-base-1.0'));
+    assert.equal(cfCalls[0].body.seed, 424242);
+    assert.equal(cfCalls[0].body.strength, 0.65);
+    assert.ok(Array.isArray(cfCalls[0].body.image) && (cfCalls[0].body.image as number[]).length > 0);
+    assert.ok(String(cfCalls[0].body.prompt).includes('Oval face, amber eyes, messy espresso bob'));
+    assert.ok(String(cfCalls[0].body.prompt).includes('Coffee shop window seat in warm morning rain'));
+  } finally {
+    await close();
+  }
+});
+
+test('Turnaround 2x2 quadrant swap helper preserves bijective 4-angle mapping', async () => {
+  const {
+    createDefaultTurnaroundAssignments,
+    swapTurnaroundQuadrantAngle,
+    resolveAnchorsFromTurnaroundMap,
+  } = await import('./visualAnchor');
+
+  const initial = createDefaultTurnaroundAssignments();
+  assert.deepEqual(initial, {
+    tl: 'front',
+    tr: 'left',
+    bl: 'right',
+    br: 'back',
+  });
+
+  // Reassign tr (currently 'left') to 'right' -> swaps with bl so all 4 remain distinct
+  const swapped = swapTurnaroundQuadrantAngle(initial, 'tr', 'right');
+  assert.deepEqual(swapped, {
+    tl: 'front',
+    tr: 'right',
+    bl: 'left',
+    br: 'back',
+  });
+
+  const resolved = resolveAnchorsFromTurnaroundMap(
+    {
+      tl: 'https://cdn.example.com/tl.webp',
+      tr: 'https://cdn.example.com/tr.webp',
+      bl: 'https://cdn.example.com/bl.webp',
+      br: 'https://cdn.example.com/br.webp',
+    },
+    swapped
+  );
+  assert.deepEqual(resolved, {
+    front: 'https://cdn.example.com/tl.webp',
+    right: 'https://cdn.example.com/tr.webp',
+    left: 'https://cdn.example.com/bl.webp',
+    back: 'https://cdn.example.com/br.webp',
+  });
+});

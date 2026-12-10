@@ -21,6 +21,7 @@ import { normalizeCoreVoice } from '../constants/geminiVoices';
 import { normalizeTtsModel } from '../constants/modelRegistry';
 import { getSafeLocalStorage } from './safeStorage';
 import { normalizeVoiceNoteFrequency } from './voiceNoteTriggers';
+import { extractVisualAnchorFields } from './visualAnchor';
 import {
   extractSoulBundleFromState,
   getSoulCacheScope,
@@ -279,6 +280,7 @@ function migrateSoul(raw: unknown, now: number): Soul | null {
           : {}),
         ...(eyeY !== undefined ? { eyeY } : {}),
         ...(mouthY !== undefined ? { mouthY } : {}),
+        ...extractVisualAnchorFields(rawCfg),
       };
     })(),
     proactive: (() => {
