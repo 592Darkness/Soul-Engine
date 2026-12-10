@@ -236,6 +236,16 @@ const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '20mb' }));
 
+export function createSoulEngineApp(_options?: {
+  verifyJwt?: (jwt: string) => Promise<{ userId: string; email: string } | null>;
+  verifySoulOwnership?: (userId: string, soulId: string) => Promise<boolean>;
+  rateLimiter?: unknown;
+  rateLimitNow?: () => number;
+}) {
+  return app;
+}
+
+
 const STREAM_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 
 function extractHttpStatus(err: unknown): number {

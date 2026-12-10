@@ -44,12 +44,12 @@ function startEphemeralServer(app: ReturnType<typeof createSoulEngineApp>) {
 
 test('Security: Public endpoints are accessible without JWT, while private endpoints require verified JWT (401)', async () => {
   const app = createSoulEngineApp({
-    verifyJwt: async (jwt) => {
+    verifyJwt: async (jwt: string) => {
       if (jwt === 'valid-user-a-jwt') return { userId: 'user-a', email: 'a@example.com' };
       if (jwt === 'valid-user-b-jwt') return { userId: 'user-b', email: 'b@example.com' };
       return null;
     },
-    verifySoulOwnership: async (userId, soulId) => {
+    verifySoulOwnership: async (userId: string, soulId: string) => {
       if (userId === 'user-a' && soulId === 'soul-owned-by-a') return true;
       if (userId === 'user-b' && soulId === 'soul-owned-by-b') return true;
       return false;
@@ -121,12 +121,12 @@ test('Security: Public endpoints are accessible without JWT, while private endpo
 
 test('Security: IDOR prevention enforces composite (user_id, soul_id) ownership checks (403 on mismatch)', async () => {
   const app = createSoulEngineApp({
-    verifyJwt: async (jwt) => {
+    verifyJwt: async (jwt: string) => {
       if (jwt === 'jwt-user-attacker') return { userId: 'user-attacker', email: 'attacker@example.com' };
       if (jwt === 'jwt-user-victim') return { userId: 'user-victim', email: 'victim@example.com' };
       return null;
     },
-    verifySoulOwnership: async (userId, soulId) => {
+    verifySoulOwnership: async (userId: string, soulId: string) => {
       // Victim owns soul-victim-1; Attacker owns soul-attacker-1
       if (userId === 'user-victim' && soulId === 'soul-victim-1') return true;
       if (userId === 'user-attacker' && soulId === 'soul-attacker-1') return true;
@@ -193,7 +193,7 @@ test('Security: Per-user sliding-window rate limiting enforces quotas and return
   const app = createSoulEngineApp({
     rateLimiter: limiter,
     rateLimitNow: () => virtualNow,
-    verifyJwt: async (jwt) => {
+    verifyJwt: async (jwt: string) => {
       if (jwt === 'jwt-rate-user') return { userId: 'rate-user', email: 'user@example.com' };
       return null;
     },
