@@ -868,6 +868,77 @@ export function buildSoulSystemInstruction(params: {
   return lines.join('\n').replace(/\{\{user\}\}/gi, userName).replace(/\{\{char\}\}/gi, soul.name);
 }
 
+export function normalizeConversationContents(
+  turns: Array<{
+    role: 'user' | 'model';
+    parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
+  }>
+): Array<{
+  role: 'user' | 'model';
+  parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
+}> {
+  const normalized: Array<{
+    role: 'user' | 'model';
+    parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
+  }> = [];
+
+  for (const turn of turns) {
+    if (!turn || !Array.isArray(turn.parts)) continue;
+    const validParts = turn.parts
+      .map((p) => {
+        const cleanText =
+          typeof p.text === 'string'
+            ? p.text.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim()
+            : '';
+        if (cleanText) {
+          return { ...p, text: cleanText };
+        }
+        if (
+          p.inlineData &&
+          typeof p.inlineData.data === 'string' &&
+          p.inlineData.data.length > 0
+        ) {
+          return p;
+        }
+        return null;
+      })
+      .filter(Boolean) as Array<{
+        text?: string;
+        inlineData?: { mimeType: string; data: string };
+      }>;
+
+    if (validParts.length === 0) continue;
+
+    const role: 'user' | 'model' = turn.role === 'model' ? 'model' : 'user';
+    const last = normalized[normalized.length - 1];
+    if (last && last.role === role) {
+      last.parts.push(...validParts);
+    } else {
+      normalized.push({ role, parts: validParts });
+    }
+  }
+
+  const finalTurns: Array<{
+    role: 'user' | 'model';
+    parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
+  }> = [];
+
+  for (const turn of normalized) {
+    const last = finalTurns[finalTurns.length - 1];
+    if (last && last.role === turn.role) {
+      last.parts.push(...turn.parts);
+    } else {
+      finalTurns.push(turn);
+    }
+  }
+
+  if (finalTurns.length > 0 && finalTurns[0].role === 'model') {
+    finalTurns.unshift({ role: 'user', parts: [{ text: 'Hey' }] });
+  }
+
+  return finalTurns;
+}
+
 /**
  * Formats chat history into alternating Gemini turns, preserving multimodal image parts if present.
  */
@@ -882,14 +953,16 @@ export function buildGeminiContents(
   parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
 }> {
   const sliced = messages.slice(-Math.max(2, windowSize));
-  const turns: Array<{
+  const rawTurns: Array<{
     role: 'user' | 'model';
     parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
   }> = [];
 
   for (const msg of sliced) {
     if (msg.isOOC) continue;
-    const text = getActiveMessageText(msg).trim();
+    let text = getActiveMessageText(msg).trim();
+    text = text.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim();
+
     const hasInlineImg = Boolean(msg.imageUrl && msg.imageUrl.startsWith('data:'));
     if (!text && !hasInlineImg) continue;
 
@@ -917,19 +990,12 @@ export function buildGeminiContents(
       parts.push({ text: formattedText });
     }
 
-    const prev = turns[turns.length - 1];
-    if (prev && prev.role === geminiRole) {
-      prev.parts.push(...parts);
-    } else {
-      turns.push({ role: geminiRole, parts });
+    if (parts.length > 0) {
+      rawTurns.push({ role: geminiRole, parts });
     }
   }
 
-  if (turns.length > 0 && turns[0].role === 'model') {
-    turns.unshift({ role: 'user', parts: [{ text: 'Hey' }] });
-  }
-
-  return turns;
+  return normalizeConversationContents(rawTurns);
 }
 
 export function estimateContextTokens(text: string): number {

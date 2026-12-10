@@ -15,6 +15,7 @@ import {
   isCalendarEventExpired,
   isWithinQuietHours,
   matchJournalEntries,
+  normalizeConversationContents,
   retrieveRelevantMemories,
 } from './memoryEngine';
 import {
@@ -606,3 +607,21 @@ test('computeMinutesSinceLastUserMessage and buildSoulSystemInstruction inject p
   assert.equal(isWithinQuietHours('23:00', '07:00', new Date('2026-12-09T03:30:00.000Z'), 'America/Guyana'), true); // 23:30 in Guyana
   assert.equal(isWithinQuietHours('23:00', '07:00', new Date('2026-12-09T16:30:00.000Z'), 'America/Guyana'), false); // 12:30 PM in Guyana
 });
+
+test('normalizeConversationContents strips empty parts, drops empty turns, and merges consecutive same-role turns', () => {
+  const normalized = normalizeConversationContents([
+    { role: 'user', parts: [{ text: '' }, { text: '   ' }] },
+    { role: 'model', parts: [{ text: '[VOICE_NOTE]' }] },
+    { role: 'user', parts: [{ text: 'Hello' }] },
+    { role: 'user', parts: [{ text: 'How are you?' }] },
+    { role: 'model', parts: [{ text: 'I am doing great' }] },
+  ]);
+
+  assert.equal(normalized.length, 2);
+  assert.equal(normalized[0].role, 'user');
+  assert.equal(normalized[0].parts[0].text, 'Hello');
+  assert.equal(normalized[0].parts[1].text, 'How are you?'); // merged consecutive user turns
+  assert.equal(normalized[1].role, 'model');
+  assert.equal(normalized[1].parts[0].text, 'I am doing great');
+});
+
