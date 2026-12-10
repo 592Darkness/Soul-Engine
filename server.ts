@@ -111,6 +111,31 @@ import type {
   Soul,
   SoulVisualAnchors,
 } from './src/types/soul.ts';
+import {
+  generateGeminiWithFallback,
+  GEMINI_FALLBACK_CANDIDATES,
+  getCachedWorkingGeminiModel,
+  setCachedWorkingGeminiModel,
+  clearCachedWorkingGeminiModelForTests,
+  isRetryableGeminiFallbackError,
+  buildGeminiCandidateChain,
+  GeminiFallbackAllFailedError,
+  type GeminiFallbackOptions,
+  type GeminiFallbackPayload,
+} from './src/utils/geminiFallback.ts';
+
+export {
+  generateGeminiWithFallback,
+  GEMINI_FALLBACK_CANDIDATES,
+  getCachedWorkingGeminiModel,
+  setCachedWorkingGeminiModel,
+  clearCachedWorkingGeminiModelForTests,
+  isRetryableGeminiFallbackError,
+  buildGeminiCandidateChain,
+  GeminiFallbackAllFailedError,
+  type GeminiFallbackOptions,
+  type GeminiFallbackPayload,
+};
 
 dotenv.config();
 
@@ -182,6 +207,7 @@ function buildTtsStylePrompt(params: {
 
 const ai = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
   httpOptions: {
     headers: {
       'User-Agent': 'aistudio-build',
@@ -362,8 +388,6 @@ const ALLOWED_CF_IMAGE_MODELS = new Set<string>([
   CF_FLUX_2_DEV_MODEL,
   CF_FLUX_1_SCHNELL_MODEL,
 ]);
-
-const STREAM_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 
 function extractHttpStatus(err: unknown): number {
   if (!err || typeof err !== 'object') return 0;
@@ -614,7 +638,7 @@ export function createSoulEngineApp(options?: SoulEngineAppOptions) {
   // Public health, TWA asset links, VAPID public key, PWA distribution & APK download
   app.get(['/health', '/api/health', '/healthz'], (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, uptime: Math.round(process.uptime()) });
+    res.status(200).json({ ok: true });
   });
 
   app.get('/.well-known/assetlinks.json', (_req, res) => {
@@ -975,22 +999,28 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
         abortController.signal.aborted ||
         isAuthError(primaryErr) ||
         fullText.length > 0 ||
-        !isStreamModelOrConfigError(primaryErr)
+        (!isStreamModelOrConfigError(primaryErr) && !isRetryableGeminiFallbackError(primaryErr))
       ) {
         throw primaryErr;
       }
     }
 
     if (!fullText.trim() && !clientClosed && !abortController.signal.aborted) {
-      const fallbackResponse = await activeAi.models.generateContent({
-        model: STREAM_FALLBACK_MODEL,
-        contents: normalizedContents,
-        config: {
-          abortSignal: abortController.signal,
-          systemInstruction: systemInstruction || undefined,
-          ...(baseTools.length > 0 ? { tools: baseTools } : {}),
+      const fallbackResponse = await generateGeminiWithFallback(
+        activeAi,
+        {
+          contents: normalizedContents,
+          config: {
+            abortSignal: abortController.signal,
+            systemInstruction: systemInstruction || undefined,
+            ...(baseTools.length > 0 ? { tools: baseTools } : {}),
+          },
         },
-      });
+        {
+          route: '/api/ai/chat',
+          signal: abortController.signal,
+        }
+      );
 
       const responseReason =
         fallbackResponse.candidates?.[0]?.finishReason ||
@@ -1007,7 +1037,7 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
         collectGroundingSources(fallbackResponse.candidates);
       } else {
         sendEvent({
-          error: `Empty response from ${model} (finishReason=${finishReason || 'none'})`,
+          error: `Empty response from ${fallbackResponse.modelUsed || model} (finishReason=${finishReason || 'none'})`,
         });
         if (!res.writableEnded) res.end();
         return;
@@ -1022,8 +1052,10 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
     if (!res.writableEnded) res.end();
   } catch (err) {
     if (!isAbortError(err) && !clientClosed) {
-      const formatted = formatApiError(err);
-      sendEvent({ error: formatted.message });
+      const status = (err as { status?: number }).status || formatApiError(err).status || 502;
+      const message = err instanceof Error ? err.message : formatApiError(err).message || 'Upstream chat error';
+      console.error(`[API Error] /api/ai/chat failed with status ${status}: ${message}`);
+      sendEvent({ error: message });
     }
     if (!res.writableEnded) res.end();
   }
@@ -1078,11 +1110,10 @@ app.post('/api/memory/consolidate', aiRateLimit, async (req, res) => {
       if (!res.writableEnded) ac.abort();
     });
 
-    const response = await withAutoRetry(
-      () =>
-        ai.models.generateContent({
-          model: DEFAULT_CHAT_MODEL,
-          contents: `Analyze this recent WhatsApp-style text thread between ${userName || 'User'} and ${soulName}.
+    const response = await generateGeminiWithFallback(
+      activeAi,
+      {
+        contents: `Analyze this recent WhatsApp-style text thread between ${userName || 'User'} and ${soulName}.
 1. DURABLE EXTRACTION FILTER (Critical): Extract up to 3 genuinely new durable personal facts, preferences, milestones, emotional patterns, or relationship context. Mark conversational updates as tier "medium" and durable facts/events/preferences/milestones as tier "long". Strictly REJECT transient session play-by-play (temporary UI debugging steps, page refreshes, retry/timeout chatter, momentary reaction logs) from being saved as permanent "fact" memories, and avoid duplicating existing memories.
 2. CANONICAL 6-LAYER MIND MAP COMPRESSION: Produce a CUMULATIVE Mind Map delta (mindMapPatch) that deepens ${soulName}'s evolving mental model WITHOUT erasing Core Beliefs, user identity, family, or relationship foundations.
    - Keep at most ${MAX_MIND_MAP_ANCHORS_PER_LAYER} concise canonical anchors per layer, each <= ${MAX_MIND_MAP_WORDS_PER_ANCHOR} words in natural concrete phrasing (never verbose academic essays).
@@ -1103,48 +1134,51 @@ Existing 6-Layer Mind Map:
 
 Recent Transcript:
 ${recentTranscript}`,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            memories: {
-              type: Type.ARRAY,
-              items: {
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              memories: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    summary: { type: Type.STRING },
+                    category: { type: Type.STRING },
+                    tier: { type: Type.STRING, description: 'medium or long' },
+                    importance: { type: Type.INTEGER },
+                  },
+                  required: ['summary', 'category', 'tier', 'importance'],
+                },
+              },
+              cascadedSummary: { type: Type.STRING },
+              learnedContext: { type: Type.STRING },
+              mindMapPatch: {
                 type: Type.OBJECT,
                 properties: {
-                  summary: { type: Type.STRING },
-                  category: { type: Type.STRING },
-                  tier: { type: Type.STRING, description: 'medium or long' },
-                  importance: { type: Type.INTEGER },
+                  coreBeliefs: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  emotionalTrajectory: { type: Type.STRING },
+                  activeGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  resolvedGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  relationshipDynamic: { type: Type.STRING },
+                  openThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  resolvedThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  learnedFacts: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  evolutionSummary: { type: Type.STRING },
                 },
-                required: ['summary', 'category', 'tier', 'importance'],
               },
             },
-            cascadedSummary: { type: Type.STRING },
-            learnedContext: { type: Type.STRING },
-            mindMapPatch: {
-              type: Type.OBJECT,
-              properties: {
-                coreBeliefs: { type: Type.ARRAY, items: { type: Type.STRING } },
-                emotionalTrajectory: { type: Type.STRING },
-                activeGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
-                resolvedGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
-                relationshipDynamic: { type: Type.STRING },
-                openThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
-                resolvedThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
-                learnedFacts: { type: Type.ARRAY, items: { type: Type.STRING } },
-                evolutionSummary: { type: Type.STRING },
-              },
-            },
+            required: ['memories', 'learnedContext', 'mindMapPatch'],
           },
-          required: ['memories', 'learnedContext', 'mindMapPatch'],
         },
       },
-    }),
-    { signal: ac.signal }
-  );
+      {
+        route: '/api/memory/consolidate',
+        signal: ac.signal,
+      }
+    );
 
     const parsed = JSON.parse((response.text || '{}').trim()) as {
       memories?: Array<{
@@ -1215,8 +1249,10 @@ ${recentTranscript}`,
       mindMapPatch: sanitizedPatch,
     });
   } catch (err) {
-    const formatted = formatApiError(err);
-    res.status(formatted.status).json({ error: formatted.message });
+    const status = (err as { status?: number }).status || formatApiError(err).status || 502;
+    const message = err instanceof Error ? err.message : formatApiError(err).message || 'Memory consolidation failed';
+    console.error(`[API Error] /api/memory/consolidate failed with status ${status}: ${message}`);
+    res.status(status).json({ error: message });
   }
 });
 
@@ -1372,77 +1408,79 @@ Instructions:
 5. Set evolutionSummary to a brief 1-sentence log note if any item was added or pruned, else "".`;
 
     const runWithLite = async () => {
-      const response = await withAutoRetry(
-        () =>
-          ai.models.generateContent({
-            model: DEFAULT_CHAT_MODEL,
-            contents: promptText,
-            config: {
-              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-              responseMimeType: 'application/json',
-              responseSchema: {
-                type: Type.OBJECT,
-                properties: {
-                  newMemories: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        summary: { type: Type.STRING },
-                        category: { type: Type.STRING },
-                        tier: { type: Type.STRING },
-                        importance: { type: Type.INTEGER },
-                      },
-                      required: ['summary', 'category', 'tier', 'importance'],
+      const response = await generateGeminiWithFallback(
+        activeAi,
+        {
+          contents: promptText,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                newMemories: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      summary: { type: Type.STRING },
+                      category: { type: Type.STRING },
+                      tier: { type: Type.STRING },
+                      importance: { type: Type.INTEGER },
                     },
+                    required: ['summary', 'category', 'tier', 'importance'],
                   },
-                  newGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  newThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  learnedFacts: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  newCalendarEvents: {
-                    type: Type.ARRAY,
-                    items: {
-                      type: Type.OBJECT,
-                      properties: {
-                        title: { type: Type.STRING },
-                        dateTimeISO: { type: Type.STRING },
-                        endDateTimeISO: { type: Type.STRING },
-                        notes: { type: Type.STRING },
-                      },
-                      required: ['title', 'dateTimeISO'],
-                    },
-                  },
-                  completedGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  resolvedThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  completedEventIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-                  sharedNotesChanged: { type: Type.BOOLEAN },
-                  updatedSharedNotes: { type: Type.STRING },
-                  evolutionSummary: { type: Type.STRING },
                 },
-                required: [
-                  'newMemories',
-                  'newGoals',
-                  'newThreads',
-                  'learnedFacts',
-                  'newCalendarEvents',
-                  'completedGoals',
-                  'resolvedThreads',
-                  'completedEventIds',
-                  'sharedNotesChanged',
-                  'updatedSharedNotes',
-                  'evolutionSummary',
-                ],
+                newGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
+                newThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
+                learnedFacts: { type: Type.ARRAY, items: { type: Type.STRING } },
+                newCalendarEvents: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      title: { type: Type.STRING },
+                      dateTimeISO: { type: Type.STRING },
+                      endDateTimeISO: { type: Type.STRING },
+                      notes: { type: Type.STRING },
+                    },
+                    required: ['title', 'dateTimeISO'],
+                  },
+                },
+                completedGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
+                resolvedThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
+                completedEventIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+                sharedNotesChanged: { type: Type.BOOLEAN },
+                updatedSharedNotes: { type: Type.STRING },
+                evolutionSummary: { type: Type.STRING },
               },
+              required: [
+                'newMemories',
+                'newGoals',
+                'newThreads',
+                'learnedFacts',
+                'newCalendarEvents',
+                'completedGoals',
+                'resolvedThreads',
+                'completedEventIds',
+                'sharedNotesChanged',
+                'updatedSharedNotes',
+                'evolutionSummary',
+              ],
             },
-          }),
-        { signal: ac.signal, maxRetries: 1 }
+          },
+        },
+        {
+          route: '/api/ai/extract',
+          signal: ac.signal,
+        }
       );
       return parseLooseJsonObject(response.text || '{}');
     };
 
     const runWithGemmaFallback = async () => {
-      const response = await ai.models.generateContent({
-        model: 'gemma-4-31b',
+      const response = await activeAi.models.generateContent({
+        model: 'gemma-4-31b-it',
         contents: `${promptText}
 
 Return ONLY valid JSON with keys:
@@ -1467,7 +1505,13 @@ Return ONLY valid JSON with keys:
     try {
       parsed = await runWithLite();
     } catch (liteErr) {
-      if (isRateLimitOrQuotaError(liteErr) && !ac.signal.aborted) {
+      const isQuotaOrRate =
+        isRateLimitOrQuotaError(liteErr) ||
+        (liteErr instanceof GeminiFallbackAllFailedError &&
+          (liteErr.upstreamStatus === 429 ||
+            liteErr.upstreamStatus === 503 ||
+            liteErr.upstreamStatus === 404));
+      if (isQuotaOrRate && !ac.signal.aborted) {
         parsed = await runWithGemmaFallback();
       } else {
         throw liteErr;
@@ -1476,8 +1520,10 @@ Return ONLY valid JSON with keys:
 
     res.json(normalizePostTurnExtractionResult(parsed));
   } catch (err) {
-    const formatted = formatApiError(err);
-    res.status(formatted.status).json({ error: formatted.message });
+    const status = (err as { status?: number }).status || formatApiError(err).status || 502;
+    const message = err instanceof Error ? err.message : formatApiError(err).message || 'Post-turn extraction failed';
+    console.error(`[API Error] /api/ai/extract failed with status ${status}: ${message}`);
+    res.status(status).json({ error: message });
   }
 });
 
@@ -1504,7 +1550,7 @@ app.post('/api/memory/embed', aiRateLimit, async (req, res) => {
       typeof model === 'string' && model.trim() ? model.trim() : 'gemini-embedding-2';
     const result = await withAutoRetry(
       () =>
-        ai.models.embedContent({
+        activeAi.models.embedContent({
           model: embeddingModel,
           contents: cleanTexts,
         }),
@@ -1545,36 +1591,40 @@ app.post('/api/soul/diary', aiRateLimit, async (req, res) => {
     res.on('close', () => {
       if (!res.writableEnded) ac.abort();
     });
-    const response = await withAutoRetry(
-      () =>
-        ai.models.generateContent({
-          model: DEFAULT_CHAT_MODEL,
-          contents: `Write a short, grounded first-person private daily diary entry for ${soulName} reflecting on their day and recent texts with ${userName || 'their friend'}.
+    const response = await generateGeminiWithFallback(
+      activeAi,
+      {
+        contents: `Write a short, grounded first-person private daily diary entry for ${soulName} reflecting on their day and recent texts with ${userName || 'their friend'}.
 Backstory context: ${backstory}
 Emotional state: ${mindMap?.emotionalTrajectory || 'Reflective'} | Active goals: ${(mindMap?.activeGoals || []).join(', ') || 'Stay present'}
 Recent texts:
 ${recentTranscript || 'Quiet day catching up.'}`,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                title: { type: Type.STRING },
-                entry: { type: Type.STRING },
-                mood: { type: Type.STRING },
-              },
-              required: ['title', 'entry', 'mood'],
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              entry: { type: Type.STRING },
+              mood: { type: Type.STRING },
             },
+            required: ['title', 'entry', 'mood'],
           },
-        }),
-      { signal: ac.signal }
+        },
+      },
+      {
+        route: '/api/soul/diary',
+        signal: ac.signal,
+      }
     );
 
     res.json(JSON.parse((response.text || '{}').trim()));
   } catch (err) {
-    const formatted = formatApiError(err);
-    res.status(formatted.status).json({ error: formatted.message });
+    const status = (err as { status?: number }).status || formatApiError(err).status || 502;
+    const message = err instanceof Error ? err.message : formatApiError(err).message || 'Diary generation failed';
+    console.error(`[API Error] /api/soul/diary failed with status ${status}: ${message}`);
+    res.status(status).json({ error: message });
   }
 });
 
@@ -1598,26 +1648,28 @@ app.post('/api/soul/react', aiRateLimit, async (req, res) => {
     res.on('close', () => {
       if (!res.writableEnded) ac.abort();
     });
-    const response = await withAutoRetry(
-      () =>
-        ai.models.generateContent({
-          model: DEFAULT_CHAT_MODEL,
-          contents: `You are ${soulName} (${(traits || []).join(', ')}). A friend just texted you: "${userText}".
+    const response = await generateGeminiWithFallback(
+      activeAi,
+      {
+        contents: `You are ${soulName} (${(traits || []).join(', ')}). A friend just texted you: "${userText}".
 Pick ONE WhatsApp reaction emoji from: ["❤️", "😂", "😮", "🔥", "👍", "🥺", "none"] and one facial expression from: ["neutral", "happy", "curious", "thoughtful", "amused", "caring", "surprised"].`,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                emoji: { type: Type.STRING },
-                expression: { type: Type.STRING },
-              },
-              required: ['emoji', 'expression'],
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              emoji: { type: Type.STRING },
+              expression: { type: Type.STRING },
             },
+            required: ['emoji', 'expression'],
           },
-        }),
-      { signal: ac.signal }
+        },
+      },
+      {
+        route: '/api/soul/react',
+        signal: ac.signal,
+      }
     );
 
     res.json(JSON.parse((response.text || '{}').trim()));
@@ -1668,7 +1720,7 @@ app.post('/api/soul/thought', aiRateLimit, async (req, res) => {
       recentTranscript?: string;
     };
 
-    const targetModel = reqModel && ALLOWED_CHAT_MODELS.has(reqModel) ? reqModel : DEFAULT_CHAT_MODEL;
+    const targetModel = reqModel && ALLOWED_CHAT_MODELS.has(reqModel) ? reqModel : undefined;
 
     const ac = new AbortController();
     res.on('close', () => {
@@ -1676,16 +1728,19 @@ app.post('/api/soul/thought', aiRateLimit, async (req, res) => {
     });
 
     if (mode === 'thought') {
-      const response = await withAutoRetry(
-        () =>
-          ai.models.generateContent({
-            model: targetModel,
-            contents: `Write a quick 1-sentence unspoken inner thought bubble for ${soulName} right now (mood: ${mood}, ${timeSummary || ''}) about ${userName || 'the user'} or their day. Keep it natural and concise. Never output timestamp brackets like [3:24 PM].`,
-            config: {
-              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-            },
-          }),
-        { signal: ac.signal }
+      const response = await generateGeminiWithFallback(
+        activeAi,
+        {
+          contents: `Write a quick 1-sentence unspoken inner thought bubble for ${soulName} right now (mood: ${mood}, ${timeSummary || ''}) about ${userName || 'the user'} or their day. Keep it natural and concise. Never output timestamp brackets like [3:24 PM].`,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          },
+        },
+        {
+          route: '/api/soul/thought',
+          preferredModel: targetModel,
+          signal: ac.signal,
+        }
       );
       res.json({ thought: (response.text || '').trim() });
       return;
@@ -1722,23 +1777,28 @@ app.post('/api/soul/thought', aiRateLimit, async (req, res) => {
       `[RECENT CHAT CONTEXT]\n${recentTranscript || 'No recent messages.'}`,
     ].filter(Boolean);
 
-    const response = await withAutoRetry(
-      () =>
-        ai.models.generateContent({
-          model: targetModel,
-          contents: promptSections.join('\n\n'),
-          config: {
-            systemInstruction: resolvedSystemInstruction,
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-          },
-        }),
-      { signal: ac.signal }
+    const response = await generateGeminiWithFallback(
+      activeAi,
+      {
+        contents: promptSections.join('\n\n'),
+        config: {
+          systemInstruction: resolvedSystemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        },
+      },
+      {
+        route: '/api/soul/thought',
+        preferredModel: targetModel,
+        signal: ac.signal,
+      }
     );
 
     res.json({ message: stripLeadingTimestampBracket((response.text || '').trim()).trim() });
   } catch (err) {
-    const formatted = formatApiError(err);
-    res.status(formatted.status).json({ error: formatted.message });
+    const status = (err as { status?: number }).status || formatApiError(err).status || 502;
+    const message = err instanceof Error ? err.message : formatApiError(err).message || 'Soul thought generation failed';
+    console.error(`[API Error] /api/soul/thought failed with status ${status}: ${message}`);
+    res.status(status).json({ error: message });
   }
 });
 
@@ -1880,12 +1940,6 @@ app.post(['/api/ai/tts', '/api/tts'], aiRateLimit, async (req, res) => {
 });
 
 // 7b. Visual Identity Anchor Extraction (Ordered Vision Fallback Chain) & Anchor-Enforced Image Generation
-const ANCHOR_VISION_MODEL_CHAIN = [
-  'gemini-3.5-flash-lite',
-  'gemini-2.5-flash-lite',
-  'gemini-3.1-flash-lite-preview',
-] as const;
-
 interface ResolvedInlineImage {
   mimeType: string;
   data: string;
@@ -2133,81 +2187,76 @@ async function synthesizeVisualAnchorSpec(params: {
       `Output ONLY the canonical physical specification paragraph.`,
   });
 
-  const orderedModels =
-    params.cachedModel &&
-    (ANCHOR_VISION_MODEL_CHAIN as readonly string[]).includes(params.cachedModel)
-      ? [
-          params.cachedModel,
-          ...ANCHOR_VISION_MODEL_CHAIN.filter((m) => m !== params.cachedModel),
-        ]
-      : [...ANCHOR_VISION_MODEL_CHAIN];
-
-  let lastErr: unknown = null;
-
-  for (const modelName of orderedModels) {
-    try {
-      const result = await params.aiClient.models.generateContent({
-        model: modelName,
+  try {
+    const result = await generateGeminiWithFallback(
+      params.aiClient,
+      {
         contents: [{ role: 'user', parts }],
         config: {
           temperature: 0.2,
         },
-      });
-
-      const specText = extractResponseText(
-        result as {
-          text?: string;
-          candidates?: Array<{
-            content?: { parts?: Array<{ text?: string; thought?: boolean }> };
-          }>;
-        }
-      )
-        .replace(/\s+/g, ' ')
-        .trim();
-
-      if (!specText) {
-        lastErr = new Error(
-          `Gemini Vision model (${modelName}) returned an empty visual anchor specification.`
-        );
-        params.onModelFailure?.(modelName);
-        continue;
+      },
+      {
+        route: '/api/ai/anchors/analyze',
+        preferredModel: params.cachedModel,
+        ignoreCache: params.cachedModel === null,
+        onModelSuccess: params.onModelSuccess,
+        onModelFailure: params.onModelFailure,
       }
+    );
 
-      params.onModelSuccess?.(modelName);
-      return {
-        visualAnchorSpec: specText.slice(0, 1100),
-        modelUsed: modelName,
-      };
-    } catch (err) {
-      if (isFatalAuthError(err)) {
-        throw err;
+    const specText = extractResponseText(
+      result as {
+        text?: string;
+        candidates?: Array<{
+          content?: { parts?: Array<{ text?: string; thought?: boolean }> };
+        }>;
       }
-      params.onModelFailure?.(modelName);
-      lastErr = err;
+    )
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    if (!specText) {
+      throw new AnchorVisionUpstreamError(
+        `Gemini Vision model (${result.modelUsed}) returned an empty visual anchor specification.`,
+        502
+      );
     }
+
+    return {
+      visualAnchorSpec: specText.slice(0, 1100),
+      modelUsed: result.modelUsed,
+    };
+  } catch (err) {
+    if (err instanceof AnchorVisionUpstreamError) {
+      throw err;
+    }
+    if (isFatalAuthError(err)) {
+      throw err;
+    }
+
+    const rawErrMessage =
+      err instanceof Error
+        ? err.message
+        : typeof err === 'string'
+          ? err
+          : String(err || '');
+    const unwrappedRaw = unwrapApiErrorMessage(rawErrMessage).trim();
+    const formattedLast = formatApiError(err, true);
+    const exactDetail =
+      (unwrappedRaw && !unwrappedRaw.startsWith('{')
+        ? sanitizeErrorMessage(unwrappedRaw, '')
+        : '') ||
+      (rawErrMessage.trim() && !rawErrMessage.trim().startsWith('{')
+        ? sanitizeErrorMessage(rawErrMessage.trim(), '')
+        : '');
+    const upstreamMessage =
+      exactDetail ||
+      formattedLast.message ||
+      'All upstream Gemini Vision models failed to analyze visual anchors.';
+
+    throw new AnchorVisionUpstreamError(upstreamMessage, 502);
   }
-
-  const rawErrMessage =
-    lastErr instanceof Error
-      ? lastErr.message
-      : typeof lastErr === 'string'
-        ? lastErr
-        : String(lastErr || '');
-  const unwrappedRaw = unwrapApiErrorMessage(rawErrMessage).trim();
-  const formattedLast = formatApiError(lastErr, true);
-  const exactDetail =
-    (unwrappedRaw && !unwrappedRaw.startsWith('{')
-      ? sanitizeErrorMessage(unwrappedRaw, '')
-      : '') ||
-    (rawErrMessage.trim() && !rawErrMessage.trim().startsWith('{')
-      ? sanitizeErrorMessage(rawErrMessage.trim(), '')
-      : '');
-  const upstreamMessage =
-    exactDetail ||
-    formattedLast.message ||
-    'All upstream Gemini Vision models failed to analyze visual anchors.';
-
-  throw new AnchorVisionUpstreamError(upstreamMessage, 502);
 }
 
 function buildLocalVisualAnchorSpecFromText(params: {
@@ -3518,7 +3567,7 @@ app.post('/api/voice-clone-analyze', aiRateLimit, async (req, res) => {
     });
     const transcriptRes = await withAutoRetry(
       () =>
-        ai.models.generateContent({
+        activeAi.models.generateContent({
           model: 'gemini-3.5-transcribe',
           contents: {
             parts: [
@@ -3530,35 +3579,39 @@ app.post('/api/voice-clone-analyze', aiRateLimit, async (req, res) => {
       { signal: ac.signal }
     );
 
-    const profileRes = await withAutoRetry(
-      () =>
-        ai.models.generateContent({
-          model: DEFAULT_CHAT_MODEL,
-          contents: `Based on this uploaded voice sample transcript ("${(transcriptRes.text || '').trim()}") and user description ("${sampleNotes || 'natural voice sample'}"), recommend the closest base preset voiceName from ${JSON.stringify(Array.from(VALID_VOICES))}, a concise voiceStyle description, and a clonedVoiceProfile timbre/cadence instruction for TTS synthesis.`,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                voiceName: { type: Type.STRING },
-                voiceStyle: { type: Type.STRING },
-                clonedVoiceProfile: { type: Type.STRING },
-                transcript: { type: Type.STRING },
-              },
-              required: ['voiceName', 'voiceStyle', 'clonedVoiceProfile', 'transcript'],
+    const profileRes = await generateGeminiWithFallback(
+      activeAi,
+      {
+        contents: `Based on this uploaded voice sample transcript ("${(transcriptRes.text || '').trim()}") and user description ("${sampleNotes || 'natural voice sample'}"), recommend the closest base preset voiceName from ${JSON.stringify(Array.from(VALID_VOICES))}, a concise voiceStyle description, and a clonedVoiceProfile timbre/cadence instruction for TTS synthesis.`,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              voiceName: { type: Type.STRING },
+              voiceStyle: { type: Type.STRING },
+              clonedVoiceProfile: { type: Type.STRING },
+              transcript: { type: Type.STRING },
             },
+            required: ['voiceName', 'voiceStyle', 'clonedVoiceProfile', 'transcript'],
           },
-        }),
-      { signal: ac.signal }
+        },
+      },
+      {
+        route: '/api/voice-clone-analyze',
+        signal: ac.signal,
+      }
     );
 
     const parsed = JSON.parse((profileRes.text || '{}').trim());
     parsed.voiceName = normalizeCoreVoice(parsed.voiceName);
     res.json(parsed);
   } catch (err) {
-    const formatted = formatApiError(err);
-    res.status(formatted.status).json({ error: formatted.message });
+    const status = (err as { status?: number }).status || formatApiError(err).status || 502;
+    const message = err instanceof Error ? err.message : formatApiError(err).message || 'Voice clone analysis failed';
+    console.error(`[API Error] /api/voice-clone-analyze failed with status ${status}: ${message}`);
+    res.status(status).json({ error: message });
   }
 });
 
@@ -3585,7 +3638,7 @@ app.post('/api/transcribe', aiRateLimit, async (req, res) => {
     });
     const response = await withAutoRetry(
       () =>
-        ai.models.generateContent({
+        activeAi.models.generateContent({
           model: 'gemini-3.5-transcribe',
           contents: {
             parts: [
@@ -3604,15 +3657,17 @@ app.post('/api/transcribe', aiRateLimit, async (req, res) => {
 
     res.json({ text: (response.text || '').trim() });
   } catch (err) {
-    const formatted = formatApiError(err);
-    res.status(formatted.status).json({ error: formatted.message });
+    const status = (err as { status?: number }).status || formatApiError(err).status || 502;
+    const message = err instanceof Error ? err.message : formatApiError(err).message || 'Audio transcription failed';
+    console.error(`[API Error] /api/transcribe failed with status ${status}: ${message}`);
+    res.status(status).json({ error: message });
   }
 });
 
 // 11. Guided Soul Studio Architect
 app.post('/api/soul/assist', aiRateLimit, async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    if (!process.env.GEMINI_API_KEY && !hasInjectedAi) {
       res.status(500).json({
         error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
       });
@@ -3632,17 +3687,19 @@ app.post('/api/soul/assist', aiRateLimit, async (req, res) => {
     });
 
     if (mode === 'proactive') {
-      const response = await withAutoRetry(
-        () =>
-          ai.models.generateContent({
-            model: DEFAULT_CHAT_MODEL,
-            contents: concept || 'Write a warm, grounded WhatsApp check-in text.',
-            config: {
-              systemInstruction: `You are ${soulName || 'a close friend'} sending a spontaneous WhatsApp text to ${userName || 'the user'}. Keep it 1-2 sentences, conversational, and ZERO asterisks or roleplay.`,
-              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-            },
-          }),
-        { signal: ac.signal }
+      const response = await generateGeminiWithFallback(
+        activeAi,
+        {
+          contents: concept || 'Write a warm, grounded WhatsApp check-in text.',
+          config: {
+            systemInstruction: `You are ${soulName || 'a close friend'} sending a spontaneous WhatsApp text to ${userName || 'the user'}. Keep it 1-2 sentences, conversational, and ZERO asterisks or roleplay.`,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          },
+        },
+        {
+          route: '/api/soul/assist',
+          signal: ac.signal,
+        }
       );
       res.json({ message: (response.text || '').trim() });
       return;
@@ -3653,53 +3710,55 @@ app.post('/api/soul/assist', aiRateLimit, async (req, res) => {
       return;
     }
 
-    const response = await withAutoRetry(
-      () =>
-        ai.models.generateContent({
-          model: DEFAULT_CHAT_MODEL,
-          contents: `Design a grounded AI texting companion ("Soul") from this concept: "${concept.trim()}".
+    const response = await generateGeminiWithFallback(
+      activeAi,
+      {
+        contents: `Design a grounded AI texting companion ("Soul") from this concept: "${concept.trim()}".
 IMPORTANT: They text strictly like a real human on WhatsApp/iMessage—NEVER use asterisks (*actions*) or roleplay narration in greeting or exampleMessage.`,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                name: { type: Type.STRING },
-                tagline: { type: Type.STRING },
-                pronouns: { type: Type.STRING },
-                relationship: { type: Type.STRING },
-                category: { type: Type.STRING },
-                appearance: { type: Type.STRING },
-                backstory: { type: Type.STRING },
-                keyMemories: { type: Type.STRING },
-                responseDirective: { type: Type.STRING },
-                exampleMessage: { type: Type.STRING },
-                greeting: { type: Type.STRING },
-                traits: { type: Type.ARRAY, items: { type: Type.STRING } },
-                interests: { type: Type.ARRAY, items: { type: Type.STRING } },
-                voiceStyle: { type: Type.STRING },
-              },
-              required: [
-                'name',
-                'tagline',
-                'pronouns',
-                'relationship',
-                'category',
-                'appearance',
-                'backstory',
-                'keyMemories',
-                'responseDirective',
-                'exampleMessage',
-                'greeting',
-                'traits',
-                'interests',
-                'voiceStyle',
-              ],
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              name: { type: Type.STRING },
+              tagline: { type: Type.STRING },
+              pronouns: { type: Type.STRING },
+              relationship: { type: Type.STRING },
+              category: { type: Type.STRING },
+              appearance: { type: Type.STRING },
+              backstory: { type: Type.STRING },
+              keyMemories: { type: Type.STRING },
+              responseDirective: { type: Type.STRING },
+              exampleMessage: { type: Type.STRING },
+              greeting: { type: Type.STRING },
+              traits: { type: Type.ARRAY, items: { type: Type.STRING } },
+              interests: { type: Type.ARRAY, items: { type: Type.STRING } },
+              voiceStyle: { type: Type.STRING },
             },
+            required: [
+              'name',
+              'tagline',
+              'pronouns',
+              'relationship',
+              'category',
+              'appearance',
+              'backstory',
+              'keyMemories',
+              'responseDirective',
+              'exampleMessage',
+              'greeting',
+              'traits',
+              'interests',
+              'voiceStyle',
+            ],
           },
-        }),
-      { signal: ac.signal }
+        },
+      },
+      {
+        route: '/api/soul/assist',
+        signal: ac.signal,
+      }
     );
 
     const parsed = parseStructuredJsonObject(response);
@@ -3711,8 +3770,10 @@ IMPORTANT: They text strictly like a real human on WhatsApp/iMessage—NEVER use
     }
     res.json(parsed);
   } catch (err) {
-    const formatted = formatApiError(err);
-    res.status(formatted.status).json({ error: formatted.message });
+    const status = (err as { status?: number }).status || formatApiError(err).status || 502;
+    const message = err instanceof Error ? err.message : formatApiError(err).message || 'Soul assist failed';
+    console.error(`[API Error] /api/soul/assist failed with status ${status}: ${message}`);
+    res.status(status).json({ error: message });
   }
 });
 
@@ -3910,26 +3971,14 @@ function parseStructuredJsonObject(response: {
 
 async function generateStructuredSoulWithRetry(
   contents: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  route = '/api/soul/forge',
+  aiClient: { models: GoogleGenAI['models'] } = ai
 ): Promise<Record<string, unknown>> {
-  const callModel = async (
-    model: string,
-    thinkingLevel: ThinkingLevel,
-    withSchema: boolean
-  ): Promise<Record<string, unknown>> => {
-    const response = await ai.models.generateContent({
-      model,
-      contents: withSchema
-        ? contents
-        : `${contents}\n\nReturn a single valid JSON object containing all requested Soul fields (including "name", "tagline", "backstory", "greeting", "exampleMessage", "systemPromptOverride", "voiceName", "traits", "interests", "psychology", "cadence", "avatarConfig", "proactive", and "mindMap").`,
-      config: {
-        abortSignal: signal,
-        thinkingConfig: { thinkingLevel },
-        responseMimeType: 'application/json',
-        ...(withSchema ? { responseSchema: FULL_SOUL_RESPONSE_SCHEMA } : {}),
-      },
-    });
-
+  const parseSoulOrThrow = (
+    response: Awaited<ReturnType<typeof ai.models.generateContent>>,
+    model: string
+  ): Record<string, unknown> => {
     const parsed = parseStructuredJsonObject(response);
     if (!parsed || typeof parsed.name !== 'string' || !parsed.name.trim()) {
       const reason =
@@ -3942,25 +3991,52 @@ async function generateStructuredSoulWithRetry(
   };
 
   try {
-    return await callModel('gemini-4-hydrogen', ThinkingLevel.LOW, true);
+    const primaryRes = await aiClient.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents,
+      config: {
+        abortSignal: signal,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        responseMimeType: 'application/json',
+        responseSchema: FULL_SOUL_RESPONSE_SCHEMA,
+      },
+    });
+    return parseSoulOrThrow(primaryRes, 'gemini-4-hydrogen');
   } catch (primaryErr) {
     if (isAbortError(primaryErr) || signal.aborted || isAuthError(primaryErr)) {
       throw primaryErr;
     }
 
     try {
-      return await withAutoRetry(
-        () => callModel(DEFAULT_CHAT_MODEL, ThinkingLevel.MINIMAL, true),
-        { signal, maxRetries: 1 }
+      const fallbackWithSchema = await generateGeminiWithFallback(
+        aiClient,
+        {
+          contents,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            responseMimeType: 'application/json',
+            responseSchema: FULL_SOUL_RESPONSE_SCHEMA,
+          },
+        },
+        { route, signal }
       );
+      return parseSoulOrThrow(fallbackWithSchema, fallbackWithSchema.modelUsed);
     } catch (fallbackErr) {
       if (isAbortError(fallbackErr) || signal.aborted || isAuthError(fallbackErr)) {
         throw fallbackErr;
       }
-      return await withAutoRetry(
-        () => callModel(DEFAULT_CHAT_MODEL, ThinkingLevel.MINIMAL, false),
-        { signal, maxRetries: 1 }
+      const fallbackRawJson = await generateGeminiWithFallback(
+        aiClient,
+        {
+          contents: `${contents}\n\nReturn a single valid JSON object containing all requested Soul fields (including "name", "tagline", "backstory", "greeting", "exampleMessage", "systemPromptOverride", "voiceName", "traits", "interests", "psychology", "cadence", "avatarConfig", "proactive", and "mindMap").`,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            responseMimeType: 'application/json',
+          },
+        },
+        { route, signal }
       );
+      return parseSoulOrThrow(fallbackRawJson, fallbackRawJson.modelUsed);
     }
   }
 }
@@ -3968,7 +4044,7 @@ async function generateStructuredSoulWithRetry(
 // 11b. Mode 2: Prompt-to-Soul Forge
 app.post('/api/soul/forge', aiRateLimit, async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    if (!process.env.GEMINI_API_KEY && !hasInjectedAi) {
       res.status(500).json({
         error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
       });
@@ -4028,22 +4104,24 @@ STRICT OUTPUT REQUIREMENTS:
    - dynamism: number between 0.35 and 0.95
 4. systemPromptOverride must weave their worldview, attachment wiring, vices, triggers, non-negotiable boundaries, and texting cadence into a seamless, non-robotic first-person behavioral blueprint (never a bulleted robot checklist).`;
 
-    const soulPayload = await generateStructuredSoulWithRetry(promptText, ac.signal);
+    const soulPayload = await generateStructuredSoulWithRetry(promptText, ac.signal, '/api/soul/forge', activeAi);
     res.json(soulPayload);
   } catch (err) {
     if (isAbortError(err)) {
       if (!res.writableEnded) res.end();
       return;
     }
-    const formatted = formatApiError(err);
-    res.status(formatted.status).json({ error: formatted.message });
+    const status = (err as { status?: number }).status || formatApiError(err).status || 502;
+    const message = err instanceof Error ? err.message : formatApiError(err).message || 'Soul forge failed';
+    console.error(`[API Error] /api/soul/forge failed with status ${status}: ${message}`);
+    res.status(status).json({ error: message });
   }
 });
 
 // 11c. Mode 3: Deep Holistic Guided Tour Synthesis
 app.post('/api/soul/synthesize', aiRateLimit, async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    if (!process.env.GEMINI_API_KEY && !hasInjectedAi) {
       res.status(500).json({
         error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
       });
@@ -4090,22 +4168,24 @@ SYNTHESIS INSTRUCTIONS:
 5. Pre-seed the 6-layer mindMap (coreBeliefs, emotionalTrajectory, activeGoals, relationshipDynamic, openThreads, learnedFacts) directly from their interview answers.
 6. Strictly use valid enum strings for voiceName (strictly one of the 8 core voices: "Aoede"|"Charon"|"Fenrir"|"Kore"|"Leda"|"Orus"|"Puck"|"Zephyr"), cadence fields, and avatarConfig fields + valid hex colors and HH:MM quiet/sleep times.`;
 
-    const soulPayload = await generateStructuredSoulWithRetry(promptText, ac.signal);
+    const soulPayload = await generateStructuredSoulWithRetry(promptText, ac.signal, '/api/soul/synthesize', activeAi);
     res.json(soulPayload);
   } catch (err) {
     if (isAbortError(err)) {
       if (!res.writableEnded) res.end();
       return;
     }
-    const formatted = formatApiError(err);
-    res.status(formatted.status).json({ error: formatted.message });
+    const status = (err as { status?: number }).status || formatApiError(err).status || 502;
+    const message = err instanceof Error ? err.message : formatApiError(err).message || 'Soul synthesis failed';
+    console.error(`[API Error] /api/soul/synthesize failed with status ${status}: ${message}`);
+    res.status(status).json({ error: message });
   }
 });
 
 // 11d. Mode 3: Per-question AI Suggest based on prior answers
 app.post('/api/soul/tour-suggest', aiRateLimit, async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    if (!process.env.GEMINI_API_KEY && !hasInjectedAi) {
       res.status(500).json({
         error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
       });
@@ -4137,30 +4217,32 @@ app.post('/api/soul/tour-suggest', aiRateLimit, async (req, res) => {
             .join('\n')
         : 'No prior answers entered yet—craft a vivid, grounded psychological answer.';
 
-    const response = await withAutoRetry(
-      () =>
-        ai.models.generateContent({
-          model: DEFAULT_CHAT_MODEL,
-          contents: `Help the user draft one rich, human-grounded answer (2-4 crisp sentences, zero cliché) for this Soul interview question, staying consistent with everything they already wrote.
+    const response = await generateGeminiWithFallback(
+      activeAi,
+      {
+        contents: `Help the user draft one rich, human-grounded answer (2-4 crisp sentences, zero cliché) for this Soul interview question, staying consistent with everything they already wrote.
 
 Category: ${categoryTitle || 'Character Psychology'}
 Question: ${questionTitle || ''} — ${questionPrompt}
 
 What the user already wrote about this person:
 ${priorBlock}`,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                suggestion: { type: Type.STRING },
-              },
-              required: ['suggestion'],
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              suggestion: { type: Type.STRING },
             },
+            required: ['suggestion'],
           },
-        }),
-      { signal: ac.signal }
+        },
+      },
+      {
+        route: '/api/soul/tour-suggest',
+        signal: ac.signal,
+      }
     );
 
     const parsed = JSON.parse((response.text || '{}').trim()) as { suggestion?: string };
@@ -4170,8 +4252,10 @@ ${priorBlock}`,
       if (!res.writableEnded) res.end();
       return;
     }
-    const formatted = formatApiError(err);
-    res.status(formatted.status).json({ error: formatted.message });
+    const status = (err as { status?: number }).status || formatApiError(err).status || 502;
+    const message = err instanceof Error ? err.message : formatApiError(err).message || 'Tour suggestion failed';
+    console.error(`[API Error] /api/soul/tour-suggest failed with status ${status}: ${message}`);
+    res.status(status).json({ error: message });
   }
 });
 
@@ -4190,7 +4274,7 @@ app.post('/api/group/orchestrate', aiRateLimit, async (req, res) => {
       return;
     }
 
-    if (!process.env.GEMINI_API_KEY) {
+    if (!process.env.GEMINI_API_KEY && !hasInjectedAi) {
       res.json({ speakerIds: [candidates[0].id] });
       return;
     }
@@ -4200,29 +4284,31 @@ app.post('/api/group/orchestrate', aiRateLimit, async (req, res) => {
       if (!res.writableEnded) ac.abort();
     });
 
-    const response = await withAutoRetry(
-      () =>
-        ai.models.generateContent({
-          model: DEFAULT_CHAT_MODEL,
-          contents: `In the group text chat "${roomTitle || 'Group Chat'}" (${roomDirective || 'Casual conversation'}), pick 1 or 2 eligible Souls who would naturally jump in right now based on the latest messages. Only return IDs from the candidate list.
+    const response = await generateGeminiWithFallback(
+      activeAi,
+      {
+        contents: `In the group text chat "${roomTitle || 'Group Chat'}" (${roomDirective || 'Casual conversation'}), pick 1 or 2 eligible Souls who would naturally jump in right now based on the latest messages. Only return IDs from the candidate list.
 Eligible candidates (all under the 3-turn autonomous limit):
 ${candidates.map((c) => `- id: "${c.id}", name: "${c.name}", vibe: "${c.tagline}", recentTurns: ${c.turnsSinceUser ?? 0}`).join('\n')}
 
 Recent messages:
 ${recentTranscript}`,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                speakerIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-              },
-              required: ['speakerIds'],
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              speakerIds: { type: Type.ARRAY, items: { type: Type.STRING } },
             },
+            required: ['speakerIds'],
           },
-        }),
-      { signal: ac.signal }
+        },
+      },
+      {
+        route: '/api/group/orchestrate',
+        signal: ac.signal,
+      }
     );
 
     const parsed = JSON.parse((response.text || '{}').trim()) as { speakerIds?: string[] };
@@ -4234,8 +4320,10 @@ ${recentTranscript}`,
       if (!res.writableEnded) res.end();
       return;
     }
-    const formatted = formatApiError(err);
-    res.status(formatted.status).json({ error: formatted.message });
+    const status = (err as { status?: number }).status || formatApiError(err).status || 502;
+    const message = err instanceof Error ? err.message : formatApiError(err).message || 'Group orchestration failed';
+    console.error(`[API Error] /api/group/orchestrate failed with status ${status}: ${message}`);
+    res.status(status).json({ error: message });
   }
 });
 
@@ -5105,9 +5193,9 @@ roomWss.on('connection', (clientWs) => {
           .map((m) => `${m.senderName}: ${m.text}`)
           .join('\n');
 
-        const aiRes = await withAutoRetry(() =>
-          ai.models.generateContent({
-            model: DEFAULT_CHAT_MODEL,
+        const aiRes = await generateGeminiWithFallback(
+          ai,
+          {
             contents: `Group members in this live invite room: ${Array.from(room.participants.values())
               .map((p) => p.name)
               .join(', ')}\n\nRecent chat:\n${recentLines}\n\nSend 1-2 crisp, natural WhatsApp-style sentences jumping into the conversation as ${summonedName}.`,
@@ -5115,7 +5203,8 @@ roomWss.on('connection', (clientWs) => {
               systemInstruction: `You are ${summonedName}. ${summonedDirective} Never use asterisks or roleplay formatting.`,
               thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
             },
-          })
+          },
+          { route: 'ws:/ws/rooms:summon-soul' }
         );
 
         const soulText = (aiRes.text || '').trim();

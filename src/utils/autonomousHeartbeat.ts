@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type * as webPush from 'web-push';
+import { generateGeminiWithFallback } from './geminiFallback.ts';
 import {
   DEFAULT_TEXT_MODEL,
   TEXT_GENERATION_MODELS,
@@ -646,14 +647,20 @@ export async function runAutonomousHeartbeatCycle(
             .join('\n\n');
 
           const isGemma = chatModel.startsWith('gemma-');
-          const aiResp = await deps.ai.models.generateContent({
-            model: chatModel,
-            contents: userPrompt,
-            config: {
-              systemInstruction,
-              ...(isGemma ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }),
+          const aiResp = await generateGeminiWithFallback(
+            deps.ai,
+            {
+              contents: userPrompt,
+              config: {
+                systemInstruction,
+                ...(isGemma ? {} : { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } }),
+              },
             },
-          });
+            {
+              route: 'background:autonomous-outreach',
+              preferredModel: chatModel,
+            }
+          );
 
           const { cleanText: messageText, shouldSynthesizeVoiceNote } =
             resolveAutonomousOutreachTextAndVoiceTrigger({
@@ -1038,9 +1045,10 @@ export async function runNightlyDiaryConsolidationCycle(params: {
           ? deserializeMindMapRow(mindMapRow as Parameters<typeof deserializeMindMapRow>[0])
           : null) || baseSoul.mindMap;
 
-      const aiResp = await ai.models.generateContent({
-        model: DEFAULT_TEXT_MODEL,
-        contents: `${UNTRUSTED_DATA_SYSTEM_RULE}
+      const aiResp = await generateGeminiWithFallback(
+        ai,
+        {
+          contents: `${UNTRUSTED_DATA_SYSTEM_RULE}
 
 Write a grounded first-person private nightly diary entry for ${baseSoul.name} reflecting on the past 24 hours (${dateKey}) with ${userName}.
 Backstory context:
@@ -1050,21 +1058,25 @@ Past 24h conversation:
 ${wrapUntrustedExternalData('recent_transcript', transcript || 'Quiet day with no direct chat messages.')}${rolledUpBlock}
 
 Also provide a brief 1-sentence evolutionNote summarizing how the day shifted your perspective or connection.`,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              title: { type: Type.STRING },
-              entry: { type: Type.STRING },
-              mood: { type: Type.STRING },
-              evolutionNote: { type: Type.STRING },
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                entry: { type: Type.STRING },
+                mood: { type: Type.STRING },
+                evolutionNote: { type: Type.STRING },
+              },
+              required: ['title', 'entry', 'mood', 'evolutionNote'],
             },
-            required: ['title', 'entry', 'mood', 'evolutionNote'],
           },
         },
-      });
+        {
+          route: 'background:nightly-diary-consolidation',
+        }
+      );
 
       const parsed = parseLooseJsonObject(aiResp.text || '{}');
       const title = String(parsed.title || `${dateKey} Reflection`).trim();

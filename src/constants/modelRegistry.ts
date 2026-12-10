@@ -56,13 +56,13 @@ export const TEXT_GENERATION_MODELS: readonly ModelOption[] = [
     quota: '30 RPM / 20 RPD',
   },
   {
-    id: 'gemma-4-31b',
+    id: 'gemma-4-31b-it',
     label: 'Gemma 4 31B',
     description: 'Deep open-weights instruction-tuned reasoning model',
     quota: '30 RPM / 14.4K RPD',
   },
   {
-    id: 'gemma-4-26b',
+    id: 'gemma-4-26b-a4b-it',
     label: 'Gemma 4 26B',
     description: 'Ultra-high-volume daily roleplay & companion banter',
     quota: '30 RPM / 14.4K RPD',
@@ -142,9 +142,15 @@ export const MEMORY_EMBEDDING_MODELS: readonly ModelOption[] = [
   },
 ] as const;
 
+const LEGACY_TEXT_MODEL_ALIASES: Record<string, string> = {
+  'gemma-4-31b': 'gemma-4-31b-it',
+  'gemma-4-26b': 'gemma-4-26b-a4b-it',
+};
+
 export function normalizeTextModel(raw?: unknown): string {
   if (typeof raw === 'string' && raw.trim()) {
-    return raw.trim();
+    const cleaned = raw.trim().replace(/^models\//i, '');
+    return LEGACY_TEXT_MODEL_ALIASES[cleaned] || cleaned;
   }
   return DEFAULT_TEXT_MODEL;
 }

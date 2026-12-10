@@ -1,6 +1,6 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { DEFAULT_TEXT_MODEL } from '../constants/modelRegistry.ts';
+import { GeminiFallbackAllFailedError, generateGeminiWithFallback } from './geminiFallback.ts';
 import type { CalendarEvent, ChatMessage, MemoryCategory, MemoryItem, MemoryTier, MindMapState, Soul } from '../types/soul.ts';
 import {
   filterActiveCalendarEvents,
@@ -14,7 +14,6 @@ import {
   condenseMindMapAnchor,
   mergeCumulativeMindMapWithOverflow,
 } from './mindMapEngine.ts';
-import { withAutoRetry } from './retryEngine.ts';
 import {
   deserializeCalendarEventRow,
   deserializeMemoryRow,
@@ -229,78 +228,80 @@ Instructions:
 5. Set evolutionSummary to a brief 1-sentence log note if any item was added or pruned, else "".`;
 
   const runWithLite = async () => {
-    const response = await withAutoRetry(
-      () =>
-        ai.models.generateContent({
-          model: DEFAULT_TEXT_MODEL,
-          contents: promptText,
-          config: {
-            ...(signal ? { abortSignal: signal } : {}),
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                newMemories: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      summary: { type: Type.STRING },
-                      category: { type: Type.STRING },
-                      tier: { type: Type.STRING },
-                      importance: { type: Type.INTEGER },
-                    },
-                    required: ['summary', 'category', 'tier', 'importance'],
+    const response = await generateGeminiWithFallback(
+      ai,
+      {
+        contents: promptText,
+        config: {
+          ...(signal ? { abortSignal: signal } : {}),
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              newMemories: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    summary: { type: Type.STRING },
+                    category: { type: Type.STRING },
+                    tier: { type: Type.STRING },
+                    importance: { type: Type.INTEGER },
                   },
+                  required: ['summary', 'category', 'tier', 'importance'],
                 },
-                newGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
-                newThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
-                learnedFacts: { type: Type.ARRAY, items: { type: Type.STRING } },
-                newCalendarEvents: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      title: { type: Type.STRING },
-                      dateTimeISO: { type: Type.STRING },
-                      endDateTimeISO: { type: Type.STRING },
-                      notes: { type: Type.STRING },
-                    },
-                    required: ['title', 'dateTimeISO'],
-                  },
-                },
-                completedGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
-                resolvedThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
-                completedEventIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-                sharedNotesChanged: { type: Type.BOOLEAN },
-                updatedSharedNotes: { type: Type.STRING },
-                evolutionSummary: { type: Type.STRING },
               },
-              required: [
-                'newMemories',
-                'newGoals',
-                'newThreads',
-                'learnedFacts',
-                'newCalendarEvents',
-                'completedGoals',
-                'resolvedThreads',
-                'completedEventIds',
-                'sharedNotesChanged',
-                'updatedSharedNotes',
-                'evolutionSummary',
-              ],
+              newGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
+              newThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
+              learnedFacts: { type: Type.ARRAY, items: { type: Type.STRING } },
+              newCalendarEvents: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    dateTimeISO: { type: Type.STRING },
+                    endDateTimeISO: { type: Type.STRING },
+                    notes: { type: Type.STRING },
+                  },
+                  required: ['title', 'dateTimeISO'],
+                },
+              },
+              completedGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
+              resolvedThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
+              completedEventIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+              sharedNotesChanged: { type: Type.BOOLEAN },
+              updatedSharedNotes: { type: Type.STRING },
+              evolutionSummary: { type: Type.STRING },
             },
+            required: [
+              'newMemories',
+              'newGoals',
+              'newThreads',
+              'learnedFacts',
+              'newCalendarEvents',
+              'completedGoals',
+              'resolvedThreads',
+              'completedEventIds',
+              'sharedNotesChanged',
+              'updatedSharedNotes',
+              'evolutionSummary',
+            ],
           },
-        }),
-      { signal, maxRetries: 1 }
+        },
+      },
+      {
+        route: 'background:post-turn-extract',
+        signal,
+      }
     );
     return normalizePostTurnExtractionResult(parseLooseJsonObject(response.text || '{}'));
   };
 
   const runWithGemmaFallback = async () => {
     const response = await ai.models.generateContent({
-      model: 'gemma-4-31b',
+      model: 'gemma-4-31b-it',
       contents: `${promptText}
 
 Return ONLY valid JSON with keys:
@@ -327,7 +328,13 @@ Return ONLY valid JSON with keys:
   try {
     return await runWithLite();
   } catch (liteErr) {
-    if (isRateLimitOrQuotaError(liteErr) && !signal?.aborted) {
+    const isQuotaOrRate =
+      isRateLimitOrQuotaError(liteErr) ||
+      (liteErr instanceof GeminiFallbackAllFailedError &&
+        (liteErr.upstreamStatus === 429 ||
+          liteErr.upstreamStatus === 503 ||
+          liteErr.upstreamStatus === 404));
+    if (isQuotaOrRate && !signal?.aborted) {
       return await runWithGemmaFallback();
     }
     throw liteErr;
