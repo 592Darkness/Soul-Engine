@@ -74,6 +74,12 @@ const VoiceCallModal = lazy(() =>
 const SoulsRosterView = lazy(() =>
   import('./components/SoulsRosterView').then((m) => ({ default: m.SoulsRosterView }))
 );
+const SoulStudioView = lazy(() =>
+  import('./components/SoulStudioView').then((m) => ({ default: m.SoulStudioView }))
+);
+const EngineSettingsView = lazy(() =>
+  import('./components/EngineSettingsView').then((m) => ({ default: m.EngineSettingsView }))
+);
 const StudioSettingsView = lazy(() =>
   import('./components/StudioSettingsView').then((m) => ({ default: m.StudioSettingsView }))
 );
@@ -110,7 +116,10 @@ const SystemSettingsModal = lazy(() =>
   }))
 );
 
-type WorkspaceTab = 'chat' | 'souls' | 'memory' | 'studio';
+import type { SoulStudioSubTab } from './components/SoulStudioView';
+import type { EngineSettingsTab } from './components/EngineSettingsView';
+
+type WorkspaceTab = 'chat' | 'souls' | 'memory' | 'studio' | 'settings';
 
 export default function App() {
   const {
@@ -192,6 +201,8 @@ export default function App() {
   const [installGuideOpen, setInstallGuideOpen] = useState(false);
 
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('chat');
+  const [soulStudioTab, setSoulStudioTab] = useState<SoulStudioSubTab>('editor');
+  const [engineSettingsTab, setEngineSettingsTab] = useState<EngineSettingsTab>('general');
   const [connectedAccountsOpen, setConnectedAccountsOpen] = useState(false);
   const [inspectContextSoul, setInspectContextSoul] = useState<Soul | null>(null);
   const [editorState, setEditorState] = useState<{ open: boolean; soul: Soul | null }>({
@@ -205,48 +216,15 @@ export default function App() {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [systemSettingsOpen, setSystemSettingsOpen] = useState(false);
 
-  const handleInstallClick = useCallback(async () => {
-    if (isInstallable) {
-      const accepted = await install();
-      if (accepted) return;
-    }
-    setInstallGuideOpen(true);
-  }, [install, isInstallable]);
+  const openSoulStudio = useCallback((tab: SoulStudioSubTab = 'editor') => {
+    setSoulStudioTab(tab);
+    setWorkspaceTab('studio');
+  }, []);
 
-  const [inviteRoomState, setInviteRoomState] = useState<{ open: boolean; code: string }>({
-    open: false,
-    code: '',
-  });
-  const [callOpen, setCallOpen] = useState(false);
-  const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
-  const [railExpanded, setRailExpanded] = useState<boolean>(() => {
-    try {
-      return localStorage.getItem('soul_engine_rail_expanded') === 'true';
-    } catch {
-      return false;
-    }
-  });
-  const [isConsolidating, setIsConsolidating] = useState(false);
-  const [isGeneratingDiary, setIsGeneratingDiary] = useState(false);
-  const [statusNotice, setStatusNotice] = useState<string | null>(null);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('soul_engine_rail_expanded', String(railExpanded));
-    } catch {
-      // ignore storage quota errors
-    }
-  }, [railExpanded]);
-
-  // Google Calendar OAuth state
-  const [calendarUserEmail, setCalendarUserEmail] = useState<string | null>(null);
-  const [isSyncingCalendar, setIsSyncingCalendar] = useState(false);
-  const [pendingCalendarAction, setPendingCalendarAction] = useState<PendingCalendarAction | null>(
-    null
-  );
-  const [calendarBusy, setCalendarBusy] = useState(false);
-
-  const toastTimerRef = useRef<number | null>(null);
+  const openEngineSettings = useCallback((tab: EngineSettingsTab = 'general') => {
+    setEngineSettingsTab(tab);
+    setWorkspaceTab('settings');
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setStatusNotice(msg);
@@ -258,6 +236,28 @@ export default function App() {
       setStatusNotice(null);
     }, 4500);
   }, []);
+
+  const handleGraduateMemoriesToast = useCallback(
+    (soulId: string, memoryIds?: string[]) => {
+      const res = graduateMemories(soulId, memoryIds);
+      if (res && res.graduatedMemoryIds.length > 0) {
+        const memCount = res.graduatedMemoryIds.length;
+        const jnlCount = res.newJournals.length;
+        showToast(
+          `Graduated ${memCount} ${memCount === 1 ? 'memory' : 'memories'} into ${jnlCount} keyword ${
+            jnlCount === 1 ? 'Lorebook' : 'Lorebooks'
+          }.`
+        );
+      } else {
+        showToast(
+          memoryIds && memoryIds.length > 0
+            ? 'Selected memory is already archived to Lorebook.'
+            : 'No eligible settled memories (>7 days) found for graduation.'
+        );
+      }
+    },
+    [graduateMemories, showToast]
+  );
 
   useEffect(() => {
     return () => {
@@ -612,7 +612,7 @@ export default function App() {
 
       {/* Main Four-Zone Collapsible Workspace */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        {/* 1. Far-Left Collapsible Navigation Rail (Icon-only or Expanded with Labels) */}
+        {/* 1. Far-Left Collapsible Navigation Rail (4 Focused Daily Destinations) */}
         <nav
           aria-label="Global Studio Rail"
           className={`hidden lg:flex flex-col justify-between shrink-0 py-3 border-r border-[#E1E6F0] dark:border-[#272730] bg-[#ECEFF6] dark:bg-[#121217] transition-[width] duration-200 ease-out ${
@@ -646,22 +646,24 @@ export default function App() {
               </button>
             </div>
 
+            {/* Cleanly anchored user account badge with sync status */}
             <UserProfileMenu
               compact={!railExpanded}
               fullWidth={railExpanded}
               align="left"
               cloudSync={cloudSync}
               onRetryCloudSync={() => void retryCloudSync()}
-              onOpenConnectedAccounts={() => setConnectedAccountsOpen(true)}
+              onOpenConnectedAccounts={() => openEngineSettings('connected_accounts')}
               className={`mb-0.5 ${railExpanded ? 'w-full' : ''}`}
             />
 
             <div
-              className={`h-px bg-[#D9E0EC] dark:bg-[#272730] my-0.5 ${
+              className={`h-px bg-[#D9E0EC] dark:bg-[#272730] my-1 ${
                 railExpanded ? 'w-full' : 'w-6'
               }`}
             />
 
+            {/* 1. Soul Chats */}
             <button
               type="button"
               onClick={() => {
@@ -669,11 +671,11 @@ export default function App() {
                 setWorkspaceTab('chat');
               }}
               title="1-on-1 Soul Chats"
-              aria-label="1-on-1 Soul Chats"
+              aria-label="Soul Chats"
               className={`h-10 rounded-xl flex items-center transition-colors ${
                 railExpanded ? 'w-full px-3 gap-3 justify-start text-[13px] font-medium' : 'w-10 justify-center'
               } ${
-                workspaceTab === 'chat' && !activeGroup
+                workspaceTab === 'chat' && !activeGroup && !inviteRoomState.open
                   ? 'bg-[#D94A56] text-white shadow-sm'
                   : 'text-[#5F677A] dark:text-[#9898A6] hover:text-[#111318] dark:hover:text-[#F2F2F5] hover:bg-slate-900/5 dark:hover:bg-white/5'
               }`}
@@ -682,129 +684,58 @@ export default function App() {
               {railExpanded && <span className="truncate whitespace-nowrap">Soul Chats</span>}
             </button>
 
-            <button
-              type="button"
-              onClick={() => setConnectedAccountsOpen(true)}
-              title="Connected Accounts & Context (GIS OAuth)"
-              aria-label="Connected Accounts & Context (GIS OAuth)"
-              className={`h-10 rounded-xl flex items-center text-[#5F677A] dark:text-[#9898A6] hover:text-[#D94A56] hover:bg-slate-900/5 dark:hover:bg-white/5 transition-colors ${
-                railExpanded ? 'w-full px-3 gap-3 justify-start text-[13px] font-medium' : 'w-10 justify-center'
-              }`}
-            >
-              <ShieldCheck className="w-4 h-4 shrink-0" />
-              {railExpanded && <span className="truncate whitespace-nowrap">Connected Accounts</span>}
-            </button>
-
+            {/* 2. Invite Rooms */}
             <button
               type="button"
               onClick={() => setInviteRoomState({ open: true, code: '' })}
-              title="Invite-Only Multi-User Rooms"
-              aria-label="Invite-Only Multi-User Rooms"
-              className={`h-10 rounded-xl flex items-center text-[#5F677A] dark:text-[#9898A6] hover:text-[#D94A56] hover:bg-slate-900/5 dark:hover:bg-white/5 transition-colors ${
+              title="Invite Rooms (Multi-Soul Group Rooms)"
+              aria-label="Invite Rooms"
+              className={`h-10 rounded-xl flex items-center transition-colors ${
                 railExpanded ? 'w-full px-3 gap-3 justify-start text-[13px] font-medium' : 'w-10 justify-center'
+              } ${
+                inviteRoomState.open
+                  ? 'bg-[#D94A56] text-white shadow-sm'
+                  : 'text-[#5F677A] dark:text-[#9898A6] hover:text-[#111318] dark:hover:text-[#F2F2F5] hover:bg-slate-900/5 dark:hover:bg-white/5'
               }`}
             >
               <Link2 className="w-4 h-4 shrink-0" />
               {railExpanded && <span className="truncate whitespace-nowrap">Invite Rooms</span>}
             </button>
 
-            <div
-              className={`h-px bg-[#D9E0EC] dark:bg-[#272730] my-1 ${
-                railExpanded ? 'w-full' : 'w-6'
-              }`}
-            />
-
+            {/* 3. Soul Studio */}
             <button
               type="button"
-              onClick={() => setAvatarStudioOpen(true)}
-              title="2.5D Living Portrait Studio"
-              aria-label="2.5D Living Portrait Studio"
-              className={`h-10 rounded-xl flex items-center text-[#5F677A] dark:text-[#9898A6] hover:text-[#D94A56] hover:bg-slate-900/5 dark:hover:bg-white/5 transition-colors ${
-                railExpanded ? 'w-full px-3 gap-3 justify-start text-[13px] font-medium' : 'w-10 justify-center'
-              }`}
-            >
-              <Sparkles className="w-4 h-4 shrink-0" />
-              {railExpanded && <span className="truncate whitespace-nowrap">Portrait Studio</span>}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setWorkspaceTab(workspaceTab === 'studio' ? 'chat' : 'studio')}
-              title="Multi-Persona Profile Switcher"
-              aria-label="Multi-Persona Profile Switcher"
+              onClick={() => {
+                setWorkspaceTab(workspaceTab === 'studio' ? 'chat' : 'studio');
+              }}
+              title="Soul Studio (Soul Editor, Living Portraits & Voice Lab)"
+              aria-label="Soul Studio"
               className={`h-10 rounded-xl flex items-center transition-colors ${
                 railExpanded ? 'w-full px-3 gap-3 justify-start text-[13px] font-medium' : 'w-10 justify-center'
               } ${
                 workspaceTab === 'studio'
                   ? 'bg-[#D94A56] text-white shadow-sm'
-                  : 'text-[#5F677A] dark:text-[#9898A6] hover:text-[#D94A56] hover:bg-slate-900/5 dark:hover:bg-white/5'
+                  : 'text-[#5F677A] dark:text-[#9898A6] hover:text-[#111318] dark:hover:text-[#F2F2F5] hover:bg-slate-900/5 dark:hover:bg-white/5'
               }`}
             >
-              <UserCheck className="w-4 h-4 shrink-0" />
-              {railExpanded && <span className="truncate whitespace-nowrap">Personas &amp; Studio</span>}
+              <Sparkles className="w-4 h-4 shrink-0" />
+              {railExpanded && <span className="truncate whitespace-nowrap">Soul Studio</span>}
             </button>
 
+            {/* 4. Engine Settings */}
             <button
               type="button"
-              onClick={() => setVoiceLabOpen(true)}
-              title="Global Voice Lab (Design & Cloning)"
-              aria-label="Global Voice Lab"
-              className={`h-10 rounded-xl flex items-center text-[#5F677A] dark:text-[#9898A6] hover:text-[#D94A56] hover:bg-slate-900/5 dark:hover:bg-white/5 transition-colors ${
+              onClick={() => {
+                setWorkspaceTab(workspaceTab === 'settings' ? 'chat' : 'settings');
+              }}
+              title="Engine Settings & Preferences"
+              aria-label="Engine Settings"
+              className={`h-10 rounded-xl flex items-center transition-colors ${
                 railExpanded ? 'w-full px-3 gap-3 justify-start text-[13px] font-medium' : 'w-10 justify-center'
-              }`}
-            >
-              <AudioLines className="w-4 h-4 shrink-0" />
-              {railExpanded && <span className="truncate whitespace-nowrap">Voice Lab</span>}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setEditorState({ open: true, soul: null })}
-              title="Manual Soul Studio"
-              aria-label="Create New Soul"
-              className={`h-10 rounded-xl border border-dashed border-[#D94A56]/55 bg-white/70 dark:bg-transparent text-[#D94A56] flex items-center hover:bg-[#D94A56]/15 transition-colors ${
-                railExpanded ? 'w-full px-3 gap-3 justify-start text-[13px] font-semibold' : 'w-10 justify-center'
-              }`}
-            >
-              <Plus className="w-4 h-4 shrink-0" />
-              {railExpanded && <span className="truncate whitespace-nowrap">New Soul</span>}
-            </button>
-          </div>
-
-          <div className={`flex flex-col gap-1.5 ${railExpanded ? 'items-stretch' : 'items-center'}`}>
-            {!isInstalled && (
-              <button
-                type="button"
-                onClick={() => void handleInstallClick()}
-                title="Install Soul Engine App"
-                aria-label="Install Soul Engine App"
-                className={`h-10 rounded-xl flex items-center text-[#D94A56] hover:bg-slate-900/5 dark:hover:bg-white/5 transition-colors ${
-                  railExpanded ? 'w-full px-3 gap-3 justify-start text-[13px] font-medium' : 'w-10 justify-center'
-                }`}
-              >
-                <Download className="w-4 h-4 shrink-0" />
-                {railExpanded && <span className="truncate whitespace-nowrap">Install App</span>}
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setShortcutsOpen(true)}
-              title="Slash Commands & Keyboard Shortcuts"
-              aria-label="Slash Commands & Keyboard Shortcuts"
-              className={`h-10 rounded-xl flex items-center text-[#5F677A] dark:text-[#9898A6] hover:text-[#D94A56] hover:bg-slate-900/5 dark:hover:bg-white/5 transition-colors ${
-                railExpanded ? 'w-full px-3 gap-3 justify-start text-[13px] font-medium' : 'w-10 justify-center'
-              }`}
-            >
-              <Command className="w-4 h-4 shrink-0" />
-              {railExpanded && <span className="truncate whitespace-nowrap">Shortcuts</span>}
-            </button>
-            <button
-              type="button"
-              onClick={() => setSystemSettingsOpen(true)}
-              title="Engine Settings & Database Backup"
-              aria-label="Engine Settings & Database Backup"
-              className={`h-10 rounded-xl flex items-center text-[#5F677A] dark:text-[#9898A6] hover:text-[#D94A56] hover:bg-slate-900/5 dark:hover:bg-white/5 transition-colors ${
-                railExpanded ? 'w-full px-3 gap-3 justify-start text-[13px] font-medium' : 'w-10 justify-center'
+              } ${
+                workspaceTab === 'settings'
+                  ? 'bg-[#D94A56] text-white shadow-sm'
+                  : 'text-[#5F677A] dark:text-[#9898A6] hover:text-[#111318] dark:hover:text-[#F2F2F5] hover:bg-slate-900/5 dark:hover:bg-white/5'
               }`}
             >
               <Settings className="w-4 h-4 shrink-0" />
@@ -972,6 +903,7 @@ export default function App() {
                   onAddCalendarEvent={addCalendarEvent}
                   onDeleteCalendarEvent={deleteCalendarEvent}
                   onUpdateSoulPatch={updateSoulPatch}
+                  onGraduateMemories={handleGraduateMemoriesToast}
                 />
               </Suspense>
             ) : (
@@ -994,15 +926,43 @@ export default function App() {
 
           {workspaceTab === 'studio' && (
             <Suspense
-              fallback={<DarkSuspenseFallback variant="panel" label="Loading Studio Settings…" />}
+              fallback={<DarkSuspenseFallback variant="panel" label="Loading Soul Studio…" />}
             >
-              <StudioSettingsView
+              <SoulStudioView
+                souls={state.souls}
+                activeSoul={activeSoul}
+                journals={state.journals}
+                memories={state.memories}
+                personas={state.personas}
+                activePersona={activePersona}
+                initialSubTab={soulStudioTab}
+                onSelectSoul={selectSoul}
+                onSaveSoul={saveSoul}
+                onDeleteSoul={(soulId) => {
+                  deleteSoul(soulId);
+                  showToast('Soul deleted.');
+                }}
+                onUpdateSoulPatch={updateSoulPatch}
+                onInspectRawContext={(soul) => setInspectContextSoul(soul)}
+                onOpenVoiceCall={handleOpenVoiceCall}
+                onSwitchToChat={() => setWorkspaceTab('chat')}
+              />
+            </Suspense>
+          )}
+
+          {workspaceTab === 'settings' && (
+            <Suspense
+              fallback={<DarkSuspenseFallback variant="panel" label="Loading Engine Settings…" />}
+            >
+              <EngineSettingsView
                 personas={state.personas}
                 activePersona={activePersona}
                 shortcuts={state.shortcuts}
                 settings={state.settings}
                 activeSoul={activeSoul}
                 cloudSync={cloudSync}
+                state={state}
+                initialTab={engineSettingsTab}
                 onRetryCloudSync={() => void retryCloudSync()}
                 onSelectPersona={selectPersona}
                 onAddPersona={addPersona}
@@ -1012,7 +972,8 @@ export default function App() {
                 onDeleteShortcut={deleteShortcut}
                 onUpdateSettings={updateSettings}
                 onOpenSoulFromNotification={openSoulFromNotification}
-                onOpenConnectedAccounts={() => setConnectedAccountsOpen(true)}
+                onOpenConnectedAccounts={() => openEngineSettings('connected_accounts')}
+                onSwitchToChat={() => setWorkspaceTab('chat')}
               />
             </Suspense>
           )}
@@ -1044,21 +1005,17 @@ export default function App() {
                 onAddMemory={(item) => addMemories([item])}
                 onToggleMemoryPin={toggleMemoryPin}
                 onDeleteMemory={deleteMemory}
-                onGraduateMemories={(sId, mIds) => {
-                  const res = graduateMemories(sId, mIds);
-                  if (res && res.graduatedMemoryIds.length > 0) {
-                    showToast(`Graduated ${res.graduatedMemoryIds.length} memories into ${res.newJournals.length} keyword Lorebooks.`);
-                  } else {
-                    showToast('No eligible settled memories (>7 days) found for graduation.');
-                  }
-                }}
+                onGraduateMemories={handleGraduateMemoriesToast}
                 onUpdateSoulPatch={updateSoulPatch}
                 onUpdateSoulPermissions={updateSoulPermissions}
                 onInspectRawContext={(soul) => setInspectContextSoul(soul)}
                 onSelectPersona={selectPersona}
-                onOpenAvatarStudio={() => setAvatarStudioOpen(true)}
+                onOpenAvatarStudio={() => openSoulStudio('portrait')}
                 onOpenCall={handleOpenVoiceCall}
-                onOpenSoulEditor={(soul) => setEditorState({ open: true, soul })}
+                onOpenSoulEditor={(soul) => {
+                  if (soul) selectSoul(soul.id);
+                  openSoulStudio('editor');
+                }}
               />
             </Suspense>
           </aside>
@@ -1070,13 +1027,14 @@ export default function App() {
         aria-label="Mobile Navigation"
         className="lg:hidden shrink-0 pb-safe px-safe border-t border-[#E1E6F0] dark:border-[#272730] bg-white/95 backdrop-blur dark:bg-[#16161B]"
       >
-        <div className="h-14 grid grid-cols-4 items-center">
+        <div className="h-14 grid grid-cols-5 items-center">
           {(
             [
               ['chat', 'Chats', MessageCircle],
               ['souls', 'Souls', Users],
               ['memory', 'Memory', Brain],
-              ['studio', 'Studio', Settings],
+              ['studio', 'Studio', Sparkles],
+              ['settings', 'Settings', Settings],
             ] as const
           ).map(([key, label, Icon]) => {
             const active = workspaceTab === key;
@@ -1129,26 +1087,20 @@ export default function App() {
                 onAddMemory={(item) => addMemories([item])}
                 onToggleMemoryPin={toggleMemoryPin}
                 onDeleteMemory={deleteMemory}
-                onGraduateMemories={(sId, mIds) => {
-                  const res = graduateMemories(sId, mIds);
-                  if (res && res.graduatedMemoryIds.length > 0) {
-                    showToast(`Graduated ${res.graduatedMemoryIds.length} memories into ${res.newJournals.length} keyword Lorebooks.`);
-                  } else {
-                    showToast('No eligible settled memories (>7 days) found for graduation.');
-                  }
-                }}
+                onGraduateMemories={handleGraduateMemoriesToast}
                 onUpdateSoulPatch={updateSoulPatch}
                 onUpdateSoulPermissions={updateSoulPermissions}
                 onInspectRawContext={(soul) => setInspectContextSoul(soul)}
                 onSelectPersona={selectPersona}
                 onOpenAvatarStudio={() => {
                   setMobileInspectorOpen(false);
-                  setAvatarStudioOpen(true);
+                  openSoulStudio('portrait');
                 }}
                 onOpenCall={handleOpenVoiceCall}
                 onOpenSoulEditor={(soul) => {
                   setMobileInspectorOpen(false);
-                  setEditorState({ open: true, soul });
+                  if (soul) selectSoul(soul.id);
+                  openSoulStudio('editor');
                 }}
                 onCloseMobile={() => setMobileInspectorOpen(false)}
               />

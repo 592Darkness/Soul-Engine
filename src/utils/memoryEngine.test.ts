@@ -630,6 +630,11 @@ test('normalizeConversationContents strips empty parts, drops empty turns, and m
 });
 
 test('formatLorebooksAndDiaryCount calculates combined total and badge breakdown correctly', () => {
+  // Test case requested: 0 lorebooks and 3 daily diaries -> total 3, "0 Lorebooks · 3 Diaries"
+  const res0 = formatLorebooksAndDiaryCount(0, 3);
+  assert.equal(res0.total, 3);
+  assert.equal(res0.breakdown, '0 Lorebooks · 3 Diaries');
+
   const res1 = formatLorebooksAndDiaryCount(2, 3);
   assert.equal(res1.total, 5);
   assert.equal(res1.breakdown, '2 Lorebooks · 3 Diaries');
@@ -637,6 +642,14 @@ test('formatLorebooksAndDiaryCount calculates combined total and badge breakdown
   const res2 = formatLorebooksAndDiaryCount(0, 1);
   assert.equal(res2.total, 1);
   assert.equal(res2.breakdown, '0 Lorebooks · 1 Diary');
+
+  const res3 = formatLorebooksAndDiaryCount(1, 0);
+  assert.equal(res3.total, 1);
+  assert.equal(res3.breakdown, '1 Lorebook · 0 Diaries');
+
+  const res4 = formatLorebooksAndDiaryCount(1, 1);
+  assert.equal(res4.total, 2);
+  assert.equal(res4.breakdown, '1 Lorebook · 1 Diary');
 });
 
 test('extractLorebookKeywords filters out common stopwords and returns specific keywords or bigrams', () => {
@@ -724,6 +737,112 @@ test('graduateMemoriesToLorebook graduates old memories, archives them, prunes m
   // Verify archived_lorebook memories are excluded from retrieveRelevantMemories
   const retrieved = retrieveRelevantMemories(result.updatedMemories, sampleSoul.id, 'window latch');
   assert.equal(retrieved.some((m) => m.id === 'm-old-1'), false);
+});
+
+test('graduateMemoriesToLorebook supports targeted per-item graduation and strictly preserves core beliefs and family anchors', () => {
+  const targetMem: MemoryItem = {
+    id: 'm-target-custom',
+    soulId: sampleSoul.id,
+    summary: 'Visited the Kyoto botanical gardens during the cherry blossom season.',
+    category: 'episode',
+    tier: 'long',
+    importance: 2,
+    pinned: false,
+    createdAt: Date.now() - 3600000, // 1 hour ago (manual per-item trigger)
+  };
+
+  const soulWithCore: Soul = {
+    ...sampleSoul,
+    mindMap: {
+      ...sampleSoul.mindMap,
+      coreBeliefs: [
+        'Curiosity over certainty.',
+        'Never compromise artistic integrity.',
+      ],
+      learnedFacts: [
+        'Sister lives in Seattle and studies architecture.', // family relationship anchor
+        'User Zack is a software designer.', // user identity anchor
+        'Visited the Kyoto botanical gardens during the cherry blossom season.', // target to prune
+      ],
+    },
+  };
+
+  const res = graduateMemoriesToLorebook([targetMem], soulWithCore, {
+    targetMemoryIds: ['m-target-custom'],
+    userName: 'Zack',
+  });
+
+  assert.deepEqual(res.graduatedMemoryIds, ['m-target-custom']);
+  assert.equal(res.newJournals.length, 1);
+  assert.ok(res.newJournals[0].keywords.length >= 3);
+  assert.equal(res.newJournals[0].keywords.includes('the'), false);
+  assert.equal(res.updatedMemories[0].tier, 'archived_lorebook');
+
+  // Verify Core Beliefs are strictly preserved
+  assert.deepEqual(res.updatedMindMap.coreBeliefs, [
+    'Curiosity over certainty.',
+    'Never compromise artistic integrity.',
+  ]);
+
+  // Verify family and user identity anchors are preserved while targeted fact was pruned
+  assert.equal(res.updatedMindMap.learnedFacts.length, 2);
+  assert.ok(res.updatedMindMap.learnedFacts.some((f) => f.includes('Sister lives in Seattle')));
+  assert.ok(res.updatedMindMap.learnedFacts.some((f) => f.includes('User Zack')));
+  assert.equal(res.prunedMindMapFactsCount, 1);
+});
+
+test('graduated Lorebook entries trigger via matchJournalEntries while archived memories are excluded from buildSoulSystemInstruction', () => {
+  const graduatedMemory: MemoryItem = {
+    id: 'm-grad-1',
+    soulId: sampleSoul.id,
+    summary: 'Built a custom wooden mechanical keyboard with Lubed Holy Panda switches.',
+    category: 'fact',
+    tier: 'archived_lorebook',
+    importance: 3,
+    pinned: false,
+    createdAt: Date.now() - 20 * 24 * 3600000,
+  };
+
+  const activeMemory: MemoryItem = {
+    id: 'm-active-1',
+    soulId: sampleSoul.id,
+    summary: 'Prefers tea over energy drinks in the afternoon.',
+    category: 'preference',
+    tier: 'long',
+    importance: 2,
+    pinned: false,
+    createdAt: Date.now() - 3600000,
+  };
+
+  const graduatedLoreJournal: JournalEntry = {
+    id: 'jour-keyboard',
+    soulId: sampleSoul.id,
+    title: 'Lore: Mechanical Keyboard',
+    keywords: ['keyboard', 'switches', 'mechanical'],
+    content: 'Built a custom wooden mechanical keyboard with Lubed Holy Panda switches.',
+    pinnedAlways: false,
+    createdAt: Date.now(),
+  };
+
+  // 1. Verify archived memory is EXCLUDED from always-on system instruction
+  const instruction = buildSoulSystemInstruction({
+    soul: sampleSoul,
+    persona: samplePersona,
+    settings: sampleSettings,
+    calendarEvents: [],
+    relevantMemories: [graduatedMemory, activeMemory],
+    activeJournals: [],
+  });
+
+  assert.equal(instruction.includes('Built a custom wooden mechanical keyboard'), false);
+  assert.ok(instruction.includes('Prefers tea over energy drinks'));
+
+  // 2. Verify keyword trigger matches in chat text
+  const userChatTurn = 'I finally cleaned my mechanical keyboard desk setup!';
+  const triggered = matchJournalEntries([graduatedLoreJournal], userChatTurn, sampleSoul.id);
+  assert.equal(triggered.length, 1);
+  assert.equal(triggered[0].id, 'jour-keyboard');
+  assert.ok(triggered[0].content.includes('Lubed Holy Panda switches'));
 });
 
 

@@ -951,10 +951,12 @@ export function formatLorebooksAndDiaryCount(journalsCount: number, diariesCount
   total: number;
   breakdown: string;
 } {
-  const total = Math.max(0, journalsCount) + Math.max(0, diariesCount);
-  const breakdown = `${Math.max(0, journalsCount)} Lorebooks · ${Math.max(0, diariesCount)} ${
-    diariesCount === 1 ? 'Diary' : 'Diaries'
-  }`;
+  const safeJournals = Math.max(0, Number.isFinite(journalsCount) ? journalsCount : 0);
+  const safeDiaries = Math.max(0, Number.isFinite(diariesCount) ? diariesCount : 0);
+  const total = safeJournals + safeDiaries;
+  const loreLabel = safeJournals === 1 ? 'Lorebook' : 'Lorebooks';
+  const diaryLabel = safeDiaries === 1 ? 'Diary' : 'Diaries';
+  const breakdown = `${safeJournals} ${loreLabel} · ${safeDiaries} ${diaryLabel}`;
   return { total, breakdown };
 }
 

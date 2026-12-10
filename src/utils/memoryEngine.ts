@@ -1181,15 +1181,15 @@ export function graduateMemoriesToLorebook(
   const minAgeMs = (options?.minAgeDays != null ? options.minAgeDays : 7) * 24 * 60 * 60 * 1000;
   const targetIds = options?.targetMemoryIds ? new Set(options.targetMemoryIds) : null;
 
-  // 1. Select settled permanent memories (tier === 'long' || tier === 'cascaded', pinned === false)
+  // 1. Select settled permanent memories (tier === 'long' || tier === 'cascaded', pinned === false, older than 7 days)
   const candidates = memories.filter((m) => {
     if (m.soulId !== soul.id) return false;
-    if (m.pinned) return false;
     if (m.tier === 'archived_lorebook') return false;
-    if (m.tier !== 'long' && m.tier !== 'cascaded') return false;
     if (targetIds) {
       return targetIds.has(m.id);
     }
+    if (m.pinned) return false;
+    if (m.tier !== 'long' && m.tier !== 'cascaded') return false;
     return now - m.createdAt >= minAgeMs;
   });
 

@@ -104,6 +104,11 @@ export const ControlCenterSidebar: React.FC<ControlCenterSidebarProps> = ({
     [diaries, activeSoul]
   );
 
+  const loreCounts = useMemo(
+    () => formatLorebooksAndDiaryCount(soulJournals.length, soulDiaries.length),
+    [soulJournals.length, soulDiaries.length]
+  );
+
   const soulEvents = useMemo(
     () =>
       activeSoul
@@ -258,10 +263,10 @@ export const ControlCenterSidebar: React.FC<ControlCenterSidebarProps> = ({
                     className="flex items-center gap-1.5 text-left hover:text-[#D94A56] transition-colors"
                   >
                     <BookOpen className="w-3.5 h-3.5 text-[#D94A56] shrink-0" />
-                    <span>Lorebooks &amp; Diary ({soulJournals.length + soulDiaries.length})</span>
+                    <span>Lorebooks &amp; Diary ({loreCounts.total})</span>
                   </button>
                   <span className="text-[10px] font-normal px-1.5 py-0.5 rounded-md bg-[#D94A56]/10 text-[#C33B47] dark:text-[#E0606B] whitespace-nowrap">
-                    {formatLorebooksAndDiaryCount(soulJournals.length, soulDiaries.length).breakdown}
+                    {loreCounts.breakdown}
                   </span>
                   <HelpTip
                     title="Keyword Lore & Auto-Diary"

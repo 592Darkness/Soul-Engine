@@ -57,6 +57,7 @@ interface MemoryDrawerProps {
   onAddCalendarEvent: (ev: Omit<CalendarEvent, 'id'>) => void;
   onDeleteCalendarEvent: (id: string) => void;
   onUpdateSoulPatch: (soulId: string, patch: Partial<Soul>) => void;
+  onGraduateMemories?: (soulId: string, memoryIds?: string[]) => void;
   onCloseMobile?: () => void;
 }
 
@@ -81,6 +82,7 @@ export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
   onAddMemory,
   onToggleMemoryPin,
   onDeleteMemory,
+  onGraduateMemories,
   onAddJournal,
   onToggleJournalPin,
   onDeleteJournal,
@@ -147,6 +149,18 @@ export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
           : true
       );
   }, [diaries, soul.id, search]);
+
+  const settledGraduationCount = useMemo(() => {
+    const now = Date.now();
+    const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+    return memories.filter(
+      (m) =>
+        m.soulId === soul.id &&
+        !m.pinned &&
+        (m.tier === 'long' || m.tier === 'cascaded') &&
+        now - m.createdAt >= SEVEN_DAYS_MS
+    ).length;
+  }, [memories, soul.id]);
 
   const soulJournals = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -431,6 +445,28 @@ export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
                   {label}
                 </button>
               ))}
+
+              {onGraduateMemories && (
+                <button
+                  type="button"
+                  onClick={() => onGraduateMemories(soul.id)}
+                  title={
+                    settledGraduationCount > 0
+                      ? `Graduate ${settledGraduationCount} settled memories (>7 days) to Lorebooks`
+                      : 'Graduate Old Memories (>7 days) to keyword Lorebooks'
+                  }
+                  aria-label="Graduate Old Memories"
+                  className="ml-auto px-2.5 py-1 rounded-lg border border-[#D94A56]/40 bg-[#D94A56]/10 text-[#D94A56] hover:bg-[#D94A56]/20 text-[11px] font-semibold flex items-center gap-1.5 transition-colors shrink-0"
+                >
+                  <BookOpen className="w-3.5 h-3.5" />
+                  <span>Graduate Old Memories</span>
+                  {settledGraduationCount > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-[#D94A56] text-white text-[9px] font-bold">
+                      {settledGraduationCount}
+                    </span>
+                  )}
+                </button>
+              )}
             </div>
 
             <div className="rounded-2xl border border-[#E1E6F0] dark:border-[#272730] bg-white dark:bg-[#17171C] p-3.5 space-y-2.5">
@@ -537,6 +573,17 @@ export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
                       {m.pinned ? ' · Pinned' : ''}
                     </span>
                     <div className="flex items-center gap-1">
+                      {m.tier !== 'archived_lorebook' && onGraduateMemories && (
+                        <button
+                          type="button"
+                          onClick={() => onGraduateMemories(soul.id, [m.id])}
+                          title="Convert to Lorebook"
+                          aria-label={`Convert to Lorebook: ${m.summary.slice(0, 20)}`}
+                          className="p-1.5 rounded-lg hover:bg-slate-900/5 dark:hover:bg-white/5 text-[#5F677A] dark:text-[#9898A6] hover:text-[#D94A56] transition-colors"
+                        >
+                          <BookOpen className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => onToggleMemoryPin(m.id)}

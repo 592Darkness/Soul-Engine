@@ -75,7 +75,10 @@ import {
   createLeadingTimestampStreamSanitizer,
   stripLeadingTimestampBracket,
 } from './src/utils/voiceNoteTriggers';
-import { graduateMemoriesToLorebook } from './src/utils/memoryEngine';
+import {
+  graduateMemoriesToLorebook as graduateMemoriesToLorebookEngine,
+  type GraduationResult,
+} from './src/utils/memoryEngine';
 import type { MemoryItem, Soul } from './src/types/soul';
 
 dotenv.config();
@@ -373,6 +376,96 @@ const PUBLIC_API_PATHS = new Set([
   '/api/push/vapid-public-key',
   '/api/pwa/distribution',
 ]);
+
+export async function graduateMemoriesToLorebook(
+  soulId: string,
+  userId: string,
+  options?: { targetMemoryIds?: string[]; userName?: string }
+): Promise<GraduationResult> {
+  const supabaseAdmin = getSupabaseAdminClient();
+  if (!supabaseAdmin) {
+    throw new Error('Supabase database client is not configured.');
+  }
+
+  const { data: soulRow } = await supabaseAdmin
+    .from('souls')
+    .select('*')
+    .eq('user_id', userId)
+    .eq('id', soulId)
+    .maybeSingle();
+
+  const { data: memRows } = await supabaseAdmin
+    .from('memories')
+    .select('*')
+    .eq('user_id', userId)
+    .eq('soul_id', soulId);
+
+  const { data: mmRow } = await supabaseAdmin
+    .from('mind_maps')
+    .select('mind_map')
+    .eq('user_id', userId)
+    .eq('soul_id', soulId)
+    .maybeSingle();
+
+  if (!soulRow) {
+    throw new Error(`Soul ${soulId} not found for user ${userId}`);
+  }
+
+  const syntheticSoul: Soul = {
+    ...soulRow,
+    mindMap: mmRow?.mind_map || soulRow.mind_map || {},
+  };
+
+  const mappedMemories: MemoryItem[] = (memRows || []).map((r: Record<string, any>) => ({
+    id: r.id,
+    soulId: r.soul_id,
+    summary: r.summary,
+    category: r.category,
+    tier: r.tier,
+    importance: r.importance,
+    pinned: r.pinned,
+    embedding: r.embedding,
+    createdAt: new Date(r.created_at).getTime(),
+  }));
+
+  const result = graduateMemoriesToLorebookEngine(mappedMemories, syntheticSoul, {
+    targetMemoryIds: options?.targetMemoryIds,
+    userName: options?.userName,
+  });
+
+  if (result.graduatedMemoryIds.length > 0) {
+    const journalInserts = result.newJournals.map((j) => ({
+      id: `jour-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      user_id: userId,
+      soul_id: soulId,
+      title: j.title,
+      keywords: j.keywords,
+      content: j.content,
+      pinned_always: j.pinnedAlways,
+    }));
+    await supabaseAdmin.from('journals').insert(journalInserts);
+
+    await supabaseAdmin
+      .from('memories')
+      .update({ tier: 'archived_lorebook', updated_at: new Date().toISOString() })
+      .eq('user_id', userId)
+      .in('id', result.graduatedMemoryIds);
+
+    await supabaseAdmin.from('mind_maps').upsert(
+      {
+        user_id: userId,
+        soul_id: soulId,
+        mind_map: result.updatedMindMap,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'user_id,soul_id' }
+    );
+  }
+
+  return result;
+}
+
+export const graduateMemoriesToLorebookServer = graduateMemoriesToLorebook;
 
 export function createSoulEngineApp(options?: SoulEngineAppOptions) {
   const app = express();
@@ -970,7 +1063,7 @@ app.post('/api/memory/graduate', aiRateLimit, async (req, res) => {
     }
 
     if (Array.isArray(memories) && soul) {
-      const result = graduateMemoriesToLorebook(memories, soul, {
+      const result = graduateMemoriesToLorebookEngine(memories, soul, {
         targetMemoryIds: memoryIds,
         userName,
       });
@@ -978,85 +1071,12 @@ app.post('/api/memory/graduate', aiRateLimit, async (req, res) => {
       return;
     }
 
-    const supabaseAdmin = getSupabaseAdminClient();
-    if (supabaseAdmin && (userId || (req as unknown as { user?: { id: string } }).user?.id)) {
-      const effectiveUserId = userId || (req as unknown as { user?: { id: string } }).user?.id;
-      const { data: soulRow } = await supabaseAdmin
-        .from('souls')
-        .select('*')
-        .eq('user_id', effectiveUserId)
-        .eq('id', soulId)
-        .maybeSingle();
-
-      const { data: memRows } = await supabaseAdmin
-        .from('memories')
-        .select('*')
-        .eq('user_id', effectiveUserId)
-        .eq('soul_id', soulId);
-
-      const { data: mmRow } = await supabaseAdmin
-        .from('mind_maps')
-        .select('mind_map')
-        .eq('user_id', effectiveUserId)
-        .eq('soul_id', soulId)
-        .maybeSingle();
-
-      if (!soulRow) {
-        res.status(404).json({ error: 'Soul not found.' });
-        return;
-      }
-
-      const syntheticSoul: Soul = {
-        ...soulRow,
-        mindMap: mmRow?.mind_map || soulRow.mind_map || {},
-      };
-
-      const mappedMemories: MemoryItem[] = (memRows || []).map((r: Record<string, any>) => ({
-        id: r.id,
-        soulId: r.soul_id,
-        summary: r.summary,
-        category: r.category,
-        tier: r.tier,
-        importance: r.importance,
-        pinned: r.pinned,
-        embedding: r.embedding,
-        createdAt: new Date(r.created_at).getTime(),
-      }));
-
-      const result = graduateMemoriesToLorebook(mappedMemories, syntheticSoul, {
+    const effectiveUserId = userId || (req as unknown as { user?: { id: string } }).user?.id;
+    if (effectiveUserId) {
+      const result = await graduateMemoriesToLorebook(soulId, effectiveUserId, {
         targetMemoryIds: memoryIds,
         userName,
       });
-
-      if (result.graduatedMemoryIds.length > 0) {
-        const journalInserts = result.newJournals.map((j) => ({
-          id: `jour-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          user_id: effectiveUserId,
-          soul_id: soulId,
-          title: j.title,
-          keywords: j.keywords,
-          content: j.content,
-          pinned_always: j.pinnedAlways,
-        }));
-        await supabaseAdmin.from('journals').insert(journalInserts);
-
-        await supabaseAdmin
-          .from('memories')
-          .update({ tier: 'archived_lorebook', updated_at: new Date().toISOString() })
-          .eq('user_id', effectiveUserId)
-          .in('id', result.graduatedMemoryIds);
-
-        await supabaseAdmin.from('mind_maps').upsert(
-          {
-            user_id: effectiveUserId,
-            soul_id: soulId,
-            mind_map: result.updatedMindMap,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: 'user_id,soul_id' }
-        );
-      }
-
       res.json(result);
       return;
     }
