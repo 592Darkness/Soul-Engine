@@ -173,14 +173,131 @@ export interface SupabasePersonaRow {
   updated_at: string;
 }
 
-export interface SupabaseChatShortcutRow {
-  id: string;
-  user_id: string;
-  label: string;
-  command: string;
-  prompt: string;
-  created_at: string;
-  updated_at: string;
+const INLINE_BASE64_DATA_URI_RE = /^data:[^,]*;base64,/i;
+const INLINE_AUDIO_DATA_URI_RE = /^data:audio\//i;
+const INLINE_RASTER_IMAGE_DATA_URI_RE = /^data:image\/(?!svg\+xml;charset=)/i;
+
+export function isInlineBase64MediaDataUrl(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!/^data:/i.test(trimmed)) return false;
+  return (
+    INLINE_BASE64_DATA_URI_RE.test(trimmed) ||
+    INLINE_AUDIO_DATA_URI_RE.test(trimmed) ||
+    INLINE_RASTER_IMAGE_DATA_URI_RE.test(trimmed)
+  );
+}
+
+function stripInlineBase64Deep<T>(
+  value: T,
+  options?: { deleteStringKey?: boolean; seen?: WeakSet<object> }
+): T {
+  if (typeof value === 'string') {
+    return (isInlineBase64MediaDataUrl(value) ? '' : value) as unknown as T;
+  }
+  if (!value || typeof value !== 'object') {
+    return value;
+  }
+  const seen = options?.seen ?? new WeakSet<object>();
+  if (seen.has(value as object)) return value;
+  seen.add(value as object);
+
+  if (Array.isArray(value)) {
+    return value.map((item) => stripInlineBase64Deep(item, { ...options, seen })) as unknown as T;
+  }
+
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v === 'string') {
+      if (isInlineBase64MediaDataUrl(v)) {
+        if (!options?.deleteStringKey) {
+          out[k] = '';
+        }
+      } else {
+        out[k] = v;
+      }
+    } else if (v && typeof v === 'object') {
+      out[k] = stripInlineBase64Deep(v, { ...options, seen });
+    } else {
+      out[k] = v;
+    }
+  }
+  return out as T;
+}
+
+export function sanitizeSoulForCloud(soul: Soul): Soul {
+  const rec = soul as Soul & { avatar?: unknown; metadata?: unknown };
+  const next: Soul & { avatar?: unknown; metadata?: unknown } = { ...soul };
+  if (isInlineBase64MediaDataUrl(next.avatarUrl)) {
+    next.avatarUrl = '';
+  }
+  if (isInlineBase64MediaDataUrl(next.avatar)) {
+    next.avatar = '';
+  }
+  if (next.avatarConfig && typeof next.avatarConfig === 'object') {
+    const ac = { ...next.avatarConfig };
+    if (isInlineBase64MediaDataUrl(ac.portraitUrl)) {
+      ac.portraitUrl = '';
+    }
+    if (ac.anchors && typeof ac.anchors === 'object') {
+      const anchors = { ...ac.anchors };
+      for (const [k, v] of Object.entries(anchors)) {
+        if (isInlineBase64MediaDataUrl(v)) {
+          anchors[k as keyof typeof anchors] = '';
+        }
+      }
+      ac.anchors = anchors;
+    }
+    next.avatarConfig = ac;
+  }
+  if (next.metadata !== undefined) {
+    next.metadata = stripInlineBase64Deep(next.metadata, { deleteStringKey: false });
+  }
+  return stripInlineBase64Deep(next, { deleteStringKey: false });
+}
+
+export function sanitizeMessageForCloud(msg: ChatMessage): ChatMessage {
+  const raw = msg as ChatMessage & { voice_note?: unknown; metadata?: unknown };
+  const next: ChatMessage & { voice_note?: unknown; metadata?: unknown } = { ...msg };
+  if (next.voiceNote && typeof next.voiceNote === 'object') {
+    const vn = { ...next.voiceNote };
+    if (isInlineBase64MediaDataUrl(vn.audioDataUrl)) {
+      delete vn.audioDataUrl;
+    }
+    if (isInlineBase64MediaDataUrl(vn.audioUrl)) {
+      delete vn.audioUrl;
+    }
+    next.voiceNote = vn;
+  }
+  if (next.voice_note && typeof next.voice_note === 'object') {
+    const vnSnake = { ...(next.voice_note as Record<string, unknown>) };
+    if (isInlineBase64MediaDataUrl(vnSnake.audioDataUrl)) {
+      delete vnSnake.audioDataUrl;
+    }
+    if (isInlineBase64MediaDataUrl(vnSnake.audioUrl)) {
+      delete vnSnake.audioUrl;
+    }
+    if (isInlineBase64MediaDataUrl(vnSnake.audio_url)) {
+      delete vnSnake.audio_url;
+    }
+    next.voice_note = vnSnake;
+  }
+  if (isInlineBase64MediaDataUrl(next.audioUrl)) {
+    delete next.audioUrl;
+  }
+  if (isInlineBase64MediaDataUrl(next.imageUrl)) {
+    delete next.imageUrl;
+  }
+  if (next.metadata !== undefined) {
+    next.metadata = stripInlineBase64Deep(next.metadata, { deleteStringKey: true });
+  }
+  return stripInlineBase64Deep(next, { deleteStringKey: true });
+}
+
+export function sanitizeUserSettingsPayloadForCloud(
+  payload: CloudUserSettingsPayload
+): CloudUserSettingsPayload {
+  return stripInlineBase64Deep(payload, { deleteStringKey: false });
 }
 
 export interface SupabaseCommunitySoulRow {
@@ -295,7 +412,6 @@ export interface MigrationPlan {
   calendarEventsToUpsert: SupabaseCalendarEventRow[];
   branchesToUpsert: SupabaseChatBranchRow[];
   personasToUpsert: SupabasePersonaRow[];
-  shortcutsToUpsert: SupabaseChatShortcutRow[];
   mergedSettings: CloudUserSettingsPayload | null;
   totalItems: number;
 }
@@ -312,14 +428,15 @@ function parseMs(iso?: string | null, fallback = Date.now()): number {
 }
 
 export function serializeSoulRow(userId: string, soul: Soul): SupabaseSoulRow {
+  const sanitized = sanitizeSoulForCloud(soul);
   const normalized: Soul = {
-    ...soul,
-    category: soul.category || 'Creative',
+    ...sanitized,
+    category: sanitized.category || 'Creative',
     permissions: {
       ...DEFAULT_SOUL_PERMISSIONS,
-      ...(soul.permissions || {}),
+      ...(sanitized.permissions || {}),
     },
-    mindMap: normalizeMindMap(soul.mindMap, soul.updatedAt || Date.now()),
+    mindMap: normalizeMindMap(sanitized.mindMap, sanitized.updatedAt || Date.now()),
   };
   return {
     id: soul.id,
@@ -450,17 +567,20 @@ function normalizeVoiceNote(
   const audioUrl = typeof v.audioUrl === 'string' && v.audioUrl.trim() ? v.audioUrl.trim() : '';
   const audioDataUrl =
     typeof v.audioDataUrl === 'string' && v.audioDataUrl.trim() ? v.audioDataUrl.trim() : '';
+  const transcript = typeof v.transcript === 'string' ? v.transcript : '';
+  const durationSec = typeof v.durationSec === 'number' && Number.isFinite(v.durationSec) ? v.durationSec : 0;
+  const voiceName = typeof v.voiceName === 'string' ? v.voiceName : '';
 
-  if (!audioUrl && !audioDataUrl) return undefined;
+  if (!audioUrl && !audioDataUrl && !transcript && durationSec <= 0 && !voiceName) return undefined;
 
   const includeDataUrl = Boolean(audioDataUrl) && !(options?.preferUrlOnly && audioUrl);
 
   return {
     ...(audioUrl ? { audioUrl } : {}),
     ...(includeDataUrl ? { audioDataUrl } : {}),
-    durationSec: typeof v.durationSec === 'number' && Number.isFinite(v.durationSec) ? v.durationSec : 0,
-    transcript: typeof v.transcript === 'string' ? v.transcript : '',
-    voiceName: typeof v.voiceName === 'string' ? v.voiceName : '',
+    durationSec,
+    transcript,
+    voiceName,
   };
 }
 
@@ -474,14 +594,15 @@ export function serializeSoulMetadataPatch(
   updatedAtIso: string;
 } {
   const includePortrait = options?.includePortrait ?? false;
+  const sanitized = sanitizeSoulForCloud(soul);
   const normalized: Soul = {
-    ...soul,
-    category: soul.category || 'Creative',
+    ...sanitized,
+    category: sanitized.category || 'Creative',
     permissions: {
       ...DEFAULT_SOUL_PERMISSIONS,
-      ...(soul.permissions || {}),
+      ...(sanitized.permissions || {}),
     },
-    mindMap: normalizeMindMap(soul.mindMap, soul.updatedAt || Date.now()),
+    mindMap: normalizeMindMap(sanitized.mindMap, sanitized.updatedAt || Date.now()),
   };
 
   const {
@@ -496,13 +617,16 @@ export function serializeSoulMetadataPatch(
     ...restAvatarConfig
   } = avatarConfig;
 
-  const metadataPatch: Record<string, unknown> = {
-    ...restSoul,
-    avatarConfig: includePortrait
-      ? avatarConfig
-      : restAvatarConfig,
-    ...(includePortrait ? { avatarUrl } : {}),
-  };
+  const metadataPatch: Record<string, unknown> = stripInlineBase64Deep(
+    {
+      ...restSoul,
+      avatarConfig: includePortrait
+        ? avatarConfig
+        : restAvatarConfig,
+      ...(includePortrait ? { avatarUrl } : {}),
+    },
+    { deleteStringKey: false }
+  );
 
   return {
     name: normalized.name,
@@ -517,6 +641,7 @@ export function mergeMetadataPatchWithExistingSoulData(
   metadataPatch: Record<string, unknown>,
   fallbackSoul?: Soul
 ): Record<string, unknown> {
+  const sanitizedFallback = fallbackSoul ? sanitizeSoulForCloud(fallbackSoul) : undefined;
   const existing = existingData && typeof existingData === 'object' ? existingData : {};
   const existingAvatarConfig =
     existing.avatarConfig && typeof existing.avatarConfig === 'object'
@@ -532,21 +657,21 @@ export function mergeMetadataPatchWithExistingSoulData(
       ? metadataPatch.avatarUrl
       : 'avatarUrl' in existing
         ? existing.avatarUrl
-        : fallbackSoul?.avatarUrl;
+        : sanitizedFallback?.avatarUrl;
 
   const preservedPortraitUrl =
     patchAvatarConfig && 'portraitUrl' in patchAvatarConfig
       ? patchAvatarConfig.portraitUrl
       : 'portraitUrl' in existingAvatarConfig
         ? existingAvatarConfig.portraitUrl
-        : fallbackSoul?.avatarConfig?.portraitUrl;
+        : sanitizedFallback?.avatarConfig?.portraitUrl;
 
   const preservedMindMap =
     'mindMap' in metadataPatch
       ? metadataPatch.mindMap
       : 'mindMap' in existing
         ? existing.mindMap
-        : fallbackSoul?.mindMap;
+        : sanitizedFallback?.mindMap;
 
   const mergedAvatarConfig: Record<string, unknown> = {
     ...existingAvatarConfig,
@@ -554,13 +679,16 @@ export function mergeMetadataPatchWithExistingSoulData(
     ...(preservedPortraitUrl !== undefined ? { portraitUrl: preservedPortraitUrl } : {}),
   };
 
-  return {
-    ...existing,
-    ...metadataPatch,
-    avatarConfig: mergedAvatarConfig,
-    ...(preservedAvatarUrl !== undefined ? { avatarUrl: preservedAvatarUrl } : {}),
-    ...(preservedMindMap !== undefined ? { mindMap: preservedMindMap } : {}),
-  };
+  return stripInlineBase64Deep(
+    {
+      ...existing,
+      ...metadataPatch,
+      avatarConfig: mergedAvatarConfig,
+      ...(preservedAvatarUrl !== undefined ? { avatarUrl: preservedAvatarUrl } : {}),
+      ...(preservedMindMap !== undefined ? { mindMap: preservedMindMap } : {}),
+    },
+    { deleteStringKey: false }
+  );
 }
 
 export function normalizeAudioDurationInteger(duration: unknown): number | null {
@@ -575,11 +703,12 @@ export function serializeMessageRow(
   soulId: string,
   msg: ChatMessage
 ): SupabaseMessageRow {
-  const normalizedVoiceNote = normalizeVoiceNote(msg.voiceNote, { preferUrlOnly: true });
-  const { voiceNote: _ignoredVoiceNote, ...restMsg } = msg;
+  const sanitizedMsg = sanitizeMessageForCloud(msg);
+  const normalizedVoiceNote = normalizeVoiceNote(sanitizedMsg.voiceNote, { preferUrlOnly: true });
+  const { voiceNote: _ignoredVoiceNote, ...restMsg } = sanitizedMsg;
   const resolvedAudioUrl =
     normalizedVoiceNote?.audioUrl ||
-    (typeof msg.audioUrl === 'string' && msg.audioUrl.trim() ? msg.audioUrl.trim() : '');
+    (typeof sanitizedMsg.audioUrl === 'string' && sanitizedMsg.audioUrl.trim() ? sanitizedMsg.audioUrl.trim() : '');
   const resolvedDuration = normalizeAudioDurationInteger(normalizedVoiceNote?.durationSec);
   const includeOptionalAudio = Boolean(resolvedAudioUrl) || resolvedDuration !== null;
   return {
@@ -718,6 +847,7 @@ export function serializeGroupMessageRow(
   groupId: string,
   msg: ChatMessage
 ): SupabaseGroupMessageRow {
+  const sanitizedMsg = sanitizeMessageForCloud(msg);
   return {
     id: msg.id,
     user_id: userId,
@@ -725,7 +855,7 @@ export function serializeGroupMessageRow(
     role: msg.role === 'soul' ? 'soul' : 'user',
     speaker_soul_id: msg.speakerSoulId || null,
     content: getActiveMessageText(msg),
-    data: msg,
+    data: sanitizedMsg,
     created_at: toIso(msg.createdAt),
   };
 }
@@ -813,6 +943,8 @@ export function deserializeMemoryRow(row: Partial<SupabaseMemoryRow>): MemoryIte
 
 export function serializeJournalRow(userId: string, entry: JournalEntry): SupabaseJournalRow {
   const iso = toIso(entry.createdAt);
+  const safePhotoUrl =
+    entry.photoUrl && !isInlineBase64MediaDataUrl(entry.photoUrl) ? String(entry.photoUrl) : null;
   return {
     id: entry.id,
     user_id: userId,
@@ -820,7 +952,7 @@ export function serializeJournalRow(userId: string, entry: JournalEntry): Supaba
     title: String(entry.title || ''),
     keywords: Array.isArray(entry.keywords) ? entry.keywords.map(String) : [],
     content: String(entry.content || ''),
-    photo_url: entry.photoUrl ? String(entry.photoUrl) : null,
+    photo_url: safePhotoUrl,
     pinned_always: Boolean(entry.pinnedAlways),
     created_at: iso,
     updated_at: iso,
@@ -919,7 +1051,7 @@ export function serializeChatBranchRow(
     user_id: userId,
     soul_id: branch.soulId,
     title: String(branch.title || 'Saved thread'),
-    messages: Array.isArray(branch.messages) ? branch.messages : [],
+    messages: Array.isArray(branch.messages) ? branch.messages.map(sanitizeMessageForCloud) : [],
     created_at: iso,
     updated_at: iso,
   };
@@ -942,13 +1074,17 @@ export function deserializeChatBranchRow(
 
 export function serializePersonaRow(userId: string, persona: UserPersona): SupabasePersonaRow {
   const nowIso = new Date().toISOString();
+  const safeAvatarUrl =
+    persona.avatarUrl && !isInlineBase64MediaDataUrl(persona.avatarUrl)
+      ? String(persona.avatarUrl)
+      : null;
   return {
     id: persona.id,
     user_id: userId,
     name: String(persona.name || 'User'),
     pronouns: String(persona.pronouns || 'they/them'),
     bio: String(persona.bio || ''),
-    avatar_url: persona.avatarUrl ? String(persona.avatarUrl) : null,
+    avatar_url: safeAvatarUrl,
     created_at: nowIso,
     updated_at: nowIso,
   };
@@ -963,35 +1099,6 @@ export function deserializePersonaRow(row: Partial<SupabasePersonaRow>): UserPer
     pronouns: String(row.pronouns || 'they/them'),
     bio: String(row.bio || ''),
     ...(row.avatar_url ? { avatarUrl: String(row.avatar_url) } : {}),
-  };
-}
-
-export function serializeChatShortcutRow(
-  userId: string,
-  shortcut: ChatShortcut
-): SupabaseChatShortcutRow {
-  const nowIso = new Date().toISOString();
-  return {
-    id: shortcut.id,
-    user_id: userId,
-    label: String(shortcut.label || ''),
-    command: String(shortcut.command || ''),
-    prompt: String(shortcut.prompt || ''),
-    created_at: nowIso,
-    updated_at: nowIso,
-  };
-}
-
-export function deserializeChatShortcutRow(
-  row: Partial<SupabaseChatShortcutRow>
-): ChatShortcut | null {
-  const id = String(row.id || '').trim();
-  if (!id) return null;
-  return {
-    id,
-    label: String(row.label || ''),
-    command: String(row.command || ''),
-    prompt: String(row.prompt || ''),
   };
 }
 
@@ -1037,7 +1144,7 @@ export function sanitizeUserSettingsForCloud(state: SoulEngineState): CloudUserS
 
   const normalizedSettings = normalizeAppSettingsModels(state.settings, state.settings);
   const personal = state.personalContext;
-  return {
+  return sanitizeUserSettingsPayloadForCloud({
     appSettings: {
       ...normalizedSettings,
       timeZone: detectedTimeZone,
@@ -1070,7 +1177,7 @@ export function sanitizeUserSettingsForCloud(state: SoulEngineState): CloudUserS
     activeSoulId: state.activeSoulId,
     activeGroupId: state.activeGroupId,
     activePersonaId: state.activePersonaId,
-  };
+  });
 }
 
 function mergeById<T extends { id: string }>(remote: T[] = [], secondary: T[] = []): T[] {
@@ -1465,12 +1572,6 @@ export function planLocalToCloudMigration(
     .filter((p) => !remotePersonaIds.has(p.id))
     .map((p) => serializePersonaRow(userId, p));
 
-  const remoteShortcutIds = new Set((remote.shortcuts || []).map((s) => s.id));
-  const combinedShortcuts = mergeById(localState.shortcuts, r?.shortcuts || []);
-  const shortcutsToUpsert = combinedShortcuts
-    .filter((s) => !remoteShortcutIds.has(s.id))
-    .map((s) => serializeChatShortcutRow(userId, s));
-
   const localPayload = sanitizeUserSettingsForCloud(localState);
   let mergedSettings: CloudUserSettingsPayload | null = null;
 
@@ -1545,7 +1646,6 @@ export function planLocalToCloudMigration(
     calendarEventsToUpsert.length +
     branchesToUpsert.length +
     personasToUpsert.length +
-    shortcutsToUpsert.length +
     (mergedSettings ? 1 : 0);
 
   return {
@@ -1560,7 +1660,6 @@ export function planLocalToCloudMigration(
     calendarEventsToUpsert,
     branchesToUpsert,
     personasToUpsert,
-    shortcutsToUpsert,
     mergedSettings,
     totalItems,
   };

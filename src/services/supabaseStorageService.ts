@@ -11,7 +11,6 @@ import type {
   CalendarEvent,
   ChatBranch,
   ChatMessage,
-  ChatShortcut,
   DiaryEntry,
   GroupRoom,
   JournalEntry,
@@ -25,7 +24,6 @@ import {
   classifySupabaseSyncError,
   deserializeCalendarEventRow,
   deserializeChatBranchRow,
-  deserializeChatShortcutRow,
   deserializeDiaryRow,
   deserializeGroupMessageRow,
   deserializeGroupRow,
@@ -36,12 +34,13 @@ import {
   deserializeMindMapRow,
   deserializePersonaRow,
   deserializeSoulRow,
+  isInlineBase64MediaDataUrl,
   mergeMetadataPatchWithExistingSoulData,
   planLocalToCloudMigration,
   sanitizeUserSettingsForCloud,
+  sanitizeUserSettingsPayloadForCloud,
   serializeCalendarEventRow,
   serializeChatBranchRow,
-  serializeChatShortcutRow,
   serializeDiaryRow,
   serializeGroupMessageRow,
   serializeGroupRow,
@@ -58,7 +57,6 @@ import {
   type JoinedSupabaseSoulRow,
   type SupabaseCalendarEventRow,
   type SupabaseChatBranchRow,
-  type SupabaseChatShortcutRow,
   type SupabaseCommunitySoulRow,
   type SupabaseDiaryRow,
   type SupabaseGroupMessageRow,
@@ -1197,7 +1195,6 @@ export async function fetchUserCloudState(
       calendarEventsRes,
       branchesRes,
       personasRes,
-      shortcutsRes,
       settingsRes,
     ] = await Promise.all([
       client
@@ -1247,7 +1244,7 @@ export async function fetchUserCloudState(
         .eq('user_id', userId),
       client
         .from('memories')
-        .select('id, user_id, soul_id, summary, category, tier, importance, pinned, embedding, created_at, updated_at')
+        .select('id, user_id, soul_id, summary, category, tier, importance, pinned, created_at, updated_at')
         .eq('user_id', userId)
         .order('created_at', { ascending: false }),
       client
@@ -1276,11 +1273,6 @@ export async function fetchUserCloudState(
         .eq('user_id', userId)
         .order('created_at', { ascending: true }),
       client
-        .from('chat_shortcuts')
-        .select('id, user_id, label, command, prompt, created_at, updated_at')
-        .eq('user_id', userId)
-        .order('created_at', { ascending: true }),
-      client
         .from('user_settings')
         .select('user_id, settings, updated_at')
         .eq('user_id', userId)
@@ -1298,7 +1290,6 @@ export async function fetchUserCloudState(
     assertNoError(calendarEventsRes);
     assertNoError(branchesRes);
     assertNoError(personasRes);
-    assertNoError(shortcutsRes);
     assertNoError(settingsRes);
 
     const souls: Soul[] = ((soulsRes.data || []) as SupabaseSoulRow[])
@@ -1369,10 +1360,6 @@ export async function fetchUserCloudState(
       .map(deserializePersonaRow)
       .filter((p): p is UserPersona => Boolean(p));
 
-    const shortcuts: ChatShortcut[] = ((shortcutsRes.data || []) as SupabaseChatShortcutRow[])
-      .map(deserializeChatShortcutRow)
-      .filter((s): s is ChatShortcut => Boolean(s));
-
     const settingsRow = settingsRes.data
       ? ((settingsRes.data as SupabaseUserSettingsRow).settings ?? null)
       : null;
@@ -1388,7 +1375,7 @@ export async function fetchUserCloudState(
       calendarEvents,
       branches,
       personas,
-      shortcuts,
+      shortcuts: [],
       settingsRow,
     };
   });
@@ -1455,10 +1442,10 @@ export async function fetchPaginatedSoulMessages(
 
 /**
  * Fetches a single Soul and its related data in parallel:
- * 1) Single joined PostgREST query on `souls` embedding `mind_maps(*)`, `memories(*)`,
- *    `diaries(*)`, `calendar_events(*)`, and `chat_branches(*)`.
+ * 1) Single joined PostgREST query on `souls` embedding `mind_maps(...)`, lightweight
+ *    `memories(...)` (omitting `embedding`), `diaries(...)`, `calendar_events(...)`, and `chat_branches(...)`.
  * 2) `journals` scoped to `[soulId, 'global']` (no FK on journals so 'global' works).
- * 3) Latest `messageLimit` (default 40) rows from `messages` in descending index order.
+ * 3) Latest `messageLimit` (default 60) rows from `messages` in descending index order.
  */
 export async function fetchSoulBundle(
   client: SupabaseClient,
@@ -1472,7 +1459,7 @@ export async function fetchSoulBundle(
       client
         .from('souls')
         .select(
-          'id, user_id, name, category, data, created_at, updated_at, mind_maps(user_id, soul_id, mind_map, updated_at), memories(id, user_id, soul_id, summary, category, tier, importance, pinned, embedding, created_at, updated_at), diaries(id, user_id, soul_id, date_str, title, entry, mood, created_at, updated_at), calendar_events(id, user_id, soul_id, title, date_time_iso, notes, source, google_event_id, created_at, updated_at), chat_branches(id, user_id, soul_id, title, messages, created_at, updated_at)'
+          'id, user_id, name, category, data, created_at, updated_at, mind_maps(user_id, soul_id, mind_map, updated_at), memories(id, user_id, soul_id, summary, category, tier, importance, pinned, created_at, updated_at), diaries(id, user_id, soul_id, date_str, title, entry, mood, created_at, updated_at), calendar_events(id, user_id, soul_id, title, date_time_iso, notes, source, google_event_id, created_at, updated_at), chat_branches(id, user_id, soul_id, title, messages, created_at, updated_at)'
         )
         .eq('user_id', userId)
         .eq('id', soulId)
@@ -1523,8 +1510,8 @@ export async function fetchSoulBundle(
 
 /**
  * Lightweight cloud boot query: loads Soul roster (+ mind_maps for studio overview),
- * groups/group_messages, personas, shortcuts, and user_settings in parallel, then
- * hydrates only the active Soul's joined bundle + latest 40 messages.
+ * groups/group_messages, personas, and user_settings in parallel, then
+ * hydrates only the active Soul's joined bundle + latest messages.
  */
 export async function fetchUserCloudBootState(
   client: SupabaseClient,
@@ -1536,7 +1523,7 @@ export async function fetchUserCloudBootState(
       ? fetchSoulBundle(client, userId, preferredSoulId).catch(() => null)
       : Promise.resolve(null);
 
-    const [soulsRes, groupsRes, groupMessagesRes, personasRes, shortcutsRes, settingsRes, prefetchedBundle] =
+    const [soulsRes, groupsRes, groupMessagesRes, personasRes, settingsRes, prefetchedBundle] =
       await Promise.all([
         client
           .from('souls')
@@ -1561,11 +1548,6 @@ export async function fetchUserCloudBootState(
           .eq('user_id', userId)
           .order('created_at', { ascending: true }),
         client
-          .from('chat_shortcuts')
-          .select('id, user_id, label, command, prompt, created_at, updated_at')
-          .eq('user_id', userId)
-          .order('created_at', { ascending: true }),
-        client
           .from('user_settings')
           .select('user_id, settings, updated_at')
           .eq('user_id', userId)
@@ -1577,7 +1559,6 @@ export async function fetchUserCloudBootState(
     assertNoError(groupsRes);
     assertNoError(groupMessagesRes);
     assertNoError(personasRes);
-    assertNoError(shortcutsRes);
     assertNoError(settingsRes);
 
     const souls: Soul[] = ((soulsRes.data || []) as JoinedSupabaseSoulRow[])
@@ -1605,10 +1586,6 @@ export async function fetchUserCloudBootState(
       .map(deserializePersonaRow)
       .filter((p): p is UserPersona => Boolean(p));
 
-    const shortcuts: ChatShortcut[] = ((shortcutsRes.data || []) as SupabaseChatShortcutRow[])
-      .map(deserializeChatShortcutRow)
-      .filter((s): s is ChatShortcut => Boolean(s));
-
     const settingsRow = settingsRes.data
       ? ((settingsRes.data as SupabaseUserSettingsRow).settings ?? null)
       : null;
@@ -1633,7 +1610,7 @@ export async function fetchUserCloudBootState(
         souls,
         groups,
         personas,
-        shortcuts,
+        shortcuts: [],
         settingsRow,
         activeSoulId: targetSoulId,
       },
@@ -1664,7 +1641,46 @@ export async function runFirstTimeLocalMigration(
   localState: SoulEngineState,
   remoteSnapshot: CloudStateSnapshot
 ): Promise<{ snapshot: CloudStateSnapshot; migratedItems: number }> {
-  const plan = planLocalToCloudMigration(userId, localState, remoteSnapshot);
+  const remoteSoulIds = new Set(remoteSnapshot.souls.map((s) => s.id));
+  const offloadedSouls = await Promise.all(
+    localState.souls.map((s) =>
+      remoteSoulIds.has(s.id) ? Promise.resolve(s) : offloadSoulAssetsForCloud(client, userId, s)
+    )
+  );
+  const offloadedThreads: Record<string, ChatMessage[]> = {};
+  for (const [soulId, msgs] of Object.entries(localState.threads)) {
+    const remoteMsgIds = new Set((remoteSnapshot.threads[soulId] || []).map((m) => m.id));
+    offloadedThreads[soulId] = await Promise.all(
+      msgs.map((m) =>
+        remoteMsgIds.has(m.id)
+          ? Promise.resolve(m)
+          : offloadMessageAssetsForCloud(client, userId, soulId, m)
+      )
+    );
+  }
+  const remoteGroupsById = new Map(remoteSnapshot.groups.map((g) => [g.id, g]));
+  const offloadedGroups: GroupRoom[] = await Promise.all(
+    localState.groups.map(async (g) => {
+      const existingGroup = remoteGroupsById.get(g.id);
+      const remoteGroupMsgIds = new Set((existingGroup?.messages || []).map((m) => m.id));
+      const messages = await Promise.all(
+        g.messages.map((m) =>
+          remoteGroupMsgIds.has(m.id)
+            ? Promise.resolve(m)
+            : offloadMessageAssetsForCloud(client, userId, `group_${g.id}`, m)
+        )
+      );
+      return { ...g, messages };
+    })
+  );
+  const offloadedState: SoulEngineState = {
+    ...localState,
+    souls: offloadedSouls,
+    threads: offloadedThreads,
+    groups: offloadedGroups,
+  };
+
+  const plan = planLocalToCloudMigration(userId, offloadedState, remoteSnapshot);
   if (plan.totalItems === 0) {
     markCloudMigrationCompleted(userId);
     return { snapshot: remoteSnapshot, migratedItems: 0 };
@@ -1710,9 +1726,6 @@ export async function runFirstTimeLocalMigration(
   }
   if (plan.personasToUpsert.length > 0) {
     childTasks.push(upsertInChunks(client, 'personas', plan.personasToUpsert, 'user_id,id'));
-  }
-  if (plan.shortcutsToUpsert.length > 0) {
-    childTasks.push(upsertInChunks(client, 'chat_shortcuts', plan.shortcutsToUpsert, 'user_id,id'));
   }
   if (plan.mergedSettings) {
     childTasks.push(upsertUserSettings(client, userId, plan.mergedSettings));
@@ -1794,12 +1807,335 @@ export function isMergeSoulMetadataRpcMissingError(err: unknown): boolean {
   );
 }
 
+function sanitizeStorageSegment(value: string, fallback: string): string {
+  const clean = value.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
+  return clean || fallback;
+}
+
+function inferMimeExtension(mimeType: string, fallbackKind: 'audio' | 'image'): string {
+  const lower = mimeType.toLowerCase();
+  if (lower.includes('webp')) return 'webp';
+  if (lower.includes('jpeg') || lower.includes('jpg')) return 'jpg';
+  if (lower.includes('png')) return 'png';
+  if (lower.includes('gif')) return 'gif';
+  if (lower.includes('svg')) return 'svg';
+  if (lower.includes('mpeg') || lower.includes('mp3')) return 'mp3';
+  if (lower.includes('ogg')) return 'ogg';
+  if (lower.includes('webm')) return 'webm';
+  if (lower.includes('mp4') || lower.includes('m4a')) return 'm4a';
+  if (lower.includes('wav')) return 'wav';
+  return fallbackKind === 'audio' ? 'wav' : 'png';
+}
+
+function decodeInlineDataUrl(dataUrl: string): { blob: Blob; mimeType: string } | null {
+  if (!isInlineBase64MediaDataUrl(dataUrl)) return null;
+  const trimmed = dataUrl.trim();
+  const commaIdx = trimmed.indexOf(',');
+  if (commaIdx < 0) return null;
+  const header = trimmed.slice(5, commaIdx);
+  const body = trimmed.slice(commaIdx + 1);
+  const semiIdx = header.indexOf(';');
+  const mimeType =
+    (semiIdx >= 0 ? header.slice(0, semiIdx) : header).trim() || 'application/octet-stream';
+  const isBase64 = header.toLowerCase().includes(';base64');
+
+  try {
+    if (isBase64) {
+      const clean = body.replace(/\s+/g, '');
+      if (typeof atob === 'function') {
+        const binary = atob(clean);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        return { blob: new Blob([bytes], { type: mimeType }), mimeType };
+      }
+      if (typeof Buffer !== 'undefined') {
+        const buf = Buffer.from(clean, 'base64');
+        return { blob: new Blob([buf], { type: mimeType }), mimeType };
+      }
+      return null;
+    }
+    const decoded = decodeURIComponent(body);
+    return { blob: new Blob([decoded], { type: mimeType }), mimeType };
+  } catch {
+    return null;
+  }
+}
+
+async function offloadInlineDataUrl(
+  client: SupabaseClient,
+  userId: string,
+  dataUrl: string,
+  relativePathWithoutExt: string,
+  fallbackKind: 'audio' | 'image',
+  cache?: Map<string, string>
+): Promise<string | null> {
+  if (!userId || !isInlineBase64MediaDataUrl(dataUrl)) return null;
+  const cached = cache?.get(dataUrl);
+  if (cached) return cached;
+
+  const storage = (client as unknown as { storage?: { from?: unknown } }).storage;
+  if (!storage || typeof storage.from !== 'function') {
+    return null;
+  }
+
+  const decoded = decodeInlineDataUrl(dataUrl);
+  if (!decoded) return null;
+
+  const ext = inferMimeExtension(decoded.mimeType, fallbackKind);
+  const cleanRel = relativePathWithoutExt.replace(/^\/+/, '');
+  const objectPath = `${userId}/${cleanRel}.${ext}`;
+
+  try {
+    const publicUrl = await uploadSoulAssetAtPath(client, objectPath, decoded.blob, {
+      contentType: decoded.mimeType,
+      cacheControl: '31536000',
+    });
+    cache?.set(dataUrl, publicUrl);
+    return publicUrl;
+  } catch {
+    return null;
+  }
+}
+
+async function offloadNestedMediaInValue<T>(
+  client: SupabaseClient,
+  userId: string,
+  value: T,
+  basePath: string,
+  cache: Map<string, string>
+): Promise<T> {
+  if (typeof value === 'string') {
+    if (!isInlineBase64MediaDataUrl(value)) return value;
+    const isAudio = value.trim().toLowerCase().startsWith('data:audio/');
+    const uploaded = await offloadInlineDataUrl(
+      client,
+      userId,
+      value,
+      basePath,
+      isAudio ? 'audio' : 'image',
+      cache
+    );
+    return (uploaded ?? '') as unknown as T;
+  }
+  if (!value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) {
+    const out = await Promise.all(
+      value.map((item, idx) =>
+        offloadNestedMediaInValue(client, userId, item, `${basePath}_${idx}`, cache)
+      )
+    );
+    return out as unknown as T;
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    const safeKey = sanitizeStorageSegment(k, 'field');
+    out[k] = await offloadNestedMediaInValue(client, userId, v, `${basePath}_${safeKey}`, cache);
+  }
+  return out as T;
+}
+
+export async function offloadSoulAssetsForCloud(
+  client: SupabaseClient,
+  userId: string,
+  soul: Soul
+): Promise<Soul> {
+  const safeSoulId = sanitizeStorageSegment(soul.id, 'soul');
+  const cache = new Map<string, string>();
+  const stamp = Date.now();
+  const next: Soul & { avatar?: unknown; metadata?: unknown } = { ...soul };
+
+  if (isInlineBase64MediaDataUrl(next.avatarUrl)) {
+    const url = await offloadInlineDataUrl(
+      client,
+      userId,
+      next.avatarUrl,
+      `portraits/${safeSoulId}_${stamp}`,
+      'image',
+      cache
+    );
+    next.avatarUrl = url ?? '';
+  }
+
+  if (isInlineBase64MediaDataUrl(next.avatar)) {
+    const url = await offloadInlineDataUrl(
+      client,
+      userId,
+      next.avatar,
+      `portraits/${safeSoulId}_avatar_${stamp}`,
+      'image',
+      cache
+    );
+    next.avatar = url ?? '';
+  }
+
+  if (next.avatarConfig && typeof next.avatarConfig === 'object') {
+    const ac = { ...next.avatarConfig };
+    if (isInlineBase64MediaDataUrl(ac.portraitUrl)) {
+      const url = await offloadInlineDataUrl(
+        client,
+        userId,
+        ac.portraitUrl,
+        `portraits/${safeSoulId}_${stamp}`,
+        'image',
+        cache
+      );
+      ac.portraitUrl = url ?? '';
+    }
+    if (ac.anchors && typeof ac.anchors === 'object') {
+      const anchors = { ...ac.anchors };
+      for (const [angle, val] of Object.entries(anchors)) {
+        if (isInlineBase64MediaDataUrl(val)) {
+          const url = await offloadInlineDataUrl(
+            client,
+            userId,
+            val,
+            `${safeSoulId}/anchors/${sanitizeStorageSegment(angle, 'anchor')}_${stamp}`,
+            'image',
+            cache
+          );
+          anchors[angle as keyof typeof anchors] = url ?? '';
+        }
+      }
+      ac.anchors = anchors;
+    }
+    next.avatarConfig = ac;
+  }
+
+  if (next.metadata && typeof next.metadata === 'object') {
+    next.metadata = await offloadNestedMediaInValue(
+      client,
+      userId,
+      next.metadata,
+      `${safeSoulId}/metadata/meta_${stamp}`,
+      cache
+    );
+  }
+
+  return next;
+}
+
+export async function offloadMessageAssetsForCloud(
+  client: SupabaseClient,
+  userId: string,
+  soulId: string,
+  msg: ChatMessage
+): Promise<ChatMessage> {
+  const safeSoulId = sanitizeStorageSegment(soulId || 'soul', 'soul');
+  const safeMsgId = sanitizeStorageSegment(msg.id || 'msg', 'msg');
+  const cache = new Map<string, string>();
+  const stamp = Date.now();
+  const next: ChatMessage & { voice_note?: Record<string, unknown>; metadata?: unknown } = {
+    ...msg,
+  };
+
+  if (next.voiceNote && typeof next.voiceNote === 'object') {
+    const vn = { ...next.voiceNote };
+    const inlineAudio =
+      (isInlineBase64MediaDataUrl(vn.audioUrl) ? vn.audioUrl : '') ||
+      (isInlineBase64MediaDataUrl(vn.audioDataUrl) ? vn.audioDataUrl : '');
+    if (inlineAudio) {
+      const uploadedUrl = await offloadInlineDataUrl(
+        client,
+        userId,
+        inlineAudio,
+        `voice-notes/${safeSoulId}/${safeMsgId}`,
+        'audio',
+        cache
+      );
+      if (uploadedUrl) {
+        vn.audioUrl = uploadedUrl;
+      } else if (isInlineBase64MediaDataUrl(vn.audioUrl)) {
+        delete vn.audioUrl;
+      }
+      delete vn.audioDataUrl;
+    }
+    next.voiceNote = vn;
+  }
+
+  if (next.voice_note && typeof next.voice_note === 'object') {
+    const vnSnake = { ...next.voice_note };
+    const inlineSnake =
+      (isInlineBase64MediaDataUrl(vnSnake.audioUrl) ? vnSnake.audioUrl : '') ||
+      (isInlineBase64MediaDataUrl(vnSnake.audio_url) ? vnSnake.audio_url : '') ||
+      (isInlineBase64MediaDataUrl(vnSnake.audioDataUrl) ? vnSnake.audioDataUrl : '');
+    if (inlineSnake) {
+      const uploadedUrl = await offloadInlineDataUrl(
+        client,
+        userId,
+        inlineSnake,
+        `voice-notes/${safeSoulId}/${safeMsgId}`,
+        'audio',
+        cache
+      );
+      if (uploadedUrl && !next.voiceNote?.audioUrl) {
+        next.voiceNote = {
+          durationSec: Number(vnSnake.durationSec ?? vnSnake.duration_sec ?? 0) || 0,
+          transcript: String(vnSnake.transcript || ''),
+          voiceName: String(vnSnake.voiceName ?? vnSnake.voice_name ?? ''),
+          ...next.voiceNote,
+          audioUrl: uploadedUrl,
+        };
+      }
+    }
+    delete next.voice_note;
+  }
+
+  if (isInlineBase64MediaDataUrl(next.audioUrl)) {
+    const uploadedUrl = await offloadInlineDataUrl(
+      client,
+      userId,
+      next.audioUrl,
+      `voice-notes/${safeSoulId}/${safeMsgId}`,
+      'audio',
+      cache
+    );
+    if (uploadedUrl) {
+      next.audioUrl = uploadedUrl;
+    } else {
+      delete next.audioUrl;
+    }
+  } else if (next.voiceNote?.audioUrl && isInlineBase64MediaDataUrl(msg.audioUrl)) {
+    next.audioUrl = next.voiceNote.audioUrl;
+  }
+
+  if (isInlineBase64MediaDataUrl(next.imageUrl)) {
+    const uploadedUrl = await offloadInlineDataUrl(
+      client,
+      userId,
+      next.imageUrl,
+      `${safeSoulId}/chat/${safeMsgId}_${stamp}`,
+      'image',
+      cache
+    );
+    if (uploadedUrl) {
+      next.imageUrl = uploadedUrl;
+    } else {
+      delete next.imageUrl;
+    }
+  }
+
+  if (next.metadata && typeof next.metadata === 'object') {
+    next.metadata = await offloadNestedMediaInValue(
+      client,
+      userId,
+      next.metadata,
+      `${safeSoulId}/chat/${safeMsgId}_meta_${stamp}`,
+      cache
+    );
+  }
+
+  return next;
+}
+
 export async function upsertSoul(
   client: SupabaseClient,
   userId: string,
   soul: Soul
 ): Promise<void> {
-  const row = serializeSoulRow(userId, soul);
+  const preparedSoul = await offloadSoulAssetsForCloud(client, userId, soul);
+  const row = serializeSoulRow(userId, preparedSoul);
   await withSupabaseRetry(async () => {
     const res = await client.from('souls').upsert(row, { onConflict: 'user_id,id' });
     assertNoError(res);
@@ -1811,7 +2147,13 @@ export async function updateSoulMetadataDirect(
   userId: string,
   soul: Soul
 ): Promise<void> {
-  const patch = serializeSoulMetadataPatch(soul, { includePortrait: false });
+  const preparedSoul = await offloadSoulAssetsForCloud(client, userId, soul);
+  const hadPortraitOrAvatarUpdate =
+    preparedSoul.avatarUrl !== soul.avatarUrl ||
+    preparedSoul.avatarConfig?.portraitUrl !== soul.avatarConfig?.portraitUrl;
+  const patch = serializeSoulMetadataPatch(preparedSoul, {
+    includePortrait: hadPortraitOrAvatarUpdate,
+  });
   const existingRes = await client
     .from('souls')
     .select('data')
@@ -1831,7 +2173,7 @@ export async function updateSoulMetadataDirect(
   const mergedData = mergeMetadataPatchWithExistingSoulData(
     existingData,
     patch.metadataPatch,
-    soul
+    preparedSoul
   );
 
   const updated = await withSupabaseRetry(async () => {
@@ -1855,7 +2197,7 @@ export async function updateSoulMetadataDirect(
   }
 
   // Row did not exist yet; create it safely
-  await upsertSoul(client, userId, soul);
+  await upsertSoul(client, userId, preparedSoul);
 }
 
 export async function upsertSoulMetadataOnly(
@@ -1863,12 +2205,19 @@ export async function upsertSoulMetadataOnly(
   userId: string,
   soul: Soul
 ): Promise<void> {
+  const preparedSoul = await offloadSoulAssetsForCloud(client, userId, soul);
+  const hadPortraitOrAvatarUpdate =
+    preparedSoul.avatarUrl !== soul.avatarUrl ||
+    preparedSoul.avatarConfig?.portraitUrl !== soul.avatarConfig?.portraitUrl;
+
   if (mergeSoulMetadataRpcSupported === null && isMergeRpcDisabledInStorage()) {
     mergeSoulMetadataRpcSupported = false;
   }
 
   if (mergeSoulMetadataRpcSupported !== false) {
-    const patch = serializeSoulMetadataPatch(soul, { includePortrait: false });
+    const patch = serializeSoulMetadataPatch(preparedSoul, {
+      includePortrait: hadPortraitOrAvatarUpdate,
+    });
     const rpcRes = await client.rpc('merge_soul_metadata', {
       p_id: soul.id,
       p_name: patch.name,
@@ -1882,19 +2231,19 @@ export async function upsertSoulMetadataOnly(
         return;
       }
       // Row did not exist yet; fall through to upsert below
-      await upsertSoul(client, userId, soul);
+      await upsertSoul(client, userId, preparedSoul);
       return;
     }
 
     if (isMergeSoulMetadataRpcMissingError(rpcRes.error)) {
       markMergeSoulMetadataRpcUnsupported();
-      await updateSoulMetadataDirect(client, userId, soul);
+      await updateSoulMetadataDirect(client, userId, preparedSoul);
       return;
     }
     throw rpcRes.error;
   }
 
-  await updateSoulMetadataDirect(client, userId, soul);
+  await updateSoulMetadataDirect(client, userId, preparedSoul);
 }
 
 export async function upsertSoulsBatch(
@@ -1903,7 +2252,8 @@ export async function upsertSoulsBatch(
   souls: Soul[]
 ): Promise<void> {
   if (!souls.length) return;
-  const rows = souls.map((s) => serializeSoulRow(userId, s));
+  const prepared = await Promise.all(souls.map((s) => offloadSoulAssetsForCloud(client, userId, s)));
+  const rows = prepared.map((s) => serializeSoulRow(userId, s));
   await upsertInChunks(client, 'souls', rows, 'user_id,id');
 }
 
@@ -1913,7 +2263,13 @@ export async function upsertMessagesBatch(
   items: Array<{ soulId: string; msg: ChatMessage }>
 ): Promise<void> {
   if (!items.length) return;
-  const rows = items.map((item) => serializeMessageRow(userId, item.soulId, item.msg));
+  const prepared = await Promise.all(
+    items.map(async (item) => ({
+      soulId: item.soulId,
+      msg: await offloadMessageAssetsForCloud(client, userId, item.soulId, item.msg),
+    }))
+  );
+  const rows = prepared.map((item) => serializeMessageRow(userId, item.soulId, item.msg));
   await upsertMessagesWithAudioFallback(client, rows);
 }
 
@@ -1933,7 +2289,13 @@ export async function upsertGroupMessagesBatch(
   items: Array<{ groupId: string; msg: ChatMessage }>
 ): Promise<void> {
   if (!items.length) return;
-  const rows = items.map((item) => serializeGroupMessageRow(userId, item.groupId, item.msg));
+  const prepared = await Promise.all(
+    items.map(async (item) => ({
+      groupId: item.groupId,
+      msg: await offloadMessageAssetsForCloud(client, userId, `group_${item.groupId}`, item.msg),
+    }))
+  );
+  const rows = prepared.map((item) => serializeGroupMessageRow(userId, item.groupId, item.msg));
   await upsertInChunks(client, 'group_messages', rows, 'user_id,id');
 }
 
@@ -1987,16 +2349,6 @@ export async function upsertPersonasBatch(
   await upsertInChunks(client, 'personas', rows, 'user_id,id');
 }
 
-export async function upsertChatShortcutsBatch(
-  client: SupabaseClient,
-  userId: string,
-  shortcuts: ChatShortcut[]
-): Promise<void> {
-  if (!shortcuts.length) return;
-  const rows = shortcuts.map((s) => serializeChatShortcutRow(userId, s));
-  await upsertInChunks(client, 'chat_shortcuts', rows, 'user_id,id');
-}
-
 export async function deleteSoulCascade(
   client: SupabaseClient,
   userId: string,
@@ -2026,7 +2378,8 @@ export async function insertMessage(
   soulId: string,
   msg: ChatMessage
 ): Promise<void> {
-  const row = serializeMessageRow(userId, soulId, msg);
+  const preparedMsg = await offloadMessageAssetsForCloud(client, userId, soulId, msg);
+  const row = serializeMessageRow(userId, soulId, preparedMsg);
   await upsertMessagesWithAudioFallback(client, [row]);
 }
 
@@ -2070,7 +2423,10 @@ export async function clearSoulMessages(
   });
 
   if (replacementMessages.length > 0) {
-    const rows = replacementMessages.map((m) => serializeMessageRow(userId, soulId, m));
+    const prepared = await Promise.all(
+      replacementMessages.map((m) => offloadMessageAssetsForCloud(client, userId, soulId, m))
+    );
+    const rows = prepared.map((m) => serializeMessageRow(userId, soulId, m));
     await upsertMessagesWithAudioFallback(client, rows);
   }
 }
@@ -2115,7 +2471,8 @@ export async function insertGroupMessage(
   groupId: string,
   msg: ChatMessage
 ): Promise<void> {
-  const row = serializeGroupMessageRow(userId, groupId, msg);
+  const preparedMsg = await offloadMessageAssetsForCloud(client, userId, `group_${groupId}`, msg);
+  const row = serializeGroupMessageRow(userId, groupId, preparedMsg);
   await withSupabaseRetry(async () => {
     const res = await client.from('group_messages').upsert(row, { onConflict: 'user_id,id' });
     assertNoError(res);
@@ -2162,7 +2519,12 @@ export async function clearGroupMessagesRemote(
   });
 
   if (replacementMessages.length > 0) {
-    const rows = replacementMessages.map((m) => serializeGroupMessageRow(userId, groupId, m));
+    const prepared = await Promise.all(
+      replacementMessages.map((m) =>
+        offloadMessageAssetsForCloud(client, userId, `group_${groupId}`, m)
+      )
+    );
+    const rows = prepared.map((m) => serializeGroupMessageRow(userId, groupId, m));
     await upsertInChunks(client, 'group_messages', rows, 'user_id,id');
   }
 }
@@ -2401,45 +2763,17 @@ export async function deletePersonaRow(
   });
 }
 
-export async function upsertChatShortcut(
-  client: SupabaseClient,
-  userId: string,
-  shortcut: ChatShortcut
-): Promise<void> {
-  const row = serializeChatShortcutRow(userId, shortcut);
-  await withSupabaseRetry(async () => {
-    const res = await client
-      .from('chat_shortcuts')
-      .upsert(row, { onConflict: 'user_id,id' });
-    assertNoError(res);
-  });
-}
-
-export async function deleteChatShortcutRow(
-  client: SupabaseClient,
-  userId: string,
-  shortcutId: string
-): Promise<void> {
-  await withSupabaseRetry(async () => {
-    const res = await client
-      .from('chat_shortcuts')
-      .delete()
-      .eq('user_id', userId)
-      .eq('id', shortcutId);
-    assertNoError(res);
-  });
-}
-
 export async function upsertUserSettings(
   client: SupabaseClient,
   userId: string,
   payload: CloudUserSettingsPayload
 ): Promise<void> {
+  const safePayload = sanitizeUserSettingsPayloadForCloud(payload);
   await withSupabaseRetry(async () => {
     const res = await client.from('user_settings').upsert(
       {
         user_id: userId,
-        settings: payload,
+        settings: safePayload,
         updated_at: new Date().toISOString(),
       },
       { onConflict: 'user_id' }
@@ -2453,25 +2787,32 @@ export async function syncFullBackupSnapshotToCloud(
   userId: string,
   state: SoulEngineState
 ): Promise<void> {
-  const knownSoulIds = new Set(state.souls.map((s) => s.id));
+  const preparedSouls = await Promise.all(
+    state.souls.map((s) => offloadSoulAssetsForCloud(client, userId, s))
+  );
+  const preparedState: SoulEngineState = {
+    ...state,
+    souls: preparedSouls,
+  };
+  const knownSoulIds = new Set(preparedState.souls.map((s) => s.id));
 
   const parentTasks: Array<Promise<void>> = [];
-  if (state.souls.length > 0) {
+  if (preparedState.souls.length > 0) {
     parentTasks.push(
       upsertInChunks(
         client,
         'souls',
-        state.souls.map((s) => serializeSoulRow(userId, s)),
+        preparedState.souls.map((s) => serializeSoulRow(userId, s)),
         'user_id,id'
       )
     );
   }
-  if (state.groups.length > 0) {
+  if (preparedState.groups.length > 0) {
     parentTasks.push(
       upsertInChunks(
         client,
         'groups',
-        state.groups.map((g) => serializeGroupRow(userId, g)),
+        preparedState.groups.map((g) => serializeGroupRow(userId, g)),
         'user_id,id'
       )
     );
@@ -2482,21 +2823,24 @@ export async function syncFullBackupSnapshotToCloud(
 
   const childTasks: Array<Promise<void>> = [];
 
-  if (state.souls.length > 0) {
+  if (preparedState.souls.length > 0) {
     childTasks.push(
       upsertInChunks(
         client,
         'mind_maps',
-        state.souls.map((s) => serializeMindMapRow(userId, s.id, s.mindMap)),
+        preparedState.souls.map((s) => serializeMindMapRow(userId, s.id, s.mindMap)),
         'user_id,soul_id'
       )
     );
   }
 
   const msgRows: SupabaseMessageRow[] = [];
-  for (const [soulId, msgs] of Object.entries(state.threads)) {
+  for (const [soulId, msgs] of Object.entries(preparedState.threads)) {
     if (!knownSoulIds.has(soulId)) continue;
-    for (const m of msgs) {
+    const preparedMsgs = await Promise.all(
+      msgs.map((m) => offloadMessageAssetsForCloud(client, userId, soulId, m))
+    );
+    for (const m of preparedMsgs) {
       msgRows.push(serializeMessageRow(userId, soulId, m));
     }
   }
@@ -2507,7 +2851,10 @@ export async function syncFullBackupSnapshotToCloud(
   if (state.groups.length > 0) {
     const gMsgRows: SupabaseGroupMessageRow[] = [];
     for (const g of state.groups) {
-      for (const m of g.messages) {
+      const preparedGroupMsgs = await Promise.all(
+        g.messages.map((m) => offloadMessageAssetsForCloud(client, userId, `group_${g.id}`, m))
+      );
+      for (const m of preparedGroupMsgs) {
         gMsgRows.push(serializeGroupMessageRow(userId, g.id, m));
       }
     }
@@ -2557,17 +2904,6 @@ export async function syncFullBackupSnapshotToCloud(
         client,
         'personas',
         state.personas.map((p) => serializePersonaRow(userId, p)),
-        'user_id,id'
-      )
-    );
-  }
-
-  if (state.shortcuts.length > 0) {
-    childTasks.push(
-      upsertInChunks(
-        client,
-        'chat_shortcuts',
-        state.shortcuts.map((s) => serializeChatShortcutRow(userId, s)),
         'user_id,id'
       )
     );

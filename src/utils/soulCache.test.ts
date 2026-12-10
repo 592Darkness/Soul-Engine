@@ -129,10 +129,10 @@ function makeMessages(count: number, startTs = 1700000000000): ChatMessage[] {
   }));
 }
 
-test('SWR cache write/read slices messages to latest 40 and preserves Portrait Studio & V2 fields', () => {
+test('SWR cache write/read slices messages to latest 60 and preserves Portrait Studio & V2 fields', () => {
   const storage = createMemoryStorage();
   const soul = makeSoul('soul-1');
-  const messages = makeMessages(55);
+  const messages = makeMessages(75);
 
   const ok = writeCachedSoulBundle(
     'user-a',
@@ -158,7 +158,7 @@ test('SWR cache write/read slices messages to latest 40 and preserves Portrait S
   assert.ok(loaded);
   assert.equal(loaded.messages.length, SOUL_LATEST_MESSAGES_LIMIT);
   assert.equal(loaded.messages[0].id, 'msg-15');
-  assert.equal(loaded.messages[loaded.messages.length - 1].id, 'msg-54');
+  assert.equal(loaded.messages[loaded.messages.length - 1].id, 'msg-74');
   assert.equal(loaded.hasOlderMessages, true);
   assert.equal(loaded.mutationEpoch, 2);
   assert.equal(loaded.soul.avatarConfig.eyeY, 0.42);

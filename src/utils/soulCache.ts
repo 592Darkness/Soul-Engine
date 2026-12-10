@@ -13,7 +13,7 @@ import { mergeMessageListPreservingAudio } from './messageMerge.ts';
 
 export const SOUL_SWR_CACHE_PREFIX = 'soul_engine_swr_v1_';
 export const SOUL_SWR_INDEX_PREFIX = 'soul_engine_swr_idx_v1_';
-export const SOUL_LATEST_MESSAGES_LIMIT = 40;
+export const SOUL_LATEST_MESSAGES_LIMIT = 60;
 const MAX_CACHED_SOULS_PER_SCOPE = 24;
 
 export interface CachedSoulBundle {

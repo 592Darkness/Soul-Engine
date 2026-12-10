@@ -2189,7 +2189,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
               className="inline-flex items-center gap-1.5 rounded-xl border border-[#E1E6F0] dark:border-[#272730] bg-white dark:bg-[#16161B] hover:border-[#D94A56] px-3 py-1.5 text-[11px] font-medium text-[#5F677A] dark:text-[#9898A6] hover:text-[#111318] dark:hover:text-[#F2F2F5] disabled:opacity-60 transition-colors"
             >
               {isLoadingOlderMessages && <Loader2 className="w-3 h-3 animate-spin" />}
-              <span>{isLoadingOlderMessages ? 'Loading older messages…' : 'Load older messages'}</span>
+              <span>{isLoadingOlderMessages ? 'Loading earlier messages…' : 'Load earlier messages'}</span>
             </button>
           </div>
         )}

@@ -6,7 +6,6 @@ import {
   DEFAULT_SOUL_PERMISSIONS,
   type CalendarEvent,
   type ChatBranch,
-  type ChatShortcut,
   type DiaryEntry,
   type GroupRoom,
   type JournalEntry,
@@ -19,7 +18,6 @@ import {
   classifySupabaseSyncError,
   deserializeCalendarEventRow,
   deserializeChatBranchRow,
-  deserializeChatShortcutRow,
   deserializeDiaryRow,
   deserializeGroupMessageRow,
   deserializeGroupRow,
@@ -36,10 +34,11 @@ import {
   mergeMetadataPatchWithExistingSoulData,
   normalizeAudioDurationInteger,
   planLocalToCloudMigration,
+  sanitizeMessageForCloud,
+  sanitizeSoulForCloud,
   sanitizeUserSettingsForCloud,
   serializeCalendarEventRow,
   serializeChatBranchRow,
-  serializeChatShortcutRow,
   serializeDiaryRow,
   serializeGroupMessageRow,
   serializeGroupRow,
@@ -55,14 +54,21 @@ import {
   type JoinedSupabaseSoulRow,
 } from './supabaseSyncUtils';
 import { DirtySyncTracker } from './dirtySyncTracker';
-import { mergeSoulBundleIntoState } from './soulCache';
+import { mergeSoulBundleIntoState, SOUL_LATEST_MESSAGES_LIMIT } from './soulCache';
 import {
+  fetchPaginatedSoulMessages,
+  fetchSoulBundle,
+  fetchUserCloudBootState,
+  fetchUserCloudState,
   insertMessage,
   isMergeSoulMetadataRpcMissingError,
   resetMergeSoulMetadataRpcCacheForTests,
   resetMessagesAudioColumnsCacheForTests,
+  upsertGroupMessagesBatch,
   upsertMessagesBatch,
+  upsertSoul,
   upsertSoulMetadataOnly,
+  upsertUserSettings,
 } from '../services/supabaseStorageService';
 
 function makeTestSoul(overrides: Partial<Soul> = {}): Soul {
@@ -201,7 +207,7 @@ test('serialize/deserialize round-trips Soul with full personality/settings, Mes
   const msgBack = deserializeMessageRow(msgRow);
   assert.ok(msgBack);
   assert.equal(msgBack.actionProposals?.[0]?.payload.title, 'Ship Part 3');
-  assert.equal(msgBack.voiceNote?.audioDataUrl, 'data:audio/wav;base64,UklGRg==');
+  assert.equal(msgBack.voiceNote?.audioDataUrl, undefined);
   assert.equal(msgBack.voiceNote?.durationSec, 6.4);
   assert.equal(msgBack.voiceNote?.transcript, 'Drafting that task now.');
   assert.equal(msgBack.voiceNote?.voiceName, 'Kore');
@@ -314,15 +320,6 @@ test('serialize/deserialize round-trips dedicated per-feature tables cleanly', (
   };
   const personaBack = deserializePersonaRow(serializePersonaRow(userId, persona));
   assert.deepEqual(personaBack, persona);
-
-  const shortcut: ChatShortcut = {
-    id: 'sc-1',
-    label: 'Recap',
-    command: '/recap',
-    prompt: 'Summarize what we decided today.',
-  };
-  const scBack = deserializeChatShortcutRow(serializeChatShortcutRow(userId, shortcut));
-  assert.deepEqual(scBack, shortcut);
 });
 
 test('sanitizeUserSettingsForCloud strips secrets and omits normalized feature lists', () => {
@@ -1331,4 +1328,349 @@ test('unsaved local voice-note messages survive cloud sync reconciliation and re
   assert.equal(batch.messages.some((item) => item.msg.id === unsavedLocalVn.id), true);
   assert.equal(tracker.getPendingMessageIds(soul.id).has(unsavedLocalVn.id), true);
 });
+
+test('cloud sanitizers strip inline base64 blobs across souls, messages, group messages, and user_settings while keeping HTTPS and starter SVGs', () => {
+  const starterSvg = 'data:image/svg+xml;charset=utf-8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%2F%3E';
+  const b64Image = 'data:image/png;base64,iVBORw0KGgo=';
+  const b64Audio = 'data:audio/wav;base64,UklGRg==';
+
+  const dirtySoul = makeTestSoul({
+    avatarUrl: b64Image,
+    avatarConfig: {
+      hairColor: '#111111',
+      skinTone: '#DFB699',
+      eyeColor: '#4A3728',
+      outfit: 'knit',
+      accessory: 'none',
+      room: 'studio',
+      expression: 'neutral',
+      portraitUrl: b64Image,
+      anchors: {
+        front: b64Image,
+        left: 'https://cdn.example.com/anchors/left.webp',
+      },
+    },
+  }) as Soul & { avatar?: string; metadata?: Record<string, unknown> };
+  dirtySoul.avatar = b64Image;
+  dirtySoul.metadata = { preview: b64Image, note: 'keep me' };
+
+  const cleanSoul = sanitizeSoulForCloud(dirtySoul) as Soul & {
+    avatar?: string;
+    metadata?: Record<string, unknown>;
+  };
+  assert.equal(cleanSoul.avatarUrl, '');
+  assert.equal(cleanSoul.avatar, '');
+  assert.equal(cleanSoul.avatarConfig.portraitUrl, '');
+  assert.equal(cleanSoul.avatarConfig.anchors?.front, '');
+  assert.equal(cleanSoul.avatarConfig.anchors?.left, 'https://cdn.example.com/anchors/left.webp');
+  assert.equal(cleanSoul.metadata?.preview, '');
+  assert.equal(cleanSoul.metadata?.note, 'keep me');
+
+  const soulWithStarterSvg = sanitizeSoulForCloud(
+    makeTestSoul({ avatarUrl: starterSvg })
+  );
+  assert.equal(soulWithStarterSvg.avatarUrl, starterSvg);
+
+  const dirtyMsg = {
+    id: 'msg-b64',
+    role: 'soul' as const,
+    speakerSoulId: 'soul-alpha',
+    variants: ['Look at this'],
+    activeVariantIndex: 0,
+    createdAt: 1700000200000,
+    imageUrl: b64Image,
+    audioUrl: b64Audio,
+    voiceNote: {
+      audioUrl: b64Audio,
+      audioDataUrl: b64Audio,
+      durationSec: 4.1,
+      transcript: 'Look at this',
+      voiceName: 'Kore',
+    },
+    voice_note: {
+      audioDataUrl: b64Audio,
+      audioUrl: b64Audio,
+      durationSec: 4.1,
+    },
+    metadata: { nestedBlob: b64Image, label: 'photo' },
+  };
+
+  const cleanMsg = sanitizeMessageForCloud(dirtyMsg as unknown as Parameters<typeof sanitizeMessageForCloud>[0]) as unknown as Record<string, unknown>;
+  const msgJson = JSON.stringify(cleanMsg);
+  assert.equal(msgJson.includes(';base64,'), false);
+  assert.equal(msgJson.includes('data:audio/'), false);
+  assert.equal(msgJson.includes('data:image/png'), false);
+
+  const rowJson = JSON.stringify(serializeMessageRow('u1', 'soul-alpha', dirtyMsg as unknown as Parameters<typeof serializeMessageRow>[2]));
+  assert.equal(rowJson.includes(';base64,'), false);
+
+  const groupRowJson = JSON.stringify(serializeGroupMessageRow('u1', 'grp-1', dirtyMsg as unknown as Parameters<typeof serializeGroupMessageRow>[2]));
+  assert.equal(groupRowJson.includes(';base64,'), false);
+
+  const settingsPayload = sanitizeUserSettingsForCloud({
+    ...INITIAL_SOUL_ENGINE_STATE,
+    settings: {
+      ...INITIAL_SOUL_ENGINE_STATE.settings,
+      customAvatar: b64Image,
+    } as SoulEngineState['settings'],
+  });
+  assert.equal(JSON.stringify(settingsPayload).includes(';base64,'), false);
+
+  const upperSoul = makeTestSoul({
+    avatarUrl: 'DATA:IMAGE/PNG;BASE64,AAAA',
+    avatarConfig: {
+      ...makeTestSoul().avatarConfig,
+      portraitUrl: 'DATA:IMAGE/PNG;BASE64,BBBB',
+    },
+  });
+  const patch = serializeSoulMetadataPatch(upperSoul, { includePortrait: true });
+  assert.equal(JSON.stringify(patch.metadataPatch).includes('BASE64'), false);
+  const merged = mergeMetadataPatchWithExistingSoulData(
+    { avatarUrl: b64Image, metadata: { oldBlob: b64Image } },
+    patch.metadataPatch,
+    upperSoul
+  );
+  assert.equal(JSON.stringify(merged).toLowerCase().includes(';base64,'), false);
+});
+
+test('upsertSoul, insertMessage, upsertMessagesBatch & upsertGroupMessagesBatch offload base64 blobs to soul-assets bucket before Postgres upsert', async () => {
+  resetMessagesAudioColumnsCacheForTests();
+  const uploadedPaths: string[] = [];
+  const upsertedRows: Array<{ table: string; rows: Array<Record<string, unknown>> }> = [];
+
+  const mockClient = {
+    storage: {
+      from: (bucket: string) => {
+        assert.equal(bucket, 'soul-assets');
+        return {
+          upload: async (objectPath: string) => {
+            uploadedPaths.push(objectPath);
+            return { data: { path: objectPath }, error: null };
+          },
+          getPublicUrl: (objectPath: string) => ({
+            data: { publicUrl: `https://storage.example.com/soul-assets/${objectPath}` },
+          }),
+        };
+      },
+    },
+    from: (table: string) => ({
+      upsert: async (rowsOrRow: Array<Record<string, unknown>> | Record<string, unknown>) => {
+        const rows = Array.isArray(rowsOrRow) ? rowsOrRow : [rowsOrRow];
+        upsertedRows.push({ table, rows });
+        return { error: null };
+      },
+    }),
+  } as unknown as Parameters<typeof upsertSoul>[0];
+
+  const b64Img = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const b64Wav = 'data:audio/wav;base64,UklGRg==';
+
+  const soulWithBlobs = makeTestSoul({
+    avatarUrl: b64Img,
+    avatarConfig: {
+      hairColor: '#111111',
+      skinTone: '#DFB699',
+      eyeColor: '#4A3728',
+      outfit: 'knit',
+      accessory: 'none',
+      room: 'studio',
+      expression: 'neutral',
+      portraitUrl: b64Img,
+      anchors: { front: b64Img },
+    },
+  });
+
+  await upsertSoul(mockClient, 'user-up', soulWithBlobs);
+  const soulUpsert = upsertedRows.find((r) => r.table === 'souls');
+  assert.ok(soulUpsert);
+  const savedSoulData = soulUpsert.rows[0].data as Soul;
+  assert.ok(savedSoulData.avatarUrl.startsWith('https://storage.example.com/soul-assets/user-up/'));
+  assert.ok(savedSoulData.avatarConfig.portraitUrl?.startsWith('https://storage.example.com/soul-assets/user-up/'));
+  assert.ok(savedSoulData.avatarConfig.anchors?.front?.startsWith('https://storage.example.com/soul-assets/user-up/'));
+  assert.equal(JSON.stringify(soulUpsert.rows[0]).includes('data:image/'), false);
+
+  await insertMessage(mockClient, 'user-up', 'soul-alpha', {
+    id: 'msg-up-1',
+    role: 'soul',
+    speakerSoulId: 'soul-alpha',
+    variants: ['Voice and image offloaded'],
+    activeVariantIndex: 0,
+    createdAt: 1700000300000,
+    imageUrl: b64Img,
+    voiceNote: {
+      audioDataUrl: b64Wav,
+      durationSec: 3,
+      transcript: 'Voice and image offloaded',
+      voiceName: 'Kore',
+    },
+  });
+
+  const msgUpsert = upsertedRows.find((r) => r.table === 'messages');
+  assert.ok(msgUpsert);
+  const msgRow = msgUpsert.rows[0];
+  assert.equal(JSON.stringify(msgRow).includes(';base64,'), false);
+  assert.ok(String(msgRow.audio_url).startsWith('https://storage.example.com/soul-assets/user-up/'));
+  assert.ok(
+    String((msgRow.data as { imageUrl?: string }).imageUrl).startsWith(
+      'https://storage.example.com/soul-assets/user-up/'
+    )
+  );
+
+  await upsertGroupMessagesBatch(mockClient, 'user-up', [
+    {
+      groupId: 'grp-1',
+      msg: {
+        id: 'gm-up-1',
+        role: 'soul',
+        speakerSoulId: 'soul-alpha',
+        variants: ['Group photo'],
+        activeVariantIndex: 0,
+        createdAt: 1700000305000,
+        imageUrl: b64Img,
+      },
+    },
+  ]);
+  const grpUpsert = upsertedRows.find((r) => r.table === 'group_messages');
+  assert.ok(grpUpsert);
+  assert.equal(JSON.stringify(grpUpsert.rows[0]).includes(';base64,'), false);
+  assert.ok(uploadedPaths.length >= 4);
+
+  // Even when settings payload contains raw base64, upsertUserSettings strips it
+  await upsertUserSettings(mockClient, 'user-up', {
+    appSettings: {
+      ...INITIAL_SOUL_ENGINE_STATE.settings,
+      wallpaper: b64Img,
+    } as SoulEngineState['settings'],
+    connectors: {
+      icsCalendar: { url: '', label: '' },
+      github: { username: '' },
+      customWebhook: { url: '' },
+    },
+    perSoulPermissions: {},
+    activeSoulId: 'soul-alpha',
+    activeGroupId: null,
+    activePersonaId: 'persona-default',
+  });
+  const settingsUpsert = upsertedRows.find((r) => r.table === 'user_settings');
+  assert.ok(settingsUpsert);
+  assert.equal(JSON.stringify(settingsUpsert.rows[0]).includes(';base64,'), false);
+});
+
+test('client Supabase queries omit memories.embedding, paginate latest 60 messages DESC->ASC, and never query chat_shortcuts', async () => {
+  resetMessagesAudioColumnsCacheForTests();
+  const recordedQueries: Array<{
+    table: string;
+    selectCols: string;
+    orderCol?: string;
+    orderAsc?: boolean;
+    limit?: number;
+  }> = [];
+
+  const mockSoulRow = serializeSoulRow('user-q', makeTestSoul());
+  const newestMessagesDesc = Array.from({ length: SOUL_LATEST_MESSAGES_LIMIT + 1 }, (_, i) => {
+    const idx = SOUL_LATEST_MESSAGES_LIMIT - i;
+    return {
+      id: `msg-${idx}`,
+      user_id: 'user-q',
+      soul_id: 'soul-alpha',
+      role: 'soul',
+      content: `Line ${idx}`,
+      voice_note: null,
+      audio_url: null,
+      audio_duration: null,
+      data: {
+        id: `msg-${idx}`,
+        role: 'soul',
+        variants: [`Line ${idx}`],
+        activeVariantIndex: 0,
+        createdAt: 1700000000000 + idx * 1000,
+      },
+      created_at: new Date(1700000000000 + idx * 1000).toISOString(),
+    };
+  });
+
+  const makeBuilder = (table: string) => {
+    const entry: (typeof recordedQueries)[number] = { table, selectCols: '' };
+    const builder = {
+      select: (cols: string) => {
+        entry.selectCols = cols;
+        return builder;
+      },
+      eq: () => builder,
+      in: () => builder,
+      lt: () => builder,
+      order: (col: string, opts?: { ascending?: boolean }) => {
+        entry.orderCol = col;
+        entry.orderAsc = opts?.ascending;
+        return builder;
+      },
+      limit: (n: number) => {
+        entry.limit = n;
+        return builder;
+      },
+      maybeSingle: async () => {
+        recordedQueries.push(entry);
+        if (table === 'souls') {
+          return { data: mockSoulRow, error: null };
+        }
+        return { data: null, error: null };
+      },
+      then: (resolve: (val: { data: unknown[]; error: null }) => void) => {
+        recordedQueries.push(entry);
+        if (table === 'souls') {
+          resolve({ data: [mockSoulRow], error: null });
+          return;
+        }
+        if (table === 'messages') {
+          resolve({ data: newestMessagesDesc, error: null });
+          return;
+        }
+        resolve({ data: [], error: null });
+      },
+    };
+    return builder;
+  };
+
+  const mockClient = {
+    from: (table: string) => makeBuilder(table),
+  } as unknown as Parameters<typeof fetchUserCloudBootState>[0];
+
+  const page = await fetchPaginatedSoulMessages(mockClient, 'user-q', 'soul-alpha');
+  assert.equal(page.hasOlderMessages, true);
+  assert.equal(page.messages.length, SOUL_LATEST_MESSAGES_LIMIT);
+  assert.equal(page.messages[0].id, 'msg-1');
+  assert.equal(page.messages[page.messages.length - 1].id, `msg-${SOUL_LATEST_MESSAGES_LIMIT}`);
+
+  const msgQuery = recordedQueries.find((q) => q.table === 'messages');
+  assert.ok(msgQuery);
+  assert.equal(msgQuery.orderCol, 'created_at');
+  assert.equal(msgQuery.orderAsc, false);
+  assert.equal(msgQuery.limit, SOUL_LATEST_MESSAGES_LIMIT + 1);
+
+  recordedQueries.length = 0;
+  await fetchUserCloudBootState(mockClient, 'user-q', 'soul-alpha');
+  assert.equal(recordedQueries.some((q) => q.table === 'chat_shortcuts'), false);
+
+  const soulJoinQuery = recordedQueries.find(
+    (q) => q.table === 'souls' && q.selectCols.includes('memories(')
+  );
+  assert.ok(soulJoinQuery);
+  assert.equal(soulJoinQuery.selectCols.includes('memories(*)'), false);
+  assert.equal(soulJoinQuery.selectCols.includes('embedding'), false);
+
+  recordedQueries.length = 0;
+  await fetchSoulBundle(mockClient, 'user-q', 'soul-alpha');
+  const bundleJoinQuery = recordedQueries.find((q) => q.table === 'souls');
+  assert.ok(bundleJoinQuery);
+  assert.equal(bundleJoinQuery.selectCols.includes('embedding'), false);
+
+  recordedQueries.length = 0;
+  await fetchUserCloudState(mockClient, 'user-q');
+  assert.equal(recordedQueries.some((q) => q.table === 'chat_shortcuts'), false);
+  const memQuery = recordedQueries.find((q) => q.table === 'memories');
+  assert.ok(memQuery);
+  assert.equal(memQuery.selectCols.trim() === '*', false);
+  assert.equal(memQuery.selectCols.includes('embedding'), false);
+});
+
 

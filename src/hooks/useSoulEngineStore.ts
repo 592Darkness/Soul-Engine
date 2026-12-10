@@ -42,6 +42,7 @@ import {
   fetchUserCloudState,
   hasCompletedCloudMigration,
   isMergeSoulMetadataRpcMissingError,
+  markCloudMigrationCompleted,
   markMergeSoulMetadataRpcUnsupported,
   replaceGoogleCalendarEventsRemote,
   runFirstTimeLocalMigration,
@@ -50,7 +51,6 @@ import {
   upsertCalendarEventsBatch,
   upsertChatBranch,
   upsertChatBranchesBatch,
-  upsertChatShortcutsBatch,
   upsertDiariesBatch,
   upsertGroup,
   upsertGroupMessagesBatch,
@@ -113,6 +113,11 @@ import {
   CLOUD_SYNC_DEBOUNCE_MS,
   DirtySyncTracker,
 } from '../utils/dirtySyncTracker';
+import {
+  createBootHydrationLock,
+  hasLocalDataForFirstTimeMigration,
+  type BootHydrationLock,
+} from '../utils/bootHydrationLock';
 import { areVisualAnchorsEqual } from '../utils/visualAnchor';
 
 export { getScopedMetaStorageKey };
@@ -190,6 +195,9 @@ export function useSoulEngineStore(
   const userIdRef = useRef<string | null | undefined>(userId);
   userIdRef.current = userId;
 
+  const profileRef = useRef<UserProfileData | null | undefined>(options?.profile);
+  profileRef.current = options?.profile;
+
   const hasOlderMessagesBySoulRef = useRef<Record<string, boolean>>(hasOlderMessagesBySoul);
   hasOlderMessagesBySoulRef.current = hasOlderMessagesBySoul;
 
@@ -202,6 +210,8 @@ export function useSoulEngineStore(
   const syncRunIdRef = useRef<number>(0);
   const soulSwitchSeqRef = useRef<number>(0);
   const scrubbingSoulIdsRef = useRef<Set<string>>(new Set());
+  const bootHydrationLockRef = useRef<BootHydrationLock>(createBootHydrationLock());
+  const prevHydrationUserIdRef = useRef<string | null | undefined>(userId);
 
   const commitState = (updater: (prev: SoulEngineState) => SoulEngineState): SoulEngineState => {
     const next = updater(stateRef.current);
@@ -359,6 +369,9 @@ export function useSoulEngineStore(
                   avatarConfig: {
                     ...s.avatarConfig,
                     portraitUrl: res.soul.avatarConfig.portraitUrl,
+                    ...(res.soul.avatarConfig.anchors
+                      ? { anchors: res.soul.avatarConfig.anchors }
+                      : {}),
                   },
                 }
               : s
@@ -465,9 +478,6 @@ export function useSoulEngineStore(
         if (batch.personas.length > 0) {
           childTasks.push(upsertPersonasBatch(supabaseClient, activeUid, batch.personas));
         }
-        if (batch.shortcuts.length > 0) {
-          childTasks.push(upsertChatShortcutsBatch(supabaseClient, activeUid, batch.shortcuts));
-        }
         if (batch.settings) {
           childTasks.push(upsertUserSettings(supabaseClient, activeUid, batch.settings));
         }
@@ -548,6 +558,11 @@ export function useSoulEngineStore(
       window.clearTimeout(syncDebounceTimerRef.current);
       syncDebounceTimerRef.current = null;
     }
+    syncRunIdRef.current += 1;
+    if (prevHydrationUserIdRef.current !== userId) {
+      prevHydrationUserIdRef.current = userId;
+      bootHydrationLockRef.current.reset();
+    }
     dirtyTrackerRef.current.resetAll();
     const localLoaded = loadAndMigrateSoulEngineState(
       INITIAL_SOUL_ENGINE_STATE,
@@ -574,187 +589,227 @@ export function useSoulEngineStore(
     saveSoulEngineMeta(state, metaKey);
   }, [state, metaKey]);
 
-  const syncWithCloud = useCallback(async () => {
-    const client = getSupabaseClient();
-    const uidValue = userIdRef.current;
-    if (!uidValue || !client) {
-      setCloudSync({
-        status: 'idle',
-        lastSyncedAt: null,
-        error: null,
-        migratedCount: 0,
-      });
-      return;
-    }
-
-    const runId = ++syncRunIdRef.current;
-    const scope = getSoulCacheScope(uidValue);
-    setCloudSync((prev) => ({
-      ...prev,
-      status: 'syncing',
-      error: null,
-    }));
-
-    try {
-      const profileCheck = options?.profile
-        ? dirtyTrackerRef.current.shouldSyncProfile(options.profile)
-        : null;
-      const profileSyncPromise =
-        options?.profile && profileCheck?.changed
-          ? upsertUserProfile(client, options.profile, {
-              includeAvatar: profileCheck.includeAvatar,
-            }).then(() => {
-              profileCheck.commit();
-            })
-          : Promise.resolve();
-
-      if (!hasCompletedCloudMigration(uidValue)) {
-        const localSnapshot = loadAndMigrateSoulEngineState(
-          INITIAL_SOUL_ENGINE_STATE,
-          getScopedStorageKey(uidValue),
-          getScopedMetaStorageKey(uidValue),
-          uidValue
-        );
-        const [, remoteSnapshot] = await Promise.all([
-          profileSyncPromise,
-          fetchUserCloudState(client, uidValue),
-        ]);
-
-        if (syncRunIdRef.current !== runId || userIdRef.current !== uidValue) return;
-
-        const migrationRes = await runFirstTimeLocalMigration(
-          client,
-          uidValue,
-          localSnapshot,
-          remoteSnapshot
-        );
-        if (syncRunIdRef.current !== runId || userIdRef.current !== uidValue) return;
-
-        const pendingMsgIds = dirtyTrackerRef.current.getPendingMessageIds();
-        const hydrated = hydrateCloudStateIntoLocal(migrationRes.snapshot, stateRef.current, {
-          pendingMessageIds: pendingMsgIds,
-        });
-        stateRef.current = hydrated;
-        setState(hydrated);
-
-        const unconfirmedIds = new Set<string>(pendingMsgIds);
-        for (const [sid, msgs] of Object.entries(hydrated.threads)) {
-          const remoteIds = new Set((migrationRes.snapshot.threads[sid] || []).map((m) => m.id));
-          for (const m of msgs) {
-            if (!remoteIds.has(m.id)) {
-              unconfirmedIds.add(m.id);
-              dirtyTrackerRef.current.markMessageDirty(sid, m.id);
-            }
-          }
-        }
-        dirtyTrackerRef.current.seedFromState(hydrated, { skipMessageIds: unconfirmedIds });
-        if (dirtyTrackerRef.current.hasPendingDirty()) {
-          scheduleDebouncedCloudSync();
-        }
-
-        if (hydrated.activeSoulId) {
-          setSoulHasOlder(hydrated.activeSoulId, false);
-          writeThroughSoulCacheFromState(scope, hydrated, hydrated.activeSoulId, {
-            bumpEpoch: false,
-            hasOlderMessages: false,
-          });
-        }
-
-        scheduleLegacyPortraitScrubSweep(hydrated.souls);
-
+  const syncWithCloud = useCallback(
+    async (syncOptions?: { force?: boolean }) => {
+      const client = getSupabaseClient();
+      const uidValue = userIdRef.current;
+      if (!uidValue || !client || options?.isSupabaseConfigured === false) {
         setCloudSync({
-          status: 'synced',
-          lastSyncedAt: Date.now(),
+          status: 'idle',
+          lastSyncedAt: null,
           error: null,
-          migratedCount: migrationRes.migratedItems,
+          migratedCount: 0,
         });
         return;
       }
 
-      const preferredSoulId = stateRef.current.activeSoulId || undefined;
-      const preEpoch = preferredSoulId ? getSoulMutationEpoch(scope, preferredSoulId) : 0;
-      const [, { boot, activeBundle }] = await Promise.all([
-        profileSyncPromise,
-        fetchUserCloudBootState(client, uidValue, preferredSoulId),
-      ]);
+      await bootHydrationLockRef.current.run(
+        uidValue,
+        async () => {
+          const runId = ++syncRunIdRef.current;
+          const scope = getSoulCacheScope(uidValue);
+          setCloudSync((prev) => ({
+            ...prev,
+            status: 'syncing',
+            error: null,
+          }));
 
-      if (syncRunIdRef.current !== runId || userIdRef.current !== uidValue) return;
+          try {
+            const activeProfile = profileRef.current;
+            const profileCheck = activeProfile
+              ? dirtyTrackerRef.current.shouldSyncProfile(activeProfile)
+              : null;
+            const profileSyncPromise =
+              activeProfile && profileCheck?.changed
+                ? upsertUserProfile(client, activeProfile, {
+                    includeAvatar: profileCheck.includeAvatar,
+                  }).then(() => {
+                    profileCheck.commit();
+                  })
+                : Promise.resolve();
 
-      const userSwitchedDuringBoot =
-        Boolean(stateRef.current.activeSoulId) &&
-        Boolean(preferredSoulId) &&
-        stateRef.current.activeSoulId !== preferredSoulId;
+            let needsFirstTimeMigration = !hasCompletedCloudMigration(uidValue);
+            let localSnapshotForMigration: SoulEngineState | null = null;
+            if (needsFirstTimeMigration) {
+              localSnapshotForMigration = loadAndMigrateSoulEngineState(
+                INITIAL_SOUL_ENGINE_STATE,
+                getScopedStorageKey(uidValue),
+                getScopedMetaStorageKey(uidValue),
+                uidValue
+              );
+              if (!hasLocalDataForFirstTimeMigration(localSnapshotForMigration)) {
+                markCloudMigrationCompleted(uidValue);
+                needsFirstTimeMigration = false;
+              }
+            }
 
-      const targetBundleEpoch = activeBundle
-        ? getSoulMutationEpoch(scope, activeBundle.soulId)
-        : 0;
-      const expectedEpoch = activeBundle?.soulId === preferredSoulId ? preEpoch : 0;
-      const safeBundle =
-        activeBundle && !userSwitchedDuringBoot && targetBundleEpoch === expectedEpoch
-          ? { ...activeBundle, mutationEpoch: targetBundleEpoch }
-          : null;
+            if (needsFirstTimeMigration && localSnapshotForMigration) {
+              const [, remoteSnapshot] = await Promise.all([
+                profileSyncPromise,
+                fetchUserCloudState(client, uidValue),
+              ]);
 
-      const bootAdjusted = userSwitchedDuringBoot
-        ? { ...boot, activeSoulId: stateRef.current.activeSoulId }
-        : boot;
+              if (syncRunIdRef.current !== runId || userIdRef.current !== uidValue) {
+                return false;
+              }
 
-      const pendingMsgIds = dirtyTrackerRef.current.getPendingMessageIds();
-      const hydrated = hydrateBootCloudStateIntoLocal(
-        bootAdjusted,
-        stateRef.current,
-        safeBundle,
-        { pendingMessageIds: pendingMsgIds }
-      );
-      stateRef.current = hydrated;
-      setState(hydrated);
+              const migrationRes = await runFirstTimeLocalMigration(
+                client,
+                uidValue,
+                localSnapshotForMigration,
+                remoteSnapshot
+              );
+              if (syncRunIdRef.current !== runId || userIdRef.current !== uidValue) {
+                return false;
+              }
 
-      const unconfirmedIds = new Set<string>(pendingMsgIds);
-      if (safeBundle) {
-        const bundleMsgIds = new Set(safeBundle.messages.map((m) => m.id));
-        const oldestBundleTs = safeBundle.messages[0]?.createdAt ?? Number.POSITIVE_INFINITY;
-        for (const m of hydrated.threads[safeBundle.soulId] || []) {
-          if (!bundleMsgIds.has(m.id) && (m.createdAt >= oldestBundleTs || unconfirmedIds.has(m.id))) {
-            unconfirmedIds.add(m.id);
-            dirtyTrackerRef.current.markMessageDirty(safeBundle.soulId, m.id);
+              const pendingMsgIds = dirtyTrackerRef.current.getPendingMessageIds();
+              const hydrated = hydrateCloudStateIntoLocal(migrationRes.snapshot, stateRef.current, {
+                pendingMessageIds: pendingMsgIds,
+              });
+              stateRef.current = hydrated;
+              setState(hydrated);
+
+              const unconfirmedIds = new Set<string>(pendingMsgIds);
+              for (const [sid, msgs] of Object.entries(hydrated.threads)) {
+                const remoteIds = new Set(
+                  (migrationRes.snapshot.threads[sid] || []).map((m) => m.id)
+                );
+                for (const m of msgs) {
+                  if (!remoteIds.has(m.id)) {
+                    unconfirmedIds.add(m.id);
+                    dirtyTrackerRef.current.markMessageDirty(sid, m.id);
+                  }
+                }
+              }
+              dirtyTrackerRef.current.seedFromState(hydrated, { skipMessageIds: unconfirmedIds });
+              if (dirtyTrackerRef.current.hasPendingDirty()) {
+                scheduleDebouncedCloudSync();
+              }
+
+              if (hydrated.activeSoulId) {
+                setSoulHasOlder(hydrated.activeSoulId, false);
+                writeThroughSoulCacheFromState(scope, hydrated, hydrated.activeSoulId, {
+                  bumpEpoch: false,
+                  hasOlderMessages: false,
+                });
+              }
+
+              scheduleLegacyPortraitScrubSweep(hydrated.souls);
+
+              setCloudSync({
+                status: 'synced',
+                lastSyncedAt: Date.now(),
+                error: null,
+                migratedCount: migrationRes.migratedItems,
+              });
+              return true;
+            }
+
+            const preferredSoulId = stateRef.current.activeSoulId || undefined;
+            const preEpoch = preferredSoulId
+              ? getSoulMutationEpoch(scope, preferredSoulId)
+              : 0;
+            const [, { boot, activeBundle }] = await Promise.all([
+              profileSyncPromise,
+              fetchUserCloudBootState(client, uidValue, preferredSoulId),
+            ]);
+
+            if (syncRunIdRef.current !== runId || userIdRef.current !== uidValue) {
+              return false;
+            }
+
+            const userSwitchedDuringBoot =
+              Boolean(stateRef.current.activeSoulId) &&
+              Boolean(preferredSoulId) &&
+              stateRef.current.activeSoulId !== preferredSoulId;
+
+            const targetBundleEpoch = activeBundle
+              ? getSoulMutationEpoch(scope, activeBundle.soulId)
+              : 0;
+            const expectedEpoch = activeBundle?.soulId === preferredSoulId ? preEpoch : 0;
+            const safeBundle =
+              activeBundle && !userSwitchedDuringBoot && targetBundleEpoch === expectedEpoch
+                ? { ...activeBundle, mutationEpoch: targetBundleEpoch }
+                : null;
+
+            const bootAdjusted = userSwitchedDuringBoot
+              ? { ...boot, activeSoulId: stateRef.current.activeSoulId }
+              : boot;
+
+            const pendingMsgIds = dirtyTrackerRef.current.getPendingMessageIds();
+            const hydrated = hydrateBootCloudStateIntoLocal(
+              bootAdjusted,
+              stateRef.current,
+              safeBundle,
+              { pendingMessageIds: pendingMsgIds }
+            );
+            stateRef.current = hydrated;
+            setState(hydrated);
+
+            const unconfirmedIds = new Set<string>(pendingMsgIds);
+            if (safeBundle) {
+              const bundleMsgIds = new Set(safeBundle.messages.map((m) => m.id));
+              const oldestBundleTs = safeBundle.messages[0]?.createdAt ?? Number.POSITIVE_INFINITY;
+              for (const m of hydrated.threads[safeBundle.soulId] || []) {
+                if (
+                  !bundleMsgIds.has(m.id) &&
+                  (m.createdAt >= oldestBundleTs || unconfirmedIds.has(m.id))
+                ) {
+                  unconfirmedIds.add(m.id);
+                  dirtyTrackerRef.current.markMessageDirty(safeBundle.soulId, m.id);
+                }
+              }
+            }
+            dirtyTrackerRef.current.seedFromState(hydrated, { skipMessageIds: unconfirmedIds });
+            if (dirtyTrackerRef.current.hasPendingDirty()) {
+              scheduleDebouncedCloudSync();
+            }
+
+            if (safeBundle) {
+              setSoulHasOlder(safeBundle.soulId, safeBundle.hasOlderMessages);
+              writeThroughSoulCacheFromState(scope, hydrated, safeBundle.soulId, {
+                bumpEpoch: false,
+                hasOlderMessages: safeBundle.hasOlderMessages,
+              });
+            }
+
+            purgeExpiredLocalEventsInternal(hydrated);
+            scheduleLegacyPortraitScrubSweep(hydrated.souls);
+
+            // Ensure user's IANA timeZone & chatModel are persisted to user_settings for the 24/7 server heartbeat
+            if (!boot.settingsRow?.timeZone || !boot.settingsRow?.chatModel) {
+              void upsertUserSettings(
+                client,
+                uidValue,
+                sanitizeUserSettingsForCloud(hydrated)
+              ).catch(() => {});
+            }
+
+            setCloudSync({
+              status: 'synced',
+              lastSyncedAt: Date.now(),
+              error: null,
+              migratedCount: 0,
+            });
+            return true;
+          } catch (err) {
+            if (syncRunIdRef.current !== runId || userIdRef.current !== uidValue) {
+              return false;
+            }
+            setCloudSync((prev) => ({
+              ...prev,
+              status: 'error',
+              error: (err as Error).message || 'Failed to sync with Supabase.',
+            }));
+            return false;
           }
-        }
-      }
-      dirtyTrackerRef.current.seedFromState(hydrated, { skipMessageIds: unconfirmedIds });
-      if (dirtyTrackerRef.current.hasPendingDirty()) {
-        scheduleDebouncedCloudSync();
-      }
-
-      if (safeBundle) {
-        setSoulHasOlder(safeBundle.soulId, safeBundle.hasOlderMessages);
-        writeThroughSoulCacheFromState(scope, hydrated, safeBundle.soulId, {
-          bumpEpoch: false,
-          hasOlderMessages: safeBundle.hasOlderMessages,
-        });
-      }
-
-      purgeExpiredLocalEventsInternal(hydrated);
-      scheduleLegacyPortraitScrubSweep(hydrated.souls);
-
-      // Ensure user's IANA timeZone & chatModel are persisted to user_settings for the 24/7 server heartbeat
-      if (!boot.settingsRow?.timeZone || !boot.settingsRow?.chatModel) {
-        void upsertUserSettings(client, uidValue, sanitizeUserSettingsForCloud(hydrated)).catch(() => {});
-      }
-
-      setCloudSync({
-        status: 'synced',
-        lastSyncedAt: Date.now(),
-        error: null,
-        migratedCount: 0,
-      });
-    } catch (err) {
-      if (syncRunIdRef.current !== runId || userIdRef.current !== uidValue) return;
-      setCloudSync((prev) => ({
-        ...prev,
-        status: 'error',
-        error: (err as Error).message || 'Failed to sync with Supabase.',
-      }));
-    }
-  }, [options?.profile, scheduleLegacyPortraitScrubSweep, setSoulHasOlder]);
+        },
+        { force: syncOptions?.force }
+      );
+    },
+    [options?.isSupabaseConfigured, scheduleLegacyPortraitScrubSweep, setSoulHasOlder]
+  );
 
   // Trigger cloud load + one-time non-destructive migration when signed in
   useEffect(() => {
@@ -2241,7 +2296,7 @@ export function useSoulEngineStore(
     hasOlderMessages: Boolean(activeSoul && hasOlderMessagesBySoul[activeSoul.id]),
     isLoadingOlderMessages: Boolean(activeSoul && loadingOlderSoulId === activeSoul.id),
     loadOlderMessages,
-    retryCloudSync: syncWithCloud,
+    retryCloudSync: () => syncWithCloud({ force: true }),
     selectSoul,
     selectGroup,
     saveSoul,

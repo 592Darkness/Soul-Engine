@@ -898,13 +898,24 @@ export async function uploadVoiceNoteToStorage(
 export function hasLegacyBase64Portrait(soul: Pick<Soul, 'avatarUrl' | 'avatarConfig'>): boolean {
   const cfgPortrait = soul.avatarConfig?.portraitUrl || '';
   const avatar = soul.avatarUrl || '';
-  return cfgPortrait.startsWith('data:image/') || avatar.startsWith('data:image/');
+  if (cfgPortrait.startsWith('data:image/') || avatar.startsWith('data:image/')) {
+    return true;
+  }
+  const anchors = soul.avatarConfig?.anchors;
+  if (anchors && typeof anchors === 'object') {
+    for (const val of Object.values(anchors)) {
+      if (typeof val === 'string' && val.startsWith('data:image/')) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 /**
- * Automatically scrubs legacy inline `data:image/` portrait strings from an existing Soul record
+ * Automatically scrubs legacy inline `data:image/` portrait and anchor strings from an existing Soul record
  * by compressing on an offscreen canvas (< 180 KB WebP) and uploading to `soul-assets`,
- * returning the updated Soul with its public Storage HTTPS URL.
+ * returning the updated Soul with its public Storage HTTPS URLs.
  */
 export async function scrubLegacyBase64Portrait(
   soul: Soul
@@ -917,7 +928,15 @@ export async function scrubLegacyBase64Portrait(
       ? rootAvatar
       : '';
 
-  if (!legacySource) {
+  const legacyAnchors = soul.avatarConfig?.anchors;
+  const hasLegacyAnchor = Boolean(
+    legacyAnchors &&
+      Object.values(legacyAnchors).some(
+        (v) => typeof v === 'string' && v.trim().startsWith('data:image/')
+      )
+  );
+
+  if (!legacySource && !hasLegacyAnchor) {
     return { soul, migrated: false };
   }
 
@@ -930,29 +949,60 @@ export async function scrubLegacyBase64Portrait(
     return { soul, migrated: false };
   }
 
-  const compressed = await compressPortraitToBlob(legacySource);
-  const safeSoulId = sanitizePathSegment(soul.id, 'soul');
-  const relativePath = `portraits/${safeSoulId}_${Date.now()}.${compressed.ext}`;
-  const publicUrl = await uploadBlobToUserSoulAssets(
-    relativePath,
-    compressed.blob,
-    compressed.mimeType
-  );
+  let migrated = false;
+  let nextAvatarUrl = soul.avatarUrl;
+  let nextPortraitUrl = soul.avatarConfig.portraitUrl;
+  let publicUrl: string | undefined;
 
-  if (!publicUrl) {
+  if (legacySource) {
+    const compressed = await compressPortraitToBlob(legacySource);
+    const safeSoulId = sanitizePathSegment(soul.id, 'soul');
+    const relativePath = `portraits/${safeSoulId}_${Date.now()}.${compressed.ext}`;
+    const uploaded = await uploadBlobToUserSoulAssets(
+      relativePath,
+      compressed.blob,
+      compressed.mimeType
+    );
+    if (uploaded) {
+      publicUrl = uploaded;
+      nextAvatarUrl = rootAvatar.startsWith('data:image/') || !rootAvatar ? uploaded : soul.avatarUrl;
+      nextPortraitUrl =
+        cfgPortrait.startsWith('data:image/') || !cfgPortrait
+          ? uploaded
+          : soul.avatarConfig.portraitUrl;
+      migrated = true;
+    }
+  }
+
+  let nextAnchors = soul.avatarConfig.anchors ? { ...soul.avatarConfig.anchors } : undefined;
+  if (hasLegacyAnchor && nextAnchors) {
+    for (const angle of ['front', 'left', 'right', 'back'] as const) {
+      const val = nextAnchors[angle];
+      if (typeof val === 'string' && val.trim().startsWith('data:image/')) {
+        try {
+          const uploadedAnchor = await uploadSoulAnchorImage(val, { soulId: soul.id, angle });
+          if (uploadedAnchor.storage === 'supabase' && uploadedAnchor.url) {
+            nextAnchors[angle] = uploadedAnchor.url;
+            migrated = true;
+          }
+        } catch {
+          // keep best-effort per anchor
+        }
+      }
+    }
+  }
+
+  if (!migrated) {
     return { soul, migrated: false };
   }
 
   const nextSoul: Soul = {
     ...soul,
-    avatarUrl:
-      rootAvatar.startsWith('data:image/') || !rootAvatar ? publicUrl : soul.avatarUrl,
+    avatarUrl: nextAvatarUrl,
     avatarConfig: {
       ...soul.avatarConfig,
-      portraitUrl:
-        cfgPortrait.startsWith('data:image/') || !cfgPortrait
-          ? publicUrl
-          : soul.avatarConfig.portraitUrl,
+      portraitUrl: nextPortraitUrl,
+      ...(nextAnchors ? { anchors: nextAnchors } : {}),
     },
   };
 
