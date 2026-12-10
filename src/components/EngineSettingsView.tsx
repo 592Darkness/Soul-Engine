@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Bell,
   Check,
@@ -30,8 +30,11 @@ import type {
 } from '../types/soul';
 import type { CloudSyncState } from '../hooks/useSoulEngineStore';
 import {
+  DEFAULT_TEXT_MODEL,
   TEXT_GENERATION_MODELS,
   VOICE_NOTE_TTS_MODELS,
+  isExcludedLegacyModel,
+  normalizeTextModel,
   normalizeTtsModel,
 } from '../constants/modelRegistry';
 import {
@@ -114,6 +117,37 @@ export const EngineSettingsView: React.FC<EngineSettingsViewProps> = ({
     getNotificationPermissionState()
   );
   const [notifStatusMsg, setNotifStatusMsg] = useState<string | null>(null);
+
+  const normalizedModel = normalizeTextModel(settings.model);
+  const [customModelInput, setCustomModelInput] = useState(normalizedModel);
+  const [customModelError, setCustomModelError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setCustomModelInput(normalizeTextModel(settings.model));
+  }, [settings.model]);
+
+  const commitCustomModelInput = () => {
+    const val = customModelInput.trim();
+    if (!val) {
+      setCustomModelError(null);
+      setCustomModelInput(normalizedModel);
+      return;
+    }
+    if (isExcludedLegacyModel(val)) {
+      setCustomModelError(
+        `Model "${val}" is deprecated or excluded on the active 3.1+ free tier. Reverted to ${DEFAULT_TEXT_MODEL}.`
+      );
+      onUpdateSettings({ model: DEFAULT_TEXT_MODEL });
+      setCustomModelInput(DEFAULT_TEXT_MODEL);
+      return;
+    }
+    const nextModel = normalizeTextModel(val);
+    setCustomModelError(null);
+    setCustomModelInput(nextModel);
+    if (nextModel !== settings.model) {
+      onUpdateSettings({ model: nextModel });
+    }
+  };
 
   const handleCopySchemaSql = () => {
     void navigator.clipboard.writeText(SUPABASE_SCHEMA_SQL);
@@ -326,7 +360,7 @@ export const EngineSettingsView: React.FC<EngineSettingsViewProps> = ({
                   <span>1. Text Generation Models</span>
                   <HelpTip
                     title="Primary Chat Model"
-                    body="Gemini 3.1 Flash Lite provides sub-second conversational texting, fast Mind Map synthesis, and low token usage."
+                    body="Gemini 3.8 Flash is the default model for balanced frontier speed, nuance, and texting prose alongside Gemini 4 Hydrogen, Gemini 3.6 Flash, Flash-Lite, and Gemma 4."
                   />
                 </div>
 
@@ -337,8 +371,11 @@ export const EngineSettingsView: React.FC<EngineSettingsViewProps> = ({
                   </label>
                   <select
                     id="mobile-text-model-select"
-                    value={settings.model}
-                    onChange={(e) => onUpdateSettings({ model: e.target.value })}
+                    value={normalizedModel}
+                    onChange={(e) => {
+                      setCustomModelError(null);
+                      onUpdateSettings({ model: normalizeTextModel(e.target.value) });
+                    }}
                     className="w-full min-h-[38px] rounded-xl border border-[#E1E6F0] dark:border-[#2C2C36] bg-[#F4F6FB] dark:bg-[#0E0E11] px-3 text-xs font-medium"
                   >
                     {TEXT_GENERATION_MODELS.map((m) => (
@@ -354,9 +391,12 @@ export const EngineSettingsView: React.FC<EngineSettingsViewProps> = ({
                     <button
                       key={m.id}
                       type="button"
-                      onClick={() => onUpdateSettings({ model: m.id })}
+                      onClick={() => {
+                        setCustomModelError(null);
+                        onUpdateSettings({ model: m.id });
+                      }}
                       className={`p-3 rounded-xl border text-left transition-colors flex flex-col justify-between ${
-                        settings.model === m.id
+                        normalizedModel === m.id
                           ? 'border-[#D94A56] bg-[#D94A56]/10'
                           : 'border-[#E1E6F0] dark:border-[#2C2C36] bg-[#F4F6FB] dark:bg-[#0E0E11]'
                       }`}
@@ -374,42 +414,57 @@ export const EngineSettingsView: React.FC<EngineSettingsViewProps> = ({
                   ))}
                 </div>
 
-                <div className="mt-2 sm:mt-3 flex flex-wrap items-center gap-2.5">
-                  <input
-                    type="text"
-                    placeholder="Custom model ID override (e.g. custom-text-model)"
-                    defaultValue={settings.model}
-                    onBlur={(e) => {
-                      const val = e.target.value.trim();
-                      if (val) onUpdateSettings({ model: val });
-                    }}
-                    className="w-full sm:max-w-md min-h-[36px] sm:min-h-[38px] rounded-xl border border-[#E1E6F0] dark:border-[#2C2C36] bg-[#F4F6FB] dark:bg-[#0E0E11] px-3 text-xs"
-                  />
-                  <div className="flex items-center gap-2 w-full sm:w-auto">
-                    <label
-                      htmlFor="vision-model-select"
-                      className="text-[11px] font-medium text-[#5F677A] dark:text-[#9898A6] whitespace-nowrap"
-                    >
-                      Vision Model:
-                    </label>
-                    <select
-                      id="vision-model-select"
-                      value={settings.visionModel || ''}
-                      onChange={(e) =>
-                        onUpdateSettings({
-                          visionModel: e.target.value ? e.target.value : undefined,
-                        })
-                      }
-                      className="flex-1 sm:flex-initial min-h-[36px] sm:min-h-[38px] rounded-xl border border-[#E1E6F0] dark:border-[#2C2C36] bg-[#F4F6FB] dark:bg-[#0E0E11] px-2.5 text-xs"
-                    >
-                      <option value="">Same as active text model</option>
-                      {TEXT_GENERATION_MODELS.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </select>
+                <div className="mt-2 sm:mt-3 space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <input
+                      type="text"
+                      aria-label="Custom model ID override"
+                      placeholder="Custom model ID override (e.g. gemini-3.8-flash)"
+                      value={customModelInput}
+                      onChange={(e) => {
+                        setCustomModelInput(e.target.value);
+                        if (customModelError) setCustomModelError(null);
+                      }}
+                      onBlur={commitCustomModelInput}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          commitCustomModelInput();
+                        }
+                      }}
+                      className="w-full sm:max-w-md min-h-[36px] sm:min-h-[38px] rounded-xl border border-[#E1E6F0] dark:border-[#2C2C36] bg-[#F4F6FB] dark:bg-[#0E0E11] px-3 text-xs"
+                    />
+                    <div className="flex items-center gap-2 w-full sm:w-auto">
+                      <label
+                        htmlFor="vision-model-select"
+                        className="text-[11px] font-medium text-[#5F677A] dark:text-[#9898A6] whitespace-nowrap"
+                      >
+                        Vision Model:
+                      </label>
+                      <select
+                        id="vision-model-select"
+                        value={settings.visionModel ? normalizeTextModel(settings.visionModel) : ''}
+                        onChange={(e) =>
+                          onUpdateSettings({
+                            visionModel: e.target.value ? normalizeTextModel(e.target.value) : undefined,
+                          })
+                        }
+                        className="flex-1 sm:flex-initial min-h-[36px] sm:min-h-[38px] rounded-xl border border-[#E1E6F0] dark:border-[#2C2C36] bg-[#F4F6FB] dark:bg-[#0E0E11] px-2.5 text-xs"
+                      >
+                        <option value="">Same as active text model</option>
+                        {TEXT_GENERATION_MODELS.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
                   </div>
+                  {customModelError && (
+                    <p role="alert" className="text-[11px] text-rose-600 dark:text-rose-400">
+                      {customModelError}
+                    </p>
+                  )}
                 </div>
               </section>
 
@@ -419,7 +474,7 @@ export const EngineSettingsView: React.FC<EngineSettingsViewProps> = ({
                   <span>2. Voice Notes TTS &amp; Audio Synthesis</span>
                   <HelpTip
                     title="Audio Fallback Rotation"
-                    body="Synthesizes voice notes with automatic 404/429 fallback across Gemini TTS models while keeping the chosen voice print."
+                    body="Synthesizes voice notes with automatic 404/429 fallback across Gemini 3.8 Flash-Lite TTS and Gemini 3.8 Flash TTS while keeping the chosen voice print."
                   />
                 </div>
 

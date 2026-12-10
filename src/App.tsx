@@ -85,9 +85,6 @@ const CommunityHubModal = lazy(() =>
 const InviteRoomView = lazy(() =>
   import('./components/InviteRoomView').then((m) => ({ default: m.InviteRoomView }))
 );
-const VoiceLabModal = lazy(() =>
-  import('./components/VoiceLabModal').then((m) => ({ default: m.VoiceLabModal }))
-);
 const ConnectedAccountsModal = lazy(() =>
   import('./components/ConnectedAccountsModal').then((m) => ({
     default: m.ConnectedAccountsModal,
@@ -104,7 +101,6 @@ const SystemSettingsModal = lazy(() =>
   }))
 );
 
-import type { SoulStudioSubTab } from './components/SoulStudioView';
 import type { EngineSettingsTab } from './components/EngineSettingsView';
 
 type WorkspaceTab = 'chat' | 'souls' | 'memory' | 'studio' | 'settings';
@@ -187,7 +183,6 @@ export default function App() {
   const [installGuideOpen, setInstallGuideOpen] = useState(false);
 
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('chat');
-  const [soulStudioTab, setSoulStudioTab] = useState<SoulStudioSubTab>('editor');
   const [engineSettingsTab, setEngineSettingsTab] = useState<EngineSettingsTab>('general');
   const [railExpanded, setRailExpanded] = useState(false);
   const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
@@ -203,7 +198,6 @@ export default function App() {
     open: false,
     code: '',
   });
-  const [voiceLabOpen, setVoiceLabOpen] = useState(false);
   const [callOpen, setCallOpen] = useState(false);
   const [systemSettingsOpen, setSystemSettingsOpen] = useState(false);
   const [isConsolidating, setIsConsolidating] = useState(false);
@@ -225,8 +219,7 @@ export default function App() {
     setInstallGuideOpen(true);
   }, [install, isInstallable]);
 
-  const openSoulStudio = useCallback((tab: SoulStudioSubTab = 'editor') => {
-    setSoulStudioTab(tab);
+  const openSoulStudio = useCallback(() => {
     setWorkspaceTab('studio');
   }, []);
 
@@ -719,7 +712,7 @@ export default function App() {
               onClick={() => {
                 setWorkspaceTab(workspaceTab === 'studio' ? 'chat' : 'studio');
               }}
-              title="Soul Studio (Soul Editor & Voice Lab)"
+              title="Soul Studio (Soul Editor & Visual Anchors)"
               aria-label="Soul Studio"
               className={`h-10 rounded-xl flex items-center transition-colors ${
                 railExpanded ? 'w-full px-3 gap-3 justify-start text-[13px] font-medium' : 'w-10 justify-center'
@@ -946,16 +939,13 @@ export default function App() {
                 memories={state.memories}
                 personas={state.personas}
                 activePersona={activePersona}
-                initialSubTab={soulStudioTab}
                 onSelectSoul={selectSoul}
                 onSaveSoul={saveSoul}
                 onDeleteSoul={(soulId) => {
                   deleteSoul(soulId);
                   showToast('Soul deleted.');
                 }}
-                onUpdateSoulPatch={updateSoulPatch}
                 onInspectRawContext={(soul) => setInspectContextSoul(soul)}
-                onOpenVoiceCall={handleOpenVoiceCall}
                 onSwitchToChat={() => setWorkspaceTab('chat')}
               />
             </Suspense>
@@ -1021,7 +1011,7 @@ export default function App() {
                 onOpenCall={handleOpenVoiceCall}
                 onOpenSoulEditor={(soul) => {
                   if (soul) selectSoul(soul.id);
-                  openSoulStudio('editor');
+                  openSoulStudio();
                 }}
               />
             </Suspense>
@@ -1103,7 +1093,7 @@ export default function App() {
                 onOpenSoulEditor={(soul) => {
                   setMobileInspectorOpen(false);
                   if (soul) selectSoul(soul.id);
-                  openSoulStudio('editor');
+                  openSoulStudio();
                 }}
                 onCloseMobile={() => setMobileInspectorOpen(false)}
               />
@@ -1189,18 +1179,6 @@ export default function App() {
             userName={activePersona.name}
             souls={state.souls}
             onClose={() => setInviteRoomState({ open: false, code: '' })}
-          />
-        </Suspense>
-      )}
-
-      {voiceLabOpen && (
-        <Suspense fallback={<DarkSuspenseFallback variant="modal" label="Opening Voice Lab…" />}>
-          <VoiceLabModal
-            open={voiceLabOpen}
-            souls={state.souls}
-            activeSoul={activeSoul}
-            onUpdateSoulPatch={updateSoulPatch}
-            onClose={() => setVoiceLabOpen(false)}
           />
         </Suspense>
       )}

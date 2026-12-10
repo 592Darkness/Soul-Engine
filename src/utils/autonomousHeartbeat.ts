@@ -6,6 +6,8 @@ import { generateGeminiWithFallback } from './geminiFallback.ts';
 import {
   DEFAULT_TEXT_MODEL,
   TEXT_GENERATION_MODELS,
+  normalizeTextModel,
+  normalizeTtsModel,
 } from '../constants/modelRegistry.ts';
 import type {
   AppSettings,
@@ -232,9 +234,9 @@ export function resolveServerUserChatModel(
       }
     | undefined
     | null;
-  const candidate = String(
+  const candidate = normalizeTextModel(
     raw?.chatModel || raw?.chat_model || raw?.appSettings?.model || DEFAULT_TEXT_MODEL
-  ).trim();
+  );
   return ALLOWED_CHAT_MODEL_IDS.has(candidate) ? candidate : DEFAULT_TEXT_MODEL;
 }
 
@@ -691,7 +693,7 @@ export async function runAutonomousHeartbeatCycle(
                 vocalDelivery: soul.vocalDelivery || soul.voiceStyle,
                 clonedVoiceProfile: soul.clonedVoiceProfile,
                 voiceLanguage: soul.voiceLanguage,
-                preferredModel: appSettings.ttsModel,
+                preferredModel: normalizeTtsModel(appSettings.ttsModel),
               });
 
               const uploadedUrl = await uploadVoiceNoteWavToSupabaseStorage({

@@ -25,7 +25,11 @@ import {
   computeWavDurationSecFromBase64,
   stripVoiceNoteTags,
 } from '../utils/voiceNoteTriggers';
-import { normalizeTtsModel } from '../constants/modelRegistry';
+import {
+  normalizeEmbeddingModel,
+  normalizeTextModel,
+  normalizeTtsModel,
+} from '../constants/modelRegistry';
 import { getSupabaseClient } from './supabaseClient';
 import {
   fetchCommunitySoulsFromSupabase,
@@ -342,8 +346,8 @@ export async function streamSoulReply(params: {
         headers,
         signal: params.signal,
         body: JSON.stringify({
-          model: params.model,
-          ...(params.visionModel ? { visionModel: params.visionModel } : {}),
+          model: normalizeTextModel(params.model),
+          ...(params.visionModel ? { visionModel: normalizeTextModel(params.visionModel) } : {}),
           thinkingMode: params.thinkingMode,
           systemInstruction: params.systemInstruction,
           contents: cleanContents,
@@ -358,7 +362,7 @@ export async function streamSoulReply(params: {
           ...(params.timeZone ? { timeZone: params.timeZone } : {}),
           ...(params.skipExtraction ? { skipExtraction: true } : {}),
           ...(params.voiceName ? { voiceName: params.voiceName } : {}),
-          ...(params.ttsModel ? { ttsModel: params.ttsModel } : {}),
+          ...(params.ttsModel ? { ttsModel: normalizeTtsModel(params.ttsModel) } : {}),
           ...(typeof params.allowVoiceNotes === 'boolean'
             ? { allowVoiceNotes: params.allowVoiceNotes }
             : {}),
@@ -642,7 +646,10 @@ export async function embedTexts(
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ texts, ...(model ? { model } : {}) }),
+      body: JSON.stringify({
+        texts,
+        ...(model ? { model: normalizeEmbeddingModel(model) } : {}),
+      }),
     },
     'Embedding failed.',
     { signal }
@@ -708,7 +715,11 @@ export async function fetchProactiveThoughtOrOutreach(params: {
   signal?: AbortSignal;
   onRetryStatus?: (status: RetryStatusInfo | null) => void;
 }): Promise<{ thought?: string; message?: string; requestedVoiceNote?: boolean }> {
-  const { signal, onRetryStatus, ...body } = params;
+  const { signal, onRetryStatus, ...rawBody } = params;
+  const body = {
+    ...rawBody,
+    ...(rawBody.model ? { model: normalizeTextModel(rawBody.model) } : {}),
+  };
   return fetchJsonWithRetry(
     '/api/soul/thought',
     {

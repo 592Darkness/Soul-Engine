@@ -38,8 +38,10 @@ test('generateGeminiWithFallback uses ordered chain, retries on 404/429/500/503,
   clearCachedWorkingGeminiModelForTests();
   assert.deepEqual(GEMINI_FALLBACK_CANDIDATES, [
     'gemini-3.5-flash-lite',
-    'gemini-2.5-flash-lite',
-    'gemini-3.1-flash-lite-preview',
+    'gemini-3.1-flash-lite',
+    'gemini-3.6-flash',
+    'gemini-3.8-flash',
+    'gemini-4-hydrogen',
   ]);
 
   const tried: string[] = [];
@@ -50,30 +52,30 @@ test('generateGeminiWithFallback uses ordered chain, retries on 404/429/500/503,
         if (req.model === 'gemini-3.5-flash-lite') {
           throw makeStatusError('models/gemini-3.5-flash-lite is not found', 404);
         }
-        if (req.model === 'gemini-2.5-flash-lite') {
+        if (req.model === 'gemini-3.1-flash-lite') {
           throw makeStatusError('Service unavailable', 503);
         }
-        return { text: 'Recovered from preview lite model' };
+        return { text: 'Recovered from lite model' };
       },
     },
   };
 
-  // Even if preferredModel is deprecated gemini-2.5-flash, it must never be attempted
+  // Even if preferredModel is legacy/excluded, it must never be attempted
   const first = await generateGeminiWithFallback(
     mockAi,
     { contents: 'Hello!' },
     { route: '/api/test', preferredModel: 'gemini-2.5-flash' }
   );
 
-  assert.equal(first.text, 'Recovered from preview lite model');
-  assert.equal(first.modelUsed, 'gemini-3.1-flash-lite-preview');
+  assert.equal(first.text, 'Recovered from lite model');
+  assert.equal(first.modelUsed, 'gemini-3.6-flash');
   assert.deepEqual(tried, [
     'gemini-3.5-flash-lite',
-    'gemini-2.5-flash-lite',
-    'gemini-3.1-flash-lite-preview',
+    'gemini-3.1-flash-lite',
+    'gemini-3.6-flash',
   ]);
   assert.equal(tried.includes('gemini-2.5-flash'), false);
-  assert.equal(getCachedWorkingGeminiModel(), 'gemini-3.1-flash-lite-preview');
+  assert.equal(getCachedWorkingGeminiModel(), 'gemini-3.6-flash');
 
   // Second call starts immediately from cached working model
   tried.length = 0;
@@ -82,8 +84,8 @@ test('generateGeminiWithFallback uses ordered chain, retries on 404/429/500/503,
     { contents: 'Second request' },
     { route: '/api/test' }
   );
-  assert.equal(second.modelUsed, 'gemini-3.1-flash-lite-preview');
-  assert.deepEqual(tried, ['gemini-3.1-flash-lite-preview']);
+  assert.equal(second.modelUsed, 'gemini-3.6-flash');
+  assert.deepEqual(tried, ['gemini-3.6-flash']);
 });
 
 test('generateGeminiWithFallback retries on 429 and 500, logs route + status, and throws GeminiFallbackAllFailedError (502) when all fail', async () => {
@@ -131,8 +133,10 @@ test('generateGeminiWithFallback retries on 429 and 500, logs route + status, an
 
     assert.deepEqual(tried, [
       'gemini-3.5-flash-lite',
-      'gemini-2.5-flash-lite',
-      'gemini-3.1-flash-lite-preview',
+      'gemini-3.1-flash-lite',
+      'gemini-3.6-flash',
+      'gemini-3.8-flash',
+      'gemini-4-hydrogen',
     ]);
     assert.ok(
       loggedErrors.some(
@@ -246,7 +250,7 @@ test('POST /api/soul/thought, /api/soul/diary, and /api/memory/consolidate use f
     assert.equal(thoughtRes.status, 200);
     const thoughtJson = (await thoughtRes.json()) as { thought?: string };
     assert.ok(thoughtJson.thought && thoughtJson.thought.length > 0);
-    assert.deepEqual(triedModels, ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite']);
+    assert.deepEqual(triedModels, ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
 
     // 2. When all models fail, /api/soul/thought returns 502 with structured JSON { error }
     failAll = true;
@@ -298,7 +302,7 @@ test('POST /api/soul/thought, /api/soul/diary, and /api/memory/consolidate use f
   }
 });
 
-test('generateGeminiWithFallback strips thinkingConfig for Gemini 2.5 models while keeping it for Gemini 3/4 models', async () => {
+test('generateGeminiWithFallback strips thinkingConfig for non-Gemini 3/4 models while keeping it for Gemini 3/4 models', async () => {
   clearCachedWorkingGeminiModelForTests();
   const seenConfigs: Array<{ model: string; hasThinkingConfig: boolean }> = [];
 
@@ -326,13 +330,13 @@ test('generateGeminiWithFallback strips thinkingConfig for Gemini 2.5 models whi
       contents: 'Hello',
       config: { thinkingConfig: { thinkingLevel: 'MINIMAL' } },
     },
-    { route: '/api/test-thinking' }
+    { route: '/api/test-thinking', candidateChain: ['gemini-3.5-flash-lite', 'gemma-4-31b-it'] }
   );
 
-  assert.equal(res.modelUsed, 'gemini-2.5-flash-lite');
+  assert.equal(res.modelUsed, 'gemma-4-31b-it');
   assert.deepEqual(seenConfigs, [
     { model: 'gemini-3.5-flash-lite', hasThinkingConfig: true },
-    { model: 'gemini-2.5-flash-lite', hasThinkingConfig: false },
+    { model: 'gemma-4-31b-it', hasThinkingConfig: false },
   ]);
 });
 
@@ -383,7 +387,7 @@ test('POST /api/ai/chat falls back via generateGeminiWithFallback when streaming
     assert.match(sseBody, /Stream recovered via lite fallback\./);
     assert.match(sseBody, /"done":true/);
     assert.ok(streamModels.length >= 1);
-    assert.deepEqual(unaryModels, ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite']);
+    assert.deepEqual(unaryModels, ['gemini-3.8-flash']);
   } finally {
     await close();
   }

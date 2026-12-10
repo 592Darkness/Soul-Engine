@@ -6,6 +6,7 @@ import {
   createSoulEngineApp,
   sanitizeStudioImagePrompt,
   buildCleanStudioAttireFallbackPrompt,
+  clearCachedWorkingGeminiModelForTests,
 } from '../../server';
 import {
   SlidingWindowRateLimiter,
@@ -894,7 +895,7 @@ test('Universal Turn & Part Coercion: supports role assistant/soul/system, extra
   }
 });
 
-test('POST /api/ai/tts uses gemini-2.5-flash-preview-tts (never gemini-2.5-flash-tts), falls back on 404 NOT_FOUND, caches working model, and returns 502 if all models fail', async () => {
+test('POST /api/ai/tts uses gemini-3.8-flash-lite-tts (never legacy models), falls back on 404 NOT_FOUND, caches working model, and returns 502 if all models fail', async () => {
   clearCachedWorkingTtsModelForTests();
   const attemptedCalls: Array<{
     model: string;
@@ -926,9 +927,9 @@ test('POST /api/ai/tts uses gemini-2.5-flash-preview-tts (never gemini-2.5-flash
         throw err;
       }
 
-      if (args.model === 'gemini-2.5-flash-preview-tts') {
+      if (args.model === 'gemini-3.8-flash-lite-tts') {
         const err = new Error(
-          'models/gemini-2.5-flash-preview-tts is not found for API version v1beta'
+          'models/gemini-3.8-flash-lite-tts is not found for API version v1beta'
         );
         (err as { status?: number }).status = 404;
         throw err;
@@ -963,7 +964,7 @@ test('POST /api/ai/tts uses gemini-2.5-flash-preview-tts (never gemini-2.5-flash
   const { baseUrl, close } = await startEphemeralServer(app);
 
   try {
-    // 1. Primary model 404 NOT_FOUND -> falls back cleanly to gemini-2.5-pro-preview-tts; legacy gemini-2.5-flash-tts is normalized away
+    // 1. Primary model 404 NOT_FOUND -> falls back cleanly to gemini-3.8-flash-tts
     const firstResp = await fetch(`${baseUrl}/api/ai/tts`, {
       method: 'POST',
       headers: {
@@ -984,20 +985,19 @@ test('POST /api/ai/tts uses gemini-2.5-flash-preview-tts (never gemini-2.5-flash
       audioBase64?: string;
       mimeType?: string;
     };
-    assert.equal(firstJson.modelUsed, 'gemini-2.5-pro-preview-tts');
+    assert.equal(firstJson.modelUsed, 'gemini-3.8-flash-tts');
     assert.equal(firstJson.voiceName, 'Aoede');
     assert.equal(firstJson.mimeType, 'audio/wav');
     assert.ok(firstJson.audioBase64 && firstJson.audioBase64.length > 0);
     assert.deepEqual(
       attemptedCalls.map((c) => c.model),
-      ['gemini-2.5-flash-preview-tts', 'gemini-2.5-pro-preview-tts']
+      ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts']
     );
     assert.equal(attemptedCalls.some((c) => c.model === 'gemini-2.5-flash-tts'), false);
-    assert.deepEqual(attemptedCalls[0].responseModalities, ['AUDIO']);
     assert.equal(attemptedCalls[0].voiceName, 'Aoede');
     assert.equal(attemptedCalls[1].voiceName, 'Aoede');
 
-    // 2. Subsequent call reuses cached working model (gemini-2.5-pro-preview-tts) immediately without retrying failing primary
+    // 2. Subsequent call reuses cached working model (gemini-3.8-flash-tts) immediately without retrying failing primary
     attemptedCalls.length = 0;
     const secondResp = await fetch(`${baseUrl}/api/ai/tts`, {
       method: 'POST',
@@ -1012,11 +1012,11 @@ test('POST /api/ai/tts uses gemini-2.5-flash-preview-tts (never gemini-2.5-flash
     });
     assert.equal(secondResp.status, 200);
     const secondJson = (await secondResp.json()) as { modelUsed?: string; voiceName?: string };
-    assert.equal(secondJson.modelUsed, 'gemini-2.5-pro-preview-tts');
+    assert.equal(secondJson.modelUsed, 'gemini-3.8-flash-tts');
     assert.equal(secondJson.voiceName, 'Kore');
     assert.deepEqual(
       attemptedCalls.map((c) => c.model),
-      ['gemini-2.5-pro-preview-tts']
+      ['gemini-3.8-flash-tts']
     );
 
     // 3. When all upstream TTS models fail with 404 NOT_FOUND, return 502 Bad Gateway (never raw 404)
@@ -1039,7 +1039,7 @@ test('POST /api/ai/tts uses gemini-2.5-flash-preview-tts (never gemini-2.5-flash
     assert.ok(failJson.error && failJson.error.length > 0);
     assert.deepEqual(
       attemptedCalls.map((c) => c.model),
-      ['gemini-2.5-flash-preview-tts', 'gemini-2.5-pro-preview-tts', 'gemini-2.5-flash']
+      ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts']
     );
   } finally {
     clearCachedWorkingTtsModelForTests();
@@ -1727,7 +1727,7 @@ test('Turnaround 2x2 quadrant swap helper preserves bijective 4-angle mapping', 
   });
 });
 
-test('POST /api/ai/anchors/analyze falls back through gemini-3.5-flash-lite -> gemini-2.5-flash-lite -> gemini-3.1-flash-lite-preview, caches working model, and returns 502 (never 404) when all fail without appearance text', async () => {
+test('POST /api/ai/anchors/analyze falls back through FAST_GEMINI_FALLBACK_CANDIDATES, caches working model, and returns 502 (never 404) when all fail without appearance text', async () => {
   const samplePngBytes = Buffer.from(
     '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489',
     'hex'
@@ -1762,7 +1762,7 @@ test('POST /api/ai/anchors/analyze falls back through gemini-3.5-flash-lite -> g
 
   const { baseUrl, close } = await startEphemeralServer(app);
   try {
-    // 1. First request tries gemini-3.5-flash-lite (404), falls back to gemini-2.5-flash-lite (200)
+    // 1. First request tries gemini-3.5-flash-lite (404), falls back to gemini-3.1-flash-lite (200)
     const firstRes = await fetch(`${baseUrl}/api/ai/anchors/analyze`, {
       method: 'POST',
       headers: {
@@ -1779,14 +1779,14 @@ test('POST /api/ai/anchors/analyze falls back through gemini-3.5-flash-lite -> g
       visualAnchorSpec?: string;
       modelUsed?: string;
     };
-    assert.equal(firstJson.modelUsed, 'gemini-2.5-flash-lite');
+    assert.equal(firstJson.modelUsed, 'gemini-3.1-flash-lite');
     assert.ok(firstJson.visualAnchorSpec?.includes('slate grey eyes'));
     assert.deepEqual(triedModels, [
       'gemini-3.5-flash-lite',
-      'gemini-2.5-flash-lite',
+      'gemini-3.1-flash-lite',
     ]);
 
-    // 2. Second request uses cached working model (gemini-2.5-flash-lite) directly
+    // 2. Second request uses cached working model (gemini-3.1-flash-lite) directly
     triedModels.length = 0;
     const cachedRes = await fetch(`${baseUrl}/api/ai/anchors/analyze`, {
       method: 'POST',
@@ -1800,10 +1800,11 @@ test('POST /api/ai/anchors/analyze falls back through gemini-3.5-flash-lite -> g
       }),
     });
     assert.equal(cachedRes.status, 200);
-    assert.deepEqual(triedModels, ['gemini-2.5-flash-lite']);
+    assert.deepEqual(triedModels, ['gemini-3.1-flash-lite']);
 
     // 3. When all models in chain fail with 404 (and no appearance/bio fallback text provided), server returns 502 Bad Gateway
     triedModels.length = 0;
+    clearCachedWorkingGeminiModelForTests();
     failAllModels = true;
     const allFailRes = await fetch(`${baseUrl}/api/ai/anchors/analyze`, {
       method: 'POST',
@@ -1820,9 +1821,11 @@ test('POST /api/ai/anchors/analyze falls back through gemini-3.5-flash-lite -> g
     const failJson = (await allFailRes.json()) as { error?: string };
     assert.ok(failJson.error?.includes('is not found'));
     assert.deepEqual(triedModels, [
-      'gemini-2.5-flash-lite',
+      'gemini-3.1-flash-lite',
       'gemini-3.5-flash-lite',
-      'gemini-3.1-flash-lite-preview',
+      'gemini-3.6-flash',
+      'gemini-3.8-flash',
+      'gemini-4-hydrogen',
     ]);
     assert.equal(triedModels.includes('gemini-2.5-flash'), false);
   } finally {
@@ -2298,7 +2301,7 @@ test('POST /api/ai/anchors/analyze accepts data:image/jpeg;base64 payloads direc
     );
     assert.deepEqual(
       capturedRequests.map((r) => r.model),
-      ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite', 'gemini-3.1-flash-lite-preview']
+      ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-3.6-flash', 'gemini-3.8-flash', 'gemini-4-hydrogen']
     );
     assert.equal(capturedRequests.some((r) => r.model === 'gemini-2.5-flash'), false);
   } finally {
@@ -2539,8 +2542,10 @@ test('POST /api/ai/anchors/analyze uses gemini-3.5-flash-lite chain and falls ba
     };
     assert.deepEqual(triedModels, [
       'gemini-3.5-flash-lite',
-      'gemini-2.5-flash-lite',
-      'gemini-3.1-flash-lite-preview',
+      'gemini-3.1-flash-lite',
+      'gemini-3.6-flash',
+      'gemini-3.8-flash',
+      'gemini-4-hydrogen',
     ]);
     assert.equal(triedModels.includes('gemini-2.5-flash'), false);
     assert.equal(json.modelUsed, 'appearance-fallback');

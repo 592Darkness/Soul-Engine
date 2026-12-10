@@ -26,7 +26,7 @@ import {
   unregisterPushSubscription,
 } from '../utils/notifications';
 import { HelpTip } from './HelpTip';
-import { TEXT_GENERATION_MODELS } from '../constants/modelRegistry';
+import { TEXT_GENERATION_MODELS, normalizeTextModel } from '../constants/modelRegistry';
 
 // ============================================================================
 // System Settings & Database Backup Modal (NO API key fields)
@@ -162,8 +162,8 @@ export const SystemSettingsModal: React.FC<{
             <div className="flex items-center gap-1.5 font-semibold text-[#5F677A] dark:text-[#9898A6]">
               <span>Active Gemini Model</span>
               <HelpTip
-                title="Gemini 3.1 Flash Lite Default"
-                body="Gemini 3.1 Flash Lite handles texting, Mind Map synthesis, and group turns cleanly and quickly."
+                title="Gemini 3.8 Flash Default"
+                body="Gemini 3.8 Flash handles texting, Mind Map synthesis, and group turns cleanly and quickly."
               />
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -173,7 +173,7 @@ export const SystemSettingsModal: React.FC<{
                   type="button"
                   onClick={() => onUpdateSettings({ model: m.id })}
                   className={`p-3 rounded-xl border text-left transition-colors ${
-                    settings.model === m.id
+                    normalizeTextModel(settings.model) === m.id
                       ? 'border-[#D94A56] bg-[#D94A56]/10 text-[#111318] dark:bg-[#D94A56]/15 dark:text-[#F2F2F5]'
                       : 'border-[#E1E6F0] bg-[#F4F6FB] text-[#5F677A] hover:text-[#111318] dark:border-[#272730] dark:bg-[#0E0E11] dark:text-[#9898A6]'
                   }`}

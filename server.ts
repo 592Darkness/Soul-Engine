@@ -36,8 +36,17 @@ import {
   normalizeCoreVoice,
 } from './src/constants/geminiVoices.ts';
 import {
+  CHAT_FALLBACK_CANDIDATES,
+  DEFAULT_EMBEDDING_MODEL,
+  DEFAULT_LIVE_MODEL,
   DEFAULT_TEXT_MODEL,
+  FAST_GEMINI_FALLBACK_CANDIDATES,
+  LIVE_CALL_FALLBACK_CANDIDATES,
   TEXT_GENERATION_MODELS,
+  isExcludedLegacyModel,
+  normalizeEmbeddingModel,
+  normalizeLiveModel,
+  normalizeTextModel,
   normalizeTtsModel,
 } from './src/constants/modelRegistry.ts';
 import {
@@ -113,6 +122,7 @@ import type {
 } from './src/types/soul.ts';
 import {
   generateGeminiWithFallback,
+  GEMINI_CHAT_FALLBACK_CANDIDATES,
   GEMINI_FALLBACK_CANDIDATES,
   getCachedWorkingGeminiModel,
   setCachedWorkingGeminiModel,
@@ -126,7 +136,11 @@ import {
 
 export {
   generateGeminiWithFallback,
+  GEMINI_CHAT_FALLBACK_CANDIDATES,
   GEMINI_FALLBACK_CANDIDATES,
+  CHAT_FALLBACK_CANDIDATES,
+  FAST_GEMINI_FALLBACK_CANDIDATES,
+  LIVE_CALL_FALLBACK_CANDIDATES,
   getCachedWorkingGeminiModel,
   setCachedWorkingGeminiModel,
   clearCachedWorkingGeminiModelForTests,
@@ -216,9 +230,12 @@ const ai = new GoogleGenAI({
   },
 });
 
+// gemini-3.8-flash-lite-tts and gemini-3.8-flash-tts require v1beta for speech_metadata audio generation.
+export const TTS_CLIENT_API_VERSION = 'v1beta' as const;
+
 const ttsAi = new GoogleGenAI({
   apiKey: process.env.GEMINI_API_KEY,
-  apiVersion: 'v1beta',
+  apiVersion: TTS_CLIENT_API_VERSION,
   httpOptions: {
     headers: {
       'User-Agent': 'aistudio-build',
@@ -287,12 +304,26 @@ function resolveThinkingLevel(
   model: string,
   requested?: string
 ): ThinkingLevel | undefined {
-  if (model === 'gemini-3.1-flash-lite') {
+  if (model.startsWith('gemma-')) {
+    return undefined;
+  }
+  if (model === 'gemini-3.1-flash-lite' || model === 'gemini-3.5-flash-lite') {
     return ThinkingLevel.MINIMAL;
   }
   if (requested === 'HIGH') return ThinkingLevel.HIGH;
   if (requested === 'MEDIUM') return ThinkingLevel.MEDIUM;
   return ThinkingLevel.LOW;
+}
+
+export function buildLiveCallCandidateChain(requestedModel?: unknown): string[] {
+  const primary = normalizeLiveModel(requestedModel || DEFAULT_LIVE_MODEL);
+  const chain: string[] = [primary];
+  for (const fallback of LIVE_CALL_FALLBACK_CANDIDATES) {
+    if (!chain.includes(fallback)) {
+      chain.push(fallback);
+    }
+  }
+  return chain;
 }
 
 // ============================================================================
@@ -864,7 +895,13 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
       return;
     }
 
-    const model = ALLOWED_CHAT_MODELS.has(reqModel || '') ? reqModel! : DEFAULT_CHAT_MODEL;
+    const normalizedReqModel = reqModel ? normalizeTextModel(reqModel) : DEFAULT_CHAT_MODEL;
+    const model =
+      ALLOWED_CHAT_MODELS.has(normalizedReqModel) ||
+      (!isExcludedLegacyModel(normalizedReqModel) &&
+        /^[a-z0-9][a-z0-9._-]{2,64}$/i.test(normalizedReqModel))
+        ? normalizedReqModel
+        : DEFAULT_CHAT_MODEL;
     const baseTools: Array<Record<string, Record<string, never>>> = [];
     if (hasUrls) baseTools.push({ urlContext: {} });
     const tools: Array<Record<string, Record<string, never>>> = webSearchEnabled
@@ -1018,6 +1055,8 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
         },
         {
           route: '/api/ai/chat',
+          preferredModel: model,
+          candidateChain: GEMINI_CHAT_FALLBACK_CANDIDATES,
           signal: abortController.signal,
         }
       );
@@ -1546,8 +1585,7 @@ app.post('/api/memory/embed', aiRateLimit, async (req, res) => {
     res.on('close', () => {
       if (!res.writableEnded) ac.abort();
     });
-    const embeddingModel =
-      typeof model === 'string' && model.trim() ? model.trim() : 'gemini-embedding-2';
+    const embeddingModel = normalizeEmbeddingModel(model || DEFAULT_EMBEDDING_MODEL);
     const result = await withAutoRetry(
       () =>
         activeAi.models.embedContent({
@@ -1720,7 +1758,12 @@ app.post('/api/soul/thought', aiRateLimit, async (req, res) => {
       recentTranscript?: string;
     };
 
-    const targetModel = reqModel && ALLOWED_CHAT_MODELS.has(reqModel) ? reqModel : undefined;
+    const normalizedReq = reqModel ? normalizeTextModel(reqModel) : undefined;
+    const targetModel =
+      normalizedReq &&
+      (ALLOWED_CHAT_MODELS.has(normalizedReq) || !isExcludedLegacyModel(normalizedReq))
+        ? normalizedReq
+        : undefined;
 
     const ac = new AbortController();
     res.on('close', () => {
@@ -1802,7 +1845,7 @@ app.post('/api/soul/thought', aiRateLimit, async (req, res) => {
   }
 });
 
-// 7. TTS Unary (Single-Call Locked-Voice Voice Note Synthesis: gemini-2.5-flash-preview-tts -> gemini-2.5-pro-preview-tts -> gemini-2.5-flash)
+// 7. TTS Unary (Single-Call Locked-Voice Voice Note Synthesis: gemini-3.8-flash-lite-tts -> gemini-3.8-flash-tts on v1beta)
 app.post(['/api/ai/tts', '/api/tts'], aiRateLimit, async (req, res) => {
   try {
     if (!(await enforceSoulOwnership(req, res))) {
@@ -3444,7 +3487,7 @@ app.post('/api/ai/image', aiRateLimit, async (req, res) => {
   }
 });
 
-// 8. Real-time Voice Audition Preview (locked voice with gemini-2.5-flash-preview-tts -> gemini-2.5-pro-preview-tts -> gemini-2.5-flash fallback)
+// 8. Real-time Voice Audition Preview (locked voice with gemini-3.8-flash-lite-tts -> gemini-3.8-flash-tts on v1beta)
 app.post('/api/voice-preview', aiRateLimit, async (req, res) => {
   try {
     if (!process.env.GEMINI_API_KEY && !hasInjectedTtsAi) {
@@ -4863,7 +4906,8 @@ liveCallWss.on('connection', (clientWs, req) => {
   const initialLang = url.searchParams.get('language') || 'en-US';
   const initialUserName = url.searchParams.get('userName') || 'You';
   const initialBackstory = url.searchParams.get('backstory') || '';
-  const initialLiveModel = url.searchParams.get('model') || 'gemini-4-live';
+  const initialLiveModel = normalizeLiveModel(url.searchParams.get('model'));
+  const liveCandidateModels = buildLiveCallCandidateChain(initialLiveModel);
 
   if (!process.env.GEMINI_API_KEY) {
     if (clientWs.readyState === WebSocket.OPEN) {
@@ -4936,8 +4980,13 @@ liveCallWss.on('connection', (clientWs, req) => {
     if (startedUpstream || closed) return;
     startedUpstream = true;
 
-    const connectWithModelAndVoice = async (liveModel: string, voiceToUse: string) => {
+    const connectWithModelAndVoice = async (
+      liveModel: string,
+      voiceToUse: string,
+      allowFallbackOnConnectFailure: boolean
+    ) => {
       const handshakeTimeoutMs = 10000;
+      let handshakeOpen = false;
       return Promise.race([
         liveAi.live.connect({
           model: liveModel,
@@ -4954,6 +5003,7 @@ liveCallWss.on('connection', (clientWs, req) => {
           },
           callbacks: {
             onopen: () => {
+              handshakeOpen = true;
               if (!closed && clientWs.readyState === WebSocket.OPEN) {
                 clientWs.send(JSON.stringify({ ready: true, model: liveModel, voiceName: voiceToUse }));
               }
@@ -4980,6 +5030,9 @@ liveCallWss.on('connection', (clientWs, req) => {
               }
             },
             onerror: (err: unknown) => {
+              if (!handshakeOpen && allowFallbackOnConnectFailure) {
+                return;
+              }
               if (!closed && clientWs.readyState === WebSocket.OPEN) {
                 const formatted = formatApiError(err);
                 const fatal =
@@ -4992,6 +5045,9 @@ liveCallWss.on('connection', (clientWs, req) => {
               }
             },
             onclose: (ev: { reason?: string; code?: number }) => {
+              if (!handshakeOpen && allowFallbackOnConnectFailure) {
+                return;
+              }
               if (closed) return;
               closed = true;
               if (clientWs.readyState === WebSocket.OPEN) {
@@ -5016,7 +5072,32 @@ liveCallWss.on('connection', (clientWs, req) => {
     activeVoiceName = targetVoice;
 
     try {
-      session = await connectWithModelAndVoice(initialLiveModel, targetVoice);
+      let lastLiveErr: unknown;
+      for (let idx = 0; idx < liveCandidateModels.length; idx += 1) {
+        if (closed) return;
+        const candidateLiveModel = liveCandidateModels[idx];
+        const hasFallbackRemaining = idx < liveCandidateModels.length - 1;
+        try {
+          session = await connectWithModelAndVoice(
+            candidateLiveModel,
+            targetVoice,
+            hasFallbackRemaining
+          );
+          break;
+        } catch (candidateErr) {
+          lastLiveErr = candidateErr;
+          if (!hasFallbackRemaining || isAuthError(candidateErr)) {
+            throw candidateErr;
+          }
+          console.warn(
+            `[LiveCall] Primary model ${candidateLiveModel} unavailable, falling back to ${liveCandidateModels[idx + 1]}`
+          );
+        }
+      }
+
+      if (!session) {
+        throw lastLiveErr || new Error('Gemini Live connection failed.');
+      }
 
       if (closed) {
         try {

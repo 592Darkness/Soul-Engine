@@ -1,12 +1,14 @@
 import type { ContentListUnion, GenerateContentConfig, GenerateContentResponse, GoogleGenAI } from '@google/genai';
+import {
+  CHAT_FALLBACK_CANDIDATES,
+  FAST_GEMINI_FALLBACK_CANDIDATES,
+  isExcludedLegacyModel,
+} from '../constants/modelRegistry.ts';
 import { unwrapApiErrorMessage } from './retryEngine.ts';
 import { isFatalAuthError } from './ttsModelFallback.ts';
 
-export const GEMINI_FALLBACK_CANDIDATES = [
-  'gemini-3.5-flash-lite',
-  'gemini-2.5-flash-lite',
-  'gemini-3.1-flash-lite-preview',
-] as const;
+export const GEMINI_FALLBACK_CANDIDATES = FAST_GEMINI_FALLBACK_CANDIDATES;
+export const GEMINI_CHAT_FALLBACK_CANDIDATES = CHAT_FALLBACK_CANDIDATES;
 
 export type GeminiFallbackCandidate = (typeof GEMINI_FALLBACK_CANDIDATES)[number];
 
@@ -17,7 +19,8 @@ export function getCachedWorkingGeminiModel(): string | null {
 }
 
 export function setCachedWorkingGeminiModel(model: string | null): void {
-  cachedWorkingGeminiModel = model && model !== 'gemini-2.5-flash' ? model : null;
+  cachedWorkingGeminiModel =
+    model && !isExcludedLegacyModel(model) ? model : null;
 }
 
 export function clearCachedWorkingGeminiModelForTests(): void {
@@ -27,6 +30,7 @@ export function clearCachedWorkingGeminiModelForTests(): void {
 export interface GeminiFallbackOptions {
   route?: string;
   preferredModel?: string | null;
+  candidateChain?: readonly string[];
   signal?: AbortSignal;
   temperature?: number;
   onModelSuccess?: (model: string) => void;
@@ -98,18 +102,19 @@ export function isRetryableGeminiFallbackError(err: unknown): boolean {
 
 export function buildGeminiCandidateChain(
   preferredModel?: string | null,
-  useCache = true
+  useCache = true,
+  candidateChain: readonly string[] = GEMINI_FALLBACK_CANDIDATES
 ): string[] {
   const workingCached = useCache ? cachedWorkingGeminiModel : null;
   const rawPreferred =
     typeof preferredModel === 'string' && preferredModel.trim() ? preferredModel.trim() : null;
 
-  // Never allow deprecated gemini-2.5-flash
-  const cleanPreferred = rawPreferred === 'gemini-2.5-flash' ? null : rawPreferred;
+  const cleanPreferred =
+    rawPreferred && !isExcludedLegacyModel(rawPreferred) ? rawPreferred : null;
 
   const ordered: string[] = [];
 
-  if (workingCached && (GEMINI_FALLBACK_CANDIDATES as readonly string[]).includes(workingCached)) {
+  if (workingCached && candidateChain.includes(workingCached)) {
     ordered.push(workingCached);
     if (cleanPreferred && cleanPreferred !== workingCached) {
       ordered.push(cleanPreferred);
@@ -118,13 +123,13 @@ export function buildGeminiCandidateChain(
     ordered.push(cleanPreferred);
   }
 
-  for (const candidate of GEMINI_FALLBACK_CANDIDATES) {
+  for (const candidate of candidateChain) {
     if (!ordered.includes(candidate)) {
       ordered.push(candidate);
     }
   }
 
-  return ordered.filter((m) => m !== 'gemini-2.5-flash');
+  return ordered.filter((m) => !isExcludedLegacyModel(m));
 }
 
 export async function generateGeminiWithFallback(
@@ -139,7 +144,11 @@ export async function generateGeminiWithFallback(
       ? (payload as { model?: string }).model
       : undefined);
 
-  const modelsToTry = buildGeminiCandidateChain(preferredModel, !options?.ignoreCache);
+  const modelsToTry = buildGeminiCandidateChain(
+    preferredModel,
+    !options?.ignoreCache,
+    options?.candidateChain || GEMINI_FALLBACK_CANDIDATES
+  );
 
   let contents: unknown;
   let baseConfig: Record<string, unknown> = {};
@@ -188,7 +197,6 @@ export async function generateGeminiWithFallback(
           : {}),
       });
 
-      // Verify that candidate returned usable content
       const extractedText = (response?.text ?? '').trim();
       const parts = response?.candidates?.[0]?.content?.parts;
       const hasUsablePartData =
@@ -203,7 +211,6 @@ export async function generateGeminiWithFallback(
         throw new Error(`Gemini model (${modelName}) returned an empty response.`);
       }
 
-      // Success: update cache and invoke success callbacks
       cachedWorkingGeminiModel = modelName;
       options?.onModelSuccess?.(modelName);
 
@@ -220,19 +227,16 @@ export async function generateGeminiWithFallback(
       lastStatus = extractHttpStatus(err) || 502;
       options?.onModelFailure?.(modelName, err);
 
-      // If the failing model was the cached one, clear it so future requests start fresh
       if (cachedWorkingGeminiModel === modelName) {
         cachedWorkingGeminiModel = null;
       }
 
-      // Check if error is retryable across candidates
       if (!isRetryableGeminiFallbackError(err)) {
         throw err;
       }
     }
   }
 
-  // All candidates failed
   const rawMsg =
     lastErr instanceof Error
       ? lastErr.message

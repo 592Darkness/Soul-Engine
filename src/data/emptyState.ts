@@ -22,8 +22,8 @@ export const INITIAL_SOUL_ENGINE_STATE: SoulEngineState = {
   activePersonaId: 'persona-default',
   shortcuts: [],
   settings: {
-    model: 'gemini-3.1-flash-lite',
-    ttsModel: 'gemini-2.5-flash-preview-tts',
+    model: 'gemini-3.8-flash',
+    ttsModel: 'gemini-3.8-flash-lite-tts',
     liveCallModel: 'gemini-4-live',
     embeddingModel: 'gemini-embedding-2',
     thinkingMode: 'LOW',

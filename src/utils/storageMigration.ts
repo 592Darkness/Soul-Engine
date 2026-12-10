@@ -18,7 +18,12 @@ import {
 } from '../types/soul';
 import { normalizeMindMap } from './mindMapEngine';
 import { normalizeCoreVoice } from '../constants/geminiVoices';
-import { normalizeTtsModel } from '../constants/modelRegistry';
+import {
+  normalizeEmbeddingModel,
+  normalizeLiveModel,
+  normalizeTextModel,
+  normalizeTtsModel,
+} from '../constants/modelRegistry';
 import { getSafeLocalStorage } from './safeStorage';
 import { normalizeVoiceNoteFrequency } from './voiceNoteTriggers';
 import { extractVisualAnchorFields } from './visualAnchor';
@@ -98,7 +103,17 @@ export function loadSoulEngineMeta(
         ? {
             ...fallback.settings,
             ...parsed.settings,
+            model: normalizeTextModel(parsed.settings.model ?? fallback.settings.model),
+            visionModel: parsed.settings.visionModel
+              ? normalizeTextModel(parsed.settings.visionModel)
+              : undefined,
             ttsModel: normalizeTtsModel(parsed.settings.ttsModel ?? fallback.settings.ttsModel),
+            liveCallModel: normalizeLiveModel(
+              parsed.settings.liveCallModel ?? fallback.settings.liveCallModel
+            ),
+            embeddingModel: normalizeEmbeddingModel(
+              parsed.settings.embeddingModel ?? fallback.settings.embeddingModel
+            ),
           }
         : fallback.settings,
       personas: Array.isArray(parsed.personas) ? parsed.personas : fallback.personas,
@@ -324,8 +339,7 @@ function migrateSoul(raw: unknown, now: number): Soul | null {
 }
 
 function normalizeModelId(rawModel: unknown): GeminiModelId {
-  if (typeof rawModel === 'string' && rawModel.trim()) return rawModel.trim();
-  return 'gemini-3.1-flash-lite';
+  return normalizeTextModel(rawModel);
 }
 
 /**
@@ -495,15 +509,16 @@ export function migrateLegacyState(
     ...fallback.settings,
     ...(restSettings as Partial<AppSettings>),
     model: normalizeModelId(rawSettings.model),
+    ...(rawSettings.visionModel
+      ? { visionModel: normalizeModelId(rawSettings.visionModel) }
+      : { visionModel: undefined }),
     ttsModel: normalizeTtsModel(rawSettings.ttsModel ?? fallback.settings.ttsModel),
-    liveCallModel:
-      typeof rawSettings.liveCallModel === 'string' && rawSettings.liveCallModel.trim()
-        ? rawSettings.liveCallModel.trim()
-        : fallback.settings.liveCallModel || 'gemini-4-live',
-    embeddingModel:
-      typeof rawSettings.embeddingModel === 'string' && rawSettings.embeddingModel.trim()
-        ? rawSettings.embeddingModel.trim()
-        : fallback.settings.embeddingModel || 'gemini-embedding-2',
+    liveCallModel: normalizeLiveModel(
+      rawSettings.liveCallModel ?? fallback.settings.liveCallModel
+    ),
+    embeddingModel: normalizeEmbeddingModel(
+      rawSettings.embeddingModel ?? fallback.settings.embeddingModel
+    ),
     notificationsEnabled: Boolean(
       rawSettings.notificationsEnabled ?? fallback.settings.notificationsEnabled
     ),

@@ -1,13 +1,12 @@
 import { normalizeCoreVoice } from '../constants/geminiVoices.ts';
 import { normalizeTtsModel } from '../constants/modelRegistry.ts';
 
-export const VOICE_NOTE_PRIMARY_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
-export const VOICE_NOTE_FALLBACK_TTS_MODEL = 'gemini-2.5-pro-preview-tts';
+export const VOICE_NOTE_PRIMARY_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
+export const VOICE_NOTE_FALLBACK_TTS_MODEL = 'gemini-3.8-flash-tts';
 
 export const VOICE_NOTE_TTS_CANDIDATE_MODELS: readonly string[] = [
-  'gemini-2.5-flash-preview-tts',
-  'gemini-2.5-pro-preview-tts',
-  'gemini-2.5-flash',
+  'gemini-3.8-flash-lite-tts',
+  'gemini-3.8-flash-tts',
 ] as const;
 
 let cachedWorkingTtsModel: string | null = null;
@@ -95,20 +94,12 @@ export function buildTtsCandidateModelList(
 }
 
 export function buildTtsPromptParts(
-  model: string,
+  _model: string,
   spokenText: string,
   speechStyle?: string
 ): Array<{ text: string; speechMetadata?: { style: string } }> {
   const cleanText = spokenText.trim();
   const cleanStyle = speechStyle?.trim();
-  // Gemini 2.5 TTS & Flash models do not accept the 3.8 speechMetadata Part field.
-  if (/^gemini-2\.5-/i.test(model)) {
-    return [
-      {
-        text: cleanStyle ? `[Tone: ${cleanStyle}] ${cleanText}` : cleanText,
-      },
-    ];
-  }
   return [
     {
       text: cleanText,
@@ -118,8 +109,8 @@ export function buildTtsPromptParts(
 }
 
 /**
- * Synthesizes a single voice-note TTS call using the cached working or ordered TTS models:
- * gemini-2.5-flash-preview-tts -> gemini-2.5-pro-preview-tts -> gemini-2.5-flash,
+ * Synthesizes a single voice-note TTS call using the cached working or ordered 3.8 TTS models:
+ * gemini-3.8-flash-lite-tts -> gemini-3.8-flash-tts,
  * falling back automatically on 404 / NOT_FOUND / not supported / 429 / 503 while
  * keeping the locked prebuiltVoiceConfig.voiceName strictly identical on all attempts.
  */

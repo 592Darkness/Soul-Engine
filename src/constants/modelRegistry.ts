@@ -6,54 +6,64 @@ export interface ModelOption {
   isDefault?: boolean;
 }
 
-export const DEFAULT_TEXT_MODEL = 'gemini-3.1-flash-lite';
-export const DEFAULT_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
+export const DEFAULT_TEXT_MODEL = 'gemini-3.8-flash';
+export const DEFAULT_FAST_TEXT_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
 export const DEFAULT_LIVE_MODEL = 'gemini-4-live';
 export const DEFAULT_EMBEDDING_MODEL = 'gemini-embedding-2';
 
+export const CHAT_FALLBACK_CANDIDATES = [
+  'gemini-3.8-flash',
+  'gemini-4-hydrogen',
+  'gemini-3.6-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+] as const;
+
+export const FAST_GEMINI_FALLBACK_CANDIDATES = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-3.8-flash',
+  'gemini-4-hydrogen',
+] as const;
+
+export const LIVE_CALL_FALLBACK_CANDIDATES = [
+  'gemini-4-live',
+  'gemini-3.8-live',
+] as const;
+
 export const TEXT_GENERATION_MODELS: readonly ModelOption[] = [
   {
-    id: 'gemini-3.1-flash-lite',
-    label: 'Gemini 3.1 Flash Lite',
-    description: 'Fast low-latency texting, reactions & Mind Map consolidation',
+    id: 'gemini-3.8-flash',
+    label: 'Gemini 3.8 Flash',
+    description: 'Frontier default for balanced speed, long-horizon nuance, and natural prose',
     quota: '15 RPM / 500 RPD',
     isDefault: true,
   },
   {
-    id: 'gemini-3.5-flash-lite',
-    label: 'Gemini 3.5 Flash Lite',
-    description: 'High-speed conversational flash intelligence',
-    quota: '15 RPM / 500 RPD',
-  },
-  {
     id: 'gemini-4-hydrogen',
     label: 'Gemini 4 Hydrogen',
-    description: 'Advanced reasoning and intricate long-form roleplay',
-    quota: '5 RPM / 20 RPD',
-  },
-  {
-    id: 'gemini-3.8-flash',
-    label: 'Gemini 3.8 Flash',
-    description: 'Balanced speed, long-horizon nuance, and creative prose',
+    description: 'Free-tier flagship reasoning and intricate long-form companion depth',
     quota: '5 RPM / 20 RPD',
   },
   {
     id: 'gemini-3.6-flash',
     label: 'Gemini 3.6 Flash',
-    description: 'Fast, structured multi-turn companion dialogue',
+    description: 'Fast, structured multi-turn companion dialogue and vision understanding',
     quota: '5 RPM / 20 RPD',
   },
   {
-    id: 'gemini-3-flash',
-    label: 'Gemini 3 Flash',
-    description: 'Original high-speed flash generation tier',
-    quota: '5 RPM / 20 RPD',
+    id: 'gemini-3.5-flash-lite',
+    label: 'Gemini 3.5 Flash-Lite',
+    description: 'High-speed, high-throughput flash intelligence for quick turns & extraction',
+    quota: '15 RPM / 500 RPD',
   },
   {
-    id: 'gemini-2.5-flash-lite',
-    label: 'Gemini 2.5 Flash Lite',
-    description: 'High request-per-minute throughput tier',
-    quota: '30 RPM / 20 RPD',
+    id: 'gemini-3.1-flash-lite',
+    label: 'Gemini 3.1 Flash-Lite',
+    description: 'Lightweight GA texting, reactions, and Mind Map synthesis',
+    quota: '15 RPM / 500 RPD',
   },
   {
     id: 'gemma-4-31b-it',
@@ -71,32 +81,19 @@ export const TEXT_GENERATION_MODELS: readonly ModelOption[] = [
 
 export const VOICE_NOTE_TTS_MODELS: readonly ModelOption[] = [
   {
-    id: 'gemini-2.5-flash-preview-tts',
-    label: 'Gemini 2.5 Flash Preview TTS',
-    description: 'Primary low-latency locked voice synthesis engine',
-    quota: '3 RPM / 10 RPD',
+    id: 'gemini-3.8-flash-lite-tts',
+    label: 'Gemini 3.8 Flash-Lite TTS',
+    description: 'Primary low-latency locked voice synthesis with expressive speech metadata',
+    quota: '15 RPM / 500 RPD',
     isDefault: true,
   },
   {
-    id: 'gemini-2.5-pro-preview-tts',
-    label: 'Gemini 2.5 Pro Preview TTS',
-    description: 'High-expressiveness natural speech fallback',
-    quota: '3 RPM / 10 RPD',
-  },
-  {
-    id: 'gemini-2.5-flash',
-    label: 'Gemini 2.5 Flash',
-    description: 'General multimodal audio fallback tier',
+    id: 'gemini-3.8-flash-tts',
+    label: 'Gemini 3.8 Flash TTS',
+    description: 'High-expressiveness Gemini 3.8 speech fallback',
     quota: '15 RPM / 500 RPD',
   },
 ] as const;
-
-const LEGACY_TTS_MODEL_ALIASES: Record<string, string> = {
-  'gemini-2.5-flash-tts': 'gemini-2.5-flash-preview-tts',
-  'gemini-3.8-flash-lite-tts': 'gemini-2.5-flash-preview-tts',
-  'gemini-3.8-flash-tts': 'gemini-2.5-pro-preview-tts',
-  'gemini-3.1-flash-tts': 'gemini-2.5-flash-preview-tts',
-};
 
 export const REALTIME_LIVE_CALL_MODELS: readonly ModelOption[] = [
   {
@@ -109,20 +106,8 @@ export const REALTIME_LIVE_CALL_MODELS: readonly ModelOption[] = [
   {
     id: 'gemini-3.8-live',
     label: 'Gemini 3.8 Live',
-    description: 'High-speed responsive conversational voice stream',
+    description: 'High-speed responsive conversational voice stream fallback',
     quota: 'Unlimited RPM / 65K TPM',
-  },
-  {
-    id: 'gemini-3-flash-live',
-    label: 'Gemini 3 Flash Live',
-    description: 'Low-latency voice call engine',
-    quota: 'Unlimited RPM / 65K TPM',
-  },
-  {
-    id: 'gemini-2.5-flash-native-audio-dialog',
-    label: 'Gemini 2.5 Flash Native Audio Dialog',
-    description: 'Massive token throughput native audio dialogue stream',
-    quota: 'Unlimited RPM / 1M TPM',
   },
 ] as const;
 
@@ -134,46 +119,126 @@ export const MEMORY_EMBEDDING_MODELS: readonly ModelOption[] = [
     quota: '300 RPM / 1K RPD',
     isDefault: true,
   },
-  {
-    id: 'gemini-embedding-1',
-    label: 'Gemini Embedding 1',
-    description: 'Classic semantic vector embedding model',
-    quota: '300 RPM / 1K RPD',
-  },
 ] as const;
 
-const LEGACY_TEXT_MODEL_ALIASES: Record<string, string> = {
+export const ALLOWED_TEXT_MODEL_IDS = new Set<string>(
+  TEXT_GENERATION_MODELS.map((m) => m.id)
+);
+
+export const ALLOWED_TTS_MODEL_IDS = new Set<string>(
+  VOICE_NOTE_TTS_MODELS.map((m) => m.id)
+);
+
+export const ALLOWED_LIVE_MODEL_IDS = new Set<string>(
+  REALTIME_LIVE_CALL_MODELS.map((m) => m.id)
+);
+
+const GEMMA_SHORTHAND_ALIASES: Record<string, string> = {
   'gemma-4-31b': 'gemma-4-31b-it',
   'gemma-4-26b': 'gemma-4-26b-a4b-it',
 };
 
+export function isExcludedLegacyModel(raw?: unknown): boolean {
+  if (typeof raw !== 'string') return false;
+  const cleaned = raw.trim().replace(/^models\//i, '').toLowerCase();
+  if (!cleaned) return false;
+  if (ALLOWED_TEXT_MODEL_IDS.has(cleaned)) return false;
+
+  const verMatch = cleaned.match(/^gemini-(\d+)(?:\.(\d+))?(?:-(.+))?$/);
+  if (verMatch) {
+    const major = Number(verMatch[1]);
+    const minor = verMatch[2] !== undefined ? Number(verMatch[2]) : null;
+    const suffix = verMatch[3] || '';
+
+    if (major < 3) return true;
+    if (major === 3 && minor === null && suffix.startsWith('flash')) return true;
+    if (major === 3 && minor === 5 && suffix === 'flash') return true;
+    if (
+      major === 3 &&
+      minor === 1 &&
+      (suffix === 'pro-preview' || suffix.startsWith('flash-live'))
+    ) {
+      return true;
+    }
+    if (
+      suffix === 'argon' ||
+      suffix === 'neon' ||
+      suffix === 'carbon' ||
+      suffix.endsWith('-lite-preview') ||
+      suffix.endsWith('-preview-tts') ||
+      suffix.endsWith('-tts-preview') ||
+      suffix.endsWith('-pro-preview')
+    ) {
+      return true;
+    }
+  }
+
+  if (cleaned === 'gemini-pro') return true;
+  if (cleaned.startsWith('gemini-embedding-') && cleaned !== DEFAULT_EMBEDDING_MODEL) return true;
+  if (
+    cleaned.includes('preview-tts') ||
+    cleaned.includes('lite-preview') ||
+    cleaned.includes('tts-preview')
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 export function normalizeTextModel(raw?: unknown): string {
   if (typeof raw === 'string' && raw.trim()) {
     const cleaned = raw.trim().replace(/^models\//i, '');
-    return LEGACY_TEXT_MODEL_ALIASES[cleaned] || cleaned;
+    const lower = cleaned.toLowerCase();
+    if (ALLOWED_TEXT_MODEL_IDS.has(lower)) {
+      return lower;
+    }
+    if (GEMMA_SHORTHAND_ALIASES[lower]) {
+      return GEMMA_SHORTHAND_ALIASES[lower];
+    }
+    if (isExcludedLegacyModel(lower)) {
+      return DEFAULT_TEXT_MODEL;
+    }
+    return cleaned;
   }
   return DEFAULT_TEXT_MODEL;
 }
 
 export function normalizeTtsModel(raw?: unknown): string {
   if (typeof raw === 'string' && raw.trim()) {
-    const cleaned = raw.trim().replace(/^models\//i, '');
-    const alias = LEGACY_TTS_MODEL_ALIASES[cleaned.toLowerCase()];
-    return alias || cleaned;
+    const cleaned = raw.trim().replace(/^models\//i, '').toLowerCase();
+    if (ALLOWED_TTS_MODEL_IDS.has(cleaned)) {
+      return cleaned;
+    }
+    // Map legacy Pro / non-lite TTS identifiers explicitly to Gemini 3.8 Flash TTS, and all others to Flash-Lite TTS
+    if (cleaned.includes('-pro-')) {
+      return 'gemini-3.8-flash-tts';
+    }
+    if (cleaned === 'gemini-3.8-flash-tts') {
+      return 'gemini-3.8-flash-tts';
+    }
+    return DEFAULT_TTS_MODEL;
   }
   return DEFAULT_TTS_MODEL;
 }
 
 export function normalizeLiveModel(raw?: unknown): string {
   if (typeof raw === 'string' && raw.trim()) {
-    return raw.trim();
+    const cleaned = raw.trim().replace(/^models\//i, '').toLowerCase();
+    if (ALLOWED_LIVE_MODEL_IDS.has(cleaned)) {
+      return cleaned;
+    }
+    return DEFAULT_LIVE_MODEL;
   }
   return DEFAULT_LIVE_MODEL;
 }
 
 export function normalizeEmbeddingModel(raw?: unknown): string {
   if (typeof raw === 'string' && raw.trim()) {
-    return raw.trim();
+    const cleaned = raw.trim().replace(/^models\//i, '').toLowerCase();
+    if (cleaned === DEFAULT_EMBEDDING_MODEL) {
+      return DEFAULT_EMBEDDING_MODEL;
+    }
   }
   return DEFAULT_EMBEDDING_MODEL;
 }

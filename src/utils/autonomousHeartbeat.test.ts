@@ -111,7 +111,7 @@ test('resolveServerUserTimeZone, resolveServerUserChatModel, and sync serializat
   assert.equal(payload.chatModel, 'gemini-4-hydrogen');
   assert.equal(resolveServerUserTimeZone(payload), 'America/New_York');
   assert.equal(resolveServerUserChatModel(payload), 'gemini-4-hydrogen');
-  assert.equal(resolveServerUserChatModel({ chatModel: 'invalid-model' }), 'gemini-3.1-flash-lite');
+  assert.equal(resolveServerUserChatModel({ chatModel: 'invalid-model' }), 'gemini-3.8-flash');
 
   const deserializedSoul = deserializeSoulRow({
     id: soul.id,

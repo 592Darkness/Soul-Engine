@@ -28,7 +28,12 @@ import {
   mergeVoiceNotePreservingAudio,
 } from './messageMerge.ts';
 import { normalizeVoiceNoteFrequency } from './voiceNoteTriggers.ts';
-import { normalizeTtsModel } from '../constants/modelRegistry.ts';
+import {
+  normalizeEmbeddingModel,
+  normalizeLiveModel,
+  normalizeTextModel,
+  normalizeTtsModel,
+} from '../constants/modelRegistry.ts';
 
 export {
   mergeChatMessagePreservingAudio,
@@ -996,6 +1001,24 @@ export function deserializeChatShortcutRow(
  * Lists (memories, diaries, journals, calendarEvents, branches, personas, shortcuts)
  * are stored in their dedicated Postgres tables rather than packed into `user_settings`.
  */
+function normalizeAppSettingsModels(
+  settings: Partial<AppSettings> | undefined,
+  fallback: AppSettings
+): AppSettings {
+  const merged = {
+    ...fallback,
+    ...(settings || {}),
+  };
+  return {
+    ...merged,
+    model: normalizeTextModel(merged.model),
+    ...(merged.visionModel ? { visionModel: normalizeTextModel(merged.visionModel) } : {}),
+    ttsModel: normalizeTtsModel(merged.ttsModel),
+    liveCallModel: normalizeLiveModel(merged.liveCallModel),
+    embeddingModel: normalizeEmbeddingModel(merged.embeddingModel),
+  };
+}
+
 export function sanitizeUserSettingsForCloud(state: SoulEngineState): CloudUserSettingsPayload {
   const perSoulPermissions: Record<string, SoulServicePermissions> = {};
   for (const soul of state.souls) {
@@ -1012,16 +1035,16 @@ export function sanitizeUserSettingsForCloud(state: SoulEngineState): CloudUserS
       : 'America/Guyana') ||
     'America/Guyana';
 
+  const normalizedSettings = normalizeAppSettingsModels(state.settings, state.settings);
   const personal = state.personalContext;
   return {
     appSettings: {
-      ...state.settings,
-      ttsModel: normalizeTtsModel(state.settings.ttsModel),
+      ...normalizedSettings,
       timeZone: detectedTimeZone,
     },
     timeZone: detectedTimeZone,
     timezone: detectedTimeZone,
-    chatModel: state.settings.model || 'gemini-3.1-flash-lite',
+    chatModel: normalizedSettings.model,
     connectors: {
       icsCalendar: {
         url: String(personal?.icsCalendar?.url || '').trim(),
@@ -1200,18 +1223,7 @@ export function hydrateCloudStateIntoLocal(
     journals,
     calendarEvents,
     branches,
-    settings: remoteSettings?.appSettings
-      ? {
-          ...localState.settings,
-          ...remoteSettings.appSettings,
-          ttsModel: normalizeTtsModel(
-            remoteSettings.appSettings.ttsModel ?? localState.settings.ttsModel
-          ),
-        }
-      : {
-          ...localState.settings,
-          ttsModel: normalizeTtsModel(localState.settings.ttsModel),
-        },
+    settings: normalizeAppSettingsModels(remoteSettings?.appSettings, localState.settings),
     personalContext,
   };
 }
@@ -1324,18 +1336,7 @@ export function hydrateBootCloudStateIntoLocal(
     ),
     calendarEvents: localState.calendarEvents.filter((c) => remoteSoulIds.has(c.soulId)),
     branches: localState.branches.filter((b) => remoteSoulIds.has(b.soulId)),
-    settings: remoteSettings?.appSettings
-      ? {
-          ...localState.settings,
-          ...remoteSettings.appSettings,
-          ttsModel: normalizeTtsModel(
-            remoteSettings.appSettings.ttsModel ?? localState.settings.ttsModel
-          ),
-        }
-      : {
-          ...localState.settings,
-          ttsModel: normalizeTtsModel(localState.settings.ttsModel),
-        },
+    settings: normalizeAppSettingsModels(remoteSettings?.appSettings, localState.settings),
     personalContext,
   };
 
@@ -1502,7 +1503,9 @@ export function planLocalToCloudMigration(
 
     if (permsChanged || connectorsChanged) {
       mergedSettings = {
-        appSettings: r.appSettings || localPayload.appSettings,
+        appSettings: r.appSettings
+          ? normalizeAppSettingsModels(r.appSettings, localPayload.appSettings)
+          : localPayload.appSettings,
         activeSoulId: r.activeSoulId || localPayload.activeSoulId,
         activeGroupId: r.activeGroupId ?? localPayload.activeGroupId,
         activePersonaId: r.activePersonaId || localPayload.activePersonaId,
