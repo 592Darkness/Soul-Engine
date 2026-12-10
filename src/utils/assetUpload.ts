@@ -539,6 +539,71 @@ export async function uploadOrCompressPortrait(
 }
 
 /**
+ * Compresses a contextual chat photo data-URL to lightweight WebP (< 180 KB, max 1024px)
+ * and uploads it into `soul-assets/{userId}/{soulId}/chat/`, falling back locally when signed out.
+ */
+export async function uploadChatPhotoToStorage(
+  dataUrl: string,
+  soulId: string,
+  messageId?: string
+): Promise<PortraitUploadResult> {
+  const safeSoulId = sanitizePathSegment(soulId || 'soul', 'soul');
+  const safeMsgId = sanitizePathSegment(messageId || 'msg', 'msg');
+
+  let blob: Blob | null = null;
+  let mimeType: string = 'image/png';
+  let ext = 'png';
+  let width: number | undefined;
+  let height: number | undefined;
+
+  try {
+    const compressed = await compressPortraitToBlob(dataUrl);
+    blob = compressed.blob;
+    mimeType = compressed.mimeType;
+    ext = compressed.ext;
+    width = compressed.width;
+    height = compressed.height;
+  } catch {
+    blob = dataUrlToBlob(dataUrl);
+    if (blob?.type) {
+      mimeType = blob.type;
+      ext = mimeType.includes('jpeg') ? 'jpg' : mimeType.includes('webp') ? 'webp' : 'png';
+    }
+  }
+
+  if (!blob) {
+    throw new Error('Could not decode generated chat photo.');
+  }
+
+  const relativePath = `${safeSoulId}/chat/${safeMsgId}_${Date.now()}.${ext}`;
+  try {
+    const publicUrl = await uploadBlobToUserSoulAssets(relativePath, blob, mimeType);
+    if (publicUrl) {
+      return {
+        url: publicUrl,
+        storage: 'supabase',
+        width,
+        height,
+        bytes: blob.size,
+        mimeType,
+      };
+    }
+  } catch {
+    // Fall back cleanly to compressed local data URL
+  }
+
+  const fallbackUrl = await blobToDataUrl(blob);
+  return {
+    url: fallbackUrl,
+    storage: 'local',
+    width,
+    height,
+    bytes: blob.size,
+    mimeType,
+  };
+}
+
+/**
  * Compresses a generated base64/data-URL portrait (e.g. from Cloudflare Workers AI) to lightweight
  * WebP (< 180 KB, max 1024px) and uploads it directly into the user's `soul-assets` Supabase Storage folder.
  */

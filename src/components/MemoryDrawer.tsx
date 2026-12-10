@@ -326,12 +326,12 @@ export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
 
   return (
     <div className="flex flex-col h-full bg-[#F7F9FC] dark:bg-[#141317] text-[#111318] dark:text-[#F2F2F5]">
-      <div className="shrink-0 px-4 py-3 border-b border-[#E1E6F0] dark:border-[#272730] flex items-center justify-between gap-2">
+      <div className="shrink-0 px-3 sm:px-4 py-2.5 sm:py-3 border-b border-[#E1E6F0] dark:border-[#272730] flex items-center justify-between gap-2">
         <div className="min-w-0">
-          <h3 className="font-display text-base font-semibold truncate">
+          <h3 className="font-display text-sm sm:text-base font-semibold truncate">
             {soul.name} · Mind & Memory
           </h3>
-          <p className="text-xs text-[#5F677A] dark:text-[#9898A6] font-mono-tabular">
+          <p className="text-[11px] sm:text-xs text-[#5F677A] dark:text-[#9898A6] font-mono-tabular">
             {memories.filter((m) => m.soulId === soul.id && m.tier !== 'archived_lorebook' && m.tier !== 'rolled_into_diary').length} Memories · {soulDiaries.length} Diaries · ~{estimatedPromptTokens} tok
           </p>
         </div>
@@ -340,14 +340,32 @@ export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
             type="button"
             onClick={onCloseMobile}
             aria-label="Close memory inspector"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl hover:bg-slate-900/5 dark:hover:bg-white/5"
+            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-xl hover:bg-slate-900/5 dark:hover:bg-white/5"
           >
             <X className="w-4 h-4" />
           </button>
         )}
       </div>
 
-      <div className="px-3 pt-2 pb-2 flex items-center gap-1 border-b border-[#E1E6F0] dark:border-[#272730] overflow-x-auto">
+      {/* Compact Mobile Section Select */}
+      <div className="sm:hidden px-3 py-2 border-b border-[#E1E6F0] dark:border-[#272730]">
+        <label htmlFor="memory-drawer-mobile-tab" className="sr-only">
+          Memory Section
+        </label>
+        <select
+          id="memory-drawer-mobile-tab"
+          value={subTab}
+          onChange={(e) => setSubTab(e.target.value as MemorySubTab)}
+          className="w-full min-h-[36px] rounded-xl border border-[#E1E6F0] dark:border-[#2C2C36] bg-white dark:bg-[#1A1A22] px-3 text-xs font-semibold"
+        >
+          <option value="mindmap">6-Layer Mind Map</option>
+          <option value="ltm">Long-Term Memory Stream</option>
+          <option value="lore_journals">Lore &amp; Daily Diaries</option>
+          <option value="calendar">Shared Schedule</option>
+        </select>
+      </div>
+
+      <div className="hidden sm:flex px-3 pt-2 pb-2 items-center gap-1 border-b border-[#E1E6F0] dark:border-[#272730] overflow-x-auto">
         {(
           [
             ['mindmap', 'Mind Map'],
@@ -371,7 +389,7 @@ export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
         ))}
       </div>
 
-      <div className="flex-1 overflow-y-auto p-4 space-y-4">
+      <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3 sm:space-y-4">
         {subTab === 'mindmap' && (
           <MindMapInspector
             soulName={soul.name}
@@ -423,28 +441,43 @@ export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
               )}
             </div>
 
-            <div className="flex items-center gap-1.5 overflow-x-auto">
-              {(
-                [
-                  ['all', 'All Tiers'],
-                  ['cascaded', 'Cascaded'],
-                  ['long', 'Long-Term'],
-                  ['medium', 'Medium'],
-                ] as const
-              ).map(([tier, label]) => (
-                <button
-                  key={tier}
-                  type="button"
-                  onClick={() => setTierFilter(tier)}
-                  className={`px-2.5 py-1 rounded-lg text-[11px] font-medium shrink-0 ${
-                    tierFilter === tier
-                      ? 'bg-[#E1E6F0] text-[#111318] dark:bg-white/15 dark:text-[#F2F2F5] font-semibold'
-                      : 'text-[#5F677A] dark:text-[#9898A6]'
-                  }`}
-                >
-                  {label}
-                </button>
-              ))}
+            <div className="flex items-center gap-1.5">
+              {/* Compact Mobile Tier Dropdown */}
+              <select
+                value={tierFilter}
+                onChange={(e) => setTierFilter(e.target.value as 'all' | MemoryTier)}
+                aria-label="Filter memory tier"
+                className="sm:hidden min-h-[32px] rounded-lg border border-[#E1E6F0] dark:border-[#272730] bg-white dark:bg-[#17171C] px-2 text-[11px] font-medium"
+              >
+                <option value="all">All Tiers</option>
+                <option value="cascaded">Cascaded</option>
+                <option value="long">Long-Term</option>
+                <option value="medium">Medium</option>
+              </select>
+
+              <div className="hidden sm:flex items-center gap-1.5 overflow-x-auto">
+                {(
+                  [
+                    ['all', 'All Tiers'],
+                    ['cascaded', 'Cascaded'],
+                    ['long', 'Long-Term'],
+                    ['medium', 'Medium'],
+                  ] as const
+                ).map(([tier, label]) => (
+                  <button
+                    key={tier}
+                    type="button"
+                    onClick={() => setTierFilter(tier)}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-medium shrink-0 ${
+                      tierFilter === tier
+                        ? 'bg-[#E1E6F0] text-[#111318] dark:bg-white/15 dark:text-[#F2F2F5] font-semibold'
+                        : 'text-[#5F677A] dark:text-[#9898A6]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
 
               {onGraduateMemories && (
                 <button
@@ -459,7 +492,7 @@ export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
                   className="ml-auto px-2.5 py-1 rounded-lg border border-[#D94A56]/40 bg-[#D94A56]/10 text-[#D94A56] hover:bg-[#D94A56]/20 text-[11px] font-semibold flex items-center gap-1.5 transition-colors shrink-0"
                 >
                   <BookOpen className="w-3.5 h-3.5" />
-                  <span>Graduate Old Memories</span>
+                  <span>Graduate Old</span>
                   {settledGraduationCount > 0 && (
                     <span className="px-1.5 py-0.2 rounded-full bg-[#D94A56] text-white text-[9px] font-bold">
                       {settledGraduationCount}

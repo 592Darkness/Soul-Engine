@@ -28,6 +28,7 @@ import {
 } from '../types/soul';
 import { resolveSoulPortraitStage } from '../data/starterPortraits';
 import { uploadOrCompressPortrait } from '../utils/assetUpload';
+import { stripChatPhotoTags } from '../utils/chatPhotoSynthesis';
 import { stripVoiceNoteTags } from '../utils/voiceNoteTriggers';
 import { HelpTip } from './HelpTip';
 import { LivingPortraitStage } from './LivingPortraitStage';
@@ -53,7 +54,6 @@ interface MemoryHubSidebarProps {
   onUpdateSoulPermissions?: (soulId: string, patch: Partial<SoulServicePermissions>) => void;
   onInspectRawContext?: (soul: Soul) => void;
   onSelectPersona: (id: string) => void;
-  onOpenAvatarStudio: () => void;
   onOpenCall: () => void;
   onOpenSoulEditor: (soul: Soul) => void;
   onCloseMobile?: () => void;
@@ -77,7 +77,6 @@ export const MemoryHubSidebar: React.FC<MemoryHubSidebarProps> = ({
   onUpdateSoulPermissions,
   onInspectRawContext,
   onSelectPersona,
-  onOpenAvatarStudio,
   onOpenCall,
   onOpenSoulEditor,
   onCloseMobile,
@@ -157,7 +156,7 @@ export const MemoryHubSidebar: React.FC<MemoryHubSidebarProps> = ({
         id: m.id,
         type: m.videoUrl ? ('video' as const) : ('image' as const),
         url: m.videoUrl || m.imageUrl || '',
-        caption: stripVoiceNoteTags(m.variants[m.activeVariantIndex] || '') || 'Captured moment',
+        caption: stripChatPhotoTags(stripVoiceNoteTags(m.variants[m.activeVariantIndex] || '')) || 'Captured moment',
       }))
       .reverse();
     const journalPhotos = journals
@@ -214,9 +213,9 @@ export const MemoryHubSidebar: React.FC<MemoryHubSidebarProps> = ({
           Create or select a Soul to inspect their 6-layer Mind Map, memories, and living portrait.
         </div>
       ) : (
-        <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
-          <section className="rounded-2xl border border-[#E1E6F0] dark:border-[#272730] bg-white dark:bg-[#0E0E11] p-3.5 space-y-3">
-            {/* Live 2.5D Portrait Stage Card */}
+        <div className="flex-1 overflow-y-auto p-3 sm:p-3.5 space-y-3 sm:space-y-4">
+          <section className="rounded-2xl border border-[#E1E6F0] dark:border-[#272730] bg-white dark:bg-[#0E0E11] p-3 sm:p-3.5 space-y-3">
+            {/* Live Portrait Stage Card */}
             <div className="relative h-52 w-full rounded-xl overflow-hidden border border-[#E1E6F0] dark:border-[#272730] bg-[#0B0B0F]">
               <LivingPortraitStage
                 name={soul.name}
@@ -576,22 +575,22 @@ export const MemoryHubSidebar: React.FC<MemoryHubSidebarProps> = ({
             </div>
           </section>
 
-          <section className="rounded-2xl border border-[#E1E6F0] dark:border-[#272730] bg-white dark:bg-[#0E0E11] p-3.5 space-y-2.5">
+          <section className="rounded-2xl border border-[#E1E6F0] dark:border-[#272730] bg-white dark:bg-[#0E0E11] p-3 sm:p-3.5 space-y-2.5">
             <div className="flex items-center justify-between">
               <span className="text-xs font-semibold flex items-center gap-1.5">
                 <Camera className="w-3.5 h-3.5 text-[#D94A56]" />
-                Portrait &amp; Voice Studio
+                Visual Gallery &amp; Voice
               </span>
             </div>
 
             <div className="grid grid-cols-2 gap-1.5 text-[11px]">
               <button
                 type="button"
-                onClick={onOpenAvatarStudio}
+                onClick={() => onOpenSoulEditor(soul)}
                 className="min-h-[36px] px-2.5 rounded-xl border border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#16161B] hover:border-[#D94A56] font-semibold flex items-center justify-center gap-1.5"
               >
                 <ImagePlus className="w-3.5 h-3.5 text-[#D94A56]" />
-                Portrait Studio
+                Edit Look &amp; Soul
               </button>
               <button
                 type="button"

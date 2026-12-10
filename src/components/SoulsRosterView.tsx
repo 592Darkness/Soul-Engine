@@ -170,14 +170,14 @@ export const SoulsRosterView: React.FC<SoulsRosterViewProps> = ({
   };
 
   return (
-    <div className="h-full overflow-y-auto px-4 sm:px-6 py-5 space-y-6">
-      <div className="max-w-4xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+    <div className="h-full overflow-y-auto px-3 sm:px-6 py-3.5 sm:py-5 space-y-4 sm:space-y-6">
+      <div className="max-w-4xl mx-auto flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
         <div>
           <div className="flex items-center gap-1.5">
-            <h2 className="font-display text-2xl font-semibold tracking-tight">Souls</h2>
+            <h2 className="font-display text-xl sm:text-2xl font-semibold tracking-tight">Souls</h2>
             <HelpTip
               title="1-on-1 Soul Companions"
-              body="Souls are your custom AI texting companions with evolving 6-layer Mind Maps, custom voices, and 2.5D living portraits. Import V2 cards or author directly in Manual Studio."
+              body="Souls are your custom AI texting companions with evolving 6-layer Mind Maps, custom voices, and living portraits. Import V2 cards or author directly in Manual Studio."
             />
           </div>
           <p className="text-xs text-[#5F677A] dark:text-[#9898A6] tabular-nums">
@@ -189,7 +189,7 @@ export const SoulsRosterView: React.FC<SoulsRosterViewProps> = ({
           <button
             type="button"
             onClick={onCreateSoul}
-            className="min-h-[42px] px-4 rounded-xl bg-[#D94A56] text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 hover:bg-[#C33B47]"
+            className="min-h-[40px] px-3.5 sm:px-4 rounded-xl bg-[#D94A56] text-white text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 hover:bg-[#C33B47]"
           >
             <Plus className="w-4 h-4" />
             New Soul
@@ -197,7 +197,7 @@ export const SoulsRosterView: React.FC<SoulsRosterViewProps> = ({
           <button
             type="button"
             onClick={onOpenInviteRoom}
-            className="min-h-[42px] px-3.5 rounded-xl border border-[#E1E6F0] dark:border-[#2C2C36] bg-white dark:bg-[#17171C] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 hover:border-[#D94A56]"
+            className="min-h-[40px] px-3 sm:px-3.5 rounded-xl border border-[#E1E6F0] dark:border-[#2C2C36] bg-white dark:bg-[#17171C] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 hover:border-[#D94A56]"
           >
             <Link2 className="w-4 h-4" />
             Invite Room
@@ -205,7 +205,7 @@ export const SoulsRosterView: React.FC<SoulsRosterViewProps> = ({
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
-            className="min-h-[42px] px-3.5 rounded-xl border border-[#E1E6F0] dark:border-[#2C2C36] bg-white dark:bg-[#17171C] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 hover:border-[#D94A56]"
+            className="min-h-[40px] px-3 sm:px-3.5 rounded-xl border border-[#E1E6F0] dark:border-[#2C2C36] bg-white dark:bg-[#17171C] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 hover:border-[#D94A56]"
           >
             <Upload className="w-4 h-4" />
             Import V2 Card
@@ -221,18 +221,18 @@ export const SoulsRosterView: React.FC<SoulsRosterViewProps> = ({
       </div>
 
       {(importError || voiceError) && (
-        <div className="max-w-4xl mx-auto rounded-2xl border border-red-200 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 px-4 py-3 text-xs text-red-700 dark:text-red-400">
+        <div className="max-w-4xl mx-auto rounded-2xl border border-red-200 dark:border-red-500/30 bg-red-50 dark:bg-red-500/10 px-3.5 py-2.5 text-xs text-red-700 dark:text-red-400">
           {importError || voiceError}
         </div>
       )}
 
       {souls.length === 0 ? (
-        <div className="max-w-2xl mx-auto rounded-3xl border border-dashed border-[#E1E6F0] dark:border-[#2F2F3B] bg-white dark:bg-[#16161B] px-6 py-12 text-center space-y-4">
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#D94A56]/15 text-[#D94A56]">
-            <Sparkles className="h-6 w-6" />
+        <div className="max-w-2xl mx-auto rounded-2xl sm:rounded-3xl border border-dashed border-[#E1E6F0] dark:border-[#2F2F3B] bg-white dark:bg-[#16161B] px-4 sm:px-6 py-8 sm:py-12 text-center space-y-3 sm:space-y-4">
+          <div className="mx-auto flex h-11 w-11 sm:h-12 sm:w-12 items-center justify-center rounded-2xl bg-[#D94A56]/15 text-[#D94A56]">
+            <Sparkles className="h-5 w-5 sm:h-6 sm:w-6" />
           </div>
           <div className="space-y-1.5">
-            <h3 className="font-display text-xl font-semibold">Create your first Soul</h3>
+            <h3 className="font-display text-lg sm:text-xl font-semibold">Create your first Soul</h3>
             <p className="text-xs leading-relaxed text-[#5F677A] dark:text-[#9898A6] max-w-md mx-auto">
               Soul Engine starts clean with zero pre-made bots. Craft a companion in Manual Studio, generate from a prompt, or import an existing V2 character card.
             </p>
@@ -266,18 +266,18 @@ export const SoulsRosterView: React.FC<SoulsRosterViewProps> = ({
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Search Souls by name, role, or trait..."
               aria-label="Search Souls"
-              className="w-full min-h-[44px] rounded-2xl border border-[#E1E6F0] dark:border-[#2C2C36] bg-white dark:bg-[#17171C] pl-10 pr-4 text-sm"
+              className="w-full min-h-[42px] sm:min-h-[44px] rounded-2xl border border-[#E1E6F0] dark:border-[#2C2C36] bg-white dark:bg-[#17171C] pl-10 pr-4 text-xs sm:text-sm"
             />
           </div>
 
-          <div className="max-w-4xl mx-auto grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="max-w-4xl mx-auto grid grid-cols-1 md:grid-cols-2 gap-2.5 sm:gap-4">
             {filteredSouls.map((soul) => {
               const memCount = memories.filter((m) => m.soulId === soul.id).length;
               const voiceState = voiceStatusById[soul.id];
               return (
                 <article
                   key={soul.id}
-                  className="rounded-2xl border border-[#E1E6F0] dark:border-[#2C2C36] bg-white dark:bg-[#17171C] p-4 flex flex-col justify-between gap-4"
+                  className="rounded-2xl border border-[#E1E6F0] dark:border-[#2C2C36] bg-white dark:bg-[#17171C] p-3 sm:p-4 flex flex-col justify-between gap-3 sm:gap-4"
                 >
                   <div className="flex items-start gap-3.5">
                     <SoulAvatar

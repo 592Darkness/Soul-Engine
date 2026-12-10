@@ -1,18 +1,14 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AudioLines,
   Brain,
-  Command,
   Download,
   Link2,
   MessageCircle,
   PanelLeftClose,
   PanelLeftOpen,
-  Plus,
   Settings,
   ShieldCheck,
   Sparkles,
-  UserCheck,
   Users,
   WifiOff,
 } from 'lucide-react';
@@ -59,9 +55,6 @@ import {
 } from './components/ConfirmCalendarModal';
 
 // Code-split heavy studio, guided creator, inspector drawer, voice call, and import/export views
-const PortraitStudio = lazy(() =>
-  import('./components/PortraitStudioModal').then((m) => ({ default: m.AvatarStudioModal }))
-);
 const GuidedSoulCreator = lazy(() =>
   import('./components/SoulEditorModal').then((m) => ({ default: m.SoulEditorModal }))
 );
@@ -83,9 +76,6 @@ const SoulStudioView = lazy(() =>
 const EngineSettingsView = lazy(() =>
   import('./components/EngineSettingsView').then((m) => ({ default: m.EngineSettingsView }))
 );
-const StudioSettingsView = lazy(() =>
-  import('./components/StudioSettingsView').then((m) => ({ default: m.StudioSettingsView }))
-);
 const GroupCreateModal = lazy(() =>
   import('./components/GroupCreateModal').then((m) => ({ default: m.GroupCreateModal }))
 );
@@ -106,11 +96,6 @@ const ConnectedAccountsModal = lazy(() =>
 const InspectRawContextModal = lazy(() =>
   import('./components/InspectRawContextModal').then((m) => ({
     default: m.InspectRawContextModal,
-  }))
-);
-const ShortcutsCheatSheetModal = lazy(() =>
-  import('./components/StudioUtilityModals').then((m) => ({
-    default: m.ShortcutsCheatSheetModal,
   }))
 );
 const SystemSettingsModal = lazy(() =>
@@ -183,8 +168,6 @@ export default function App() {
     addPersona,
     updatePersona,
     deletePersona,
-    addShortcut,
-    deleteShortcut,
     updateSettings,
     updateIcsConfig,
     updateGitHubConfig,
@@ -221,9 +204,7 @@ export default function App() {
     code: '',
   });
   const [voiceLabOpen, setVoiceLabOpen] = useState(false);
-  const [avatarStudioOpen, setAvatarStudioOpen] = useState(false);
   const [callOpen, setCallOpen] = useState(false);
-  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [systemSettingsOpen, setSystemSettingsOpen] = useState(false);
   const [isConsolidating, setIsConsolidating] = useState(false);
   const [isGeneratingDiary, setIsGeneratingDiary] = useState(false);
@@ -738,7 +719,7 @@ export default function App() {
               onClick={() => {
                 setWorkspaceTab(workspaceTab === 'studio' ? 'chat' : 'studio');
               }}
-              title="Soul Studio (Soul Editor, Living Portraits & Voice Lab)"
+              title="Soul Studio (Soul Editor & Voice Lab)"
               aria-label="Soul Studio"
               className={`h-10 rounded-xl flex items-center transition-colors ${
                 railExpanded ? 'w-full px-3 gap-3 justify-start text-[13px] font-medium' : 'w-10 justify-center'
@@ -834,7 +815,6 @@ export default function App() {
               journals={state.journals}
               calendarEvents={state.calendarEvents}
               persona={activePersona}
-              shortcuts={state.shortcuts}
               settings={state.settings}
               personalContext={state.personalContext}
               onAppendMessage={appendMessage}
@@ -988,7 +968,6 @@ export default function App() {
               <EngineSettingsView
                 personas={state.personas}
                 activePersona={activePersona}
-                shortcuts={state.shortcuts}
                 settings={state.settings}
                 activeSoul={activeSoul}
                 cloudSync={cloudSync}
@@ -999,8 +978,6 @@ export default function App() {
                 onAddPersona={addPersona}
                 onUpdatePersona={updatePersona}
                 onDeletePersona={deletePersona}
-                onAddShortcut={addShortcut}
-                onDeleteShortcut={deleteShortcut}
                 onUpdateSettings={updateSettings}
                 onOpenSoulFromNotification={openSoulFromNotification}
                 onOpenConnectedAccounts={() => openEngineSettings('connected_accounts')}
@@ -1041,7 +1018,6 @@ export default function App() {
                 onUpdateSoulPermissions={updateSoulPermissions}
                 onInspectRawContext={(soul) => setInspectContextSoul(soul)}
                 onSelectPersona={selectPersona}
-                onOpenAvatarStudio={() => openSoulStudio('portrait')}
                 onOpenCall={handleOpenVoiceCall}
                 onOpenSoulEditor={(soul) => {
                   if (soul) selectSoul(soul.id);
@@ -1123,10 +1099,6 @@ export default function App() {
                 onUpdateSoulPermissions={updateSoulPermissions}
                 onInspectRawContext={(soul) => setInspectContextSoul(soul)}
                 onSelectPersona={selectPersona}
-                onOpenAvatarStudio={() => {
-                  setMobileInspectorOpen(false);
-                  openSoulStudio('portrait');
-                }}
                 onOpenCall={handleOpenVoiceCall}
                 onOpenSoulEditor={(soul) => {
                   setMobileInspectorOpen(false);
@@ -1229,29 +1201,6 @@ export default function App() {
             activeSoul={activeSoul}
             onUpdateSoulPatch={updateSoulPatch}
             onClose={() => setVoiceLabOpen(false)}
-          />
-        </Suspense>
-      )}
-
-      {avatarStudioOpen && (
-        <Suspense fallback={<DarkSuspenseFallback variant="modal" label="Opening Portrait Studio…" />}>
-          <PortraitStudio
-            open={avatarStudioOpen}
-            soul={activeSoul}
-            onUpdateSoulPatch={updateSoulPatch}
-            onClose={() => setAvatarStudioOpen(false)}
-          />
-        </Suspense>
-      )}
-
-      {shortcutsOpen && (
-        <Suspense fallback={<DarkSuspenseFallback variant="modal" label="Loading Shortcuts…" />}>
-          <ShortcutsCheatSheetModal
-            open={shortcutsOpen}
-            shortcuts={state.shortcuts}
-            onAddShortcut={addShortcut}
-            onDeleteShortcut={deleteShortcut}
-            onClose={() => setShortcutsOpen(false)}
           />
         </Suspense>
       )}

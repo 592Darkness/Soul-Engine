@@ -20,20 +20,7 @@ export const INITIAL_SOUL_ENGINE_STATE: SoulEngineState = {
     },
   ],
   activePersonaId: 'persona-default',
-  shortcuts: [
-    {
-      id: 'sc-checkin',
-      label: 'Quick Check-In',
-      command: '/checkin',
-      prompt: 'Give me a genuine 2-line check-in on how your day is going right now.',
-    },
-    {
-      id: 'sc-summarize',
-      label: 'Recap Us',
-      command: '/recap',
-      prompt: 'Briefly recap the main things we talked about recently in plain texting style.',
-    },
-  ],
+  shortcuts: [],
   settings: {
     model: 'gemini-3.1-flash-lite',
     ttsModel: 'gemini-2.5-flash-preview-tts',

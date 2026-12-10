@@ -108,7 +108,7 @@ class VoiceNoteAudioController {
 
   /**
    * Real-time speaking RMS amplitude [0..1] read from the shared AnalyserNode
-   * so the 2.5D Living Portrait Stage animates lips & jaw while a voice note plays.
+   * so the Living Portrait Stage animates lips & jaw while a voice note plays.
    */
   public getSpeakingLevel(): number {
     if (this.status !== 'playing' || !this.analyser || !this.timeDomainBuf) {

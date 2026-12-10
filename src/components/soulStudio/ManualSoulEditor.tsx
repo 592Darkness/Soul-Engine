@@ -86,6 +86,7 @@ interface ManualSoulEditorProps {
   isEditingExisting: boolean;
   existingSoul?: Soul | null;
   sourceBanner?: string | null;
+  embedded?: boolean;
   journals: JournalEntry[];
   memories: MemoryItem[];
   onSave: (soul: SoulDraft) => void;
@@ -103,7 +104,7 @@ const SECTIONS: Array<{
   { id: 'identity', number: '01', label: 'Identity, Roots & Worldview', Icon: User },
   { id: 'psychology', number: '02', label: 'Psychology, Vices & Boundaries', Icon: Brain },
   { id: 'voice', number: '03', label: 'Voice, Cadence & System Prompt', Icon: MessageSquareText },
-  { id: 'visuals', number: '04', label: 'Visuals, Anchors & Scene Studio', Icon: Eye },
+  { id: 'visuals', number: '04', label: 'Visuals & 4-Angle Anchors', Icon: Eye },
   { id: 'autonomy', number: '05', label: 'Autonomy, Mind Map & Access', Icon: Network },
 ];
 
@@ -175,6 +176,7 @@ export const ManualSoulEditor: React.FC<ManualSoulEditorProps> = ({
   isEditingExisting,
   existingSoul,
   sourceBanner,
+  embedded = false,
   journals,
   memories,
   onSave,
@@ -506,14 +508,22 @@ export const ManualSoulEditor: React.FC<ManualSoulEditorProps> = ({
   const activeBanner = localBanner || sourceBanner;
 
   return (
-    <form onSubmit={handleSubmit} className="flex-1 flex flex-col min-h-0 bg-[#F7F9FC] dark:bg-[#09090B]">
+    <form
+      id={embedded ? 'manual-soul-editor-form' : undefined}
+      onSubmit={handleSubmit}
+      className="flex-1 flex flex-col min-h-0 bg-[#F7F9FC] dark:bg-[#09090B]"
+    >
       {/* Studio Top Bar */}
-      <div className="px-4 sm:px-6 py-3 border-b border-[#E1E6F0] bg-white dark:border-[#27272F] dark:bg-[#111114] flex flex-wrap items-center justify-between gap-3 shrink-0">
-        <div className="flex items-center gap-3 min-w-0">
+      <div
+        className={`px-3 sm:px-6 py-2.5 sm:py-3 border-b border-[#E1E6F0] bg-white dark:border-[#27272F] dark:bg-[#111114] flex flex-wrap items-center justify-between gap-2 sm:gap-3 shrink-0 ${
+          embedded ? 'rounded-t-2xl sm:rounded-none' : ''
+        }`}
+      >
+        <div className={`items-center gap-3 min-w-0 ${embedded ? 'hidden sm:flex' : 'flex'}`}>
           <SoulAvatar name={form.name || 'New Soul'} src={form.avatarUrl} size="sm" />
           <div className="min-w-0">
             <div className="flex items-center gap-2 min-w-0">
-              <h2 className="font-display text-base sm:text-lg font-semibold text-[#111318] dark:text-white truncate">
+              <h2 className="font-display text-sm sm:text-lg font-semibold text-[#111318] dark:text-white truncate">
                 {isEditingExisting
                   ? `Manual Studio · ${existingSoul?.name || form.name}`
                   : form.name.trim()
@@ -526,12 +536,12 @@ export const ManualSoulEditor: React.FC<ManualSoulEditorProps> = ({
               />
             </div>
             <p className="text-[11px] text-[#5F677A] dark:text-[#71717A] truncate">
-              Identity · Psychology &amp; Vices · Text Cadence · Visual Anchors &amp; Scene Studio · Mind Map &amp; Access
+              Identity · Psychology &amp; Vices · Text Cadence · Visuals &amp; 4-Angle Anchors · Mind Map &amp; Access
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+        <div className={`flex items-center gap-2 shrink-0 flex-wrap ${embedded ? 'w-full sm:w-auto justify-between sm:justify-end' : ''}`}>
           <input
             ref={cardImportRef}
             type="file"
@@ -542,7 +552,7 @@ export const ManualSoulEditor: React.FC<ManualSoulEditorProps> = ({
           <button
             type="button"
             onClick={() => cardImportRef.current?.click()}
-            className="min-h-[38px] px-3 rounded-lg border border-[#D9E0EC] bg-[#F4F6FB] hover:border-[#D94A56] text-xs font-medium text-[#3B4252] hover:text-[#111318] dark:border-[#27272F] dark:bg-[#18181B] dark:text-[#D4D4D8] dark:hover:text-white flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            className="min-h-[36px] sm:min-h-[38px] px-2.5 sm:px-3 rounded-lg border border-[#D9E0EC] bg-[#F4F6FB] hover:border-[#D94A56] text-xs font-medium text-[#3B4252] hover:text-[#111318] dark:border-[#27272F] dark:bg-[#18181B] dark:text-[#D4D4D8] dark:hover:text-white flex items-center gap-1.5 whitespace-nowrap shrink-0"
           >
             <Upload className="w-3.5 h-3.5 text-[#D94A56]" />
             <span>Import Card</span>
@@ -554,7 +564,7 @@ export const ManualSoulEditor: React.FC<ManualSoulEditorProps> = ({
               setForgeError(null);
               setForgeOpen(true);
             }}
-            className="min-h-[38px] px-3 rounded-lg border border-[#D94A56]/35 bg-[#D94A56]/10 hover:bg-[#D94A56]/15 text-xs font-semibold text-[#C33B47] dark:border-[#D94A56]/50 dark:bg-[#D94A56]/12 dark:hover:bg-[#D94A56]/20 dark:text-[#F9C6CB] flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            className="min-h-[36px] sm:min-h-[38px] px-2.5 sm:px-3 rounded-lg border border-[#D94A56]/35 bg-[#D94A56]/10 hover:bg-[#D94A56]/15 text-xs font-semibold text-[#C33B47] dark:border-[#D94A56]/50 dark:bg-[#D94A56]/12 dark:hover:bg-[#D94A56]/20 dark:text-[#F9C6CB] flex items-center gap-1.5 whitespace-nowrap shrink-0"
           >
             <Flame className="w-3.5 h-3.5 text-[#D94A56]" />
             <span>Generate from Prompt</span>
@@ -562,54 +572,75 @@ export const ManualSoulEditor: React.FC<ManualSoulEditorProps> = ({
           <button
             type="button"
             onClick={onCancel}
-            className="hidden sm:inline-flex min-h-[38px] px-3 rounded-lg border border-[#D9E0EC] text-xs font-medium text-[#5F677A] hover:text-[#111318] hover:border-[#C5CFDF] dark:border-[#27272F] dark:text-[#A1A1AA] dark:hover:text-white whitespace-nowrap shrink-0"
+            className="hidden sm:inline-flex items-center justify-center min-h-[38px] px-3 rounded-lg border border-[#D9E0EC] text-xs font-medium text-[#5F677A] hover:text-[#111318] hover:border-[#C5CFDF] dark:border-[#27272F] dark:text-[#A1A1AA] dark:hover:text-white whitespace-nowrap shrink-0"
           >
             Cancel
           </button>
           <button
             type="submit"
-            className="hidden sm:inline-flex min-h-[38px] px-4 rounded-lg bg-[#D94A56] hover:bg-[#C33B47] dark:hover:bg-[#e15b67] text-xs font-semibold text-white whitespace-nowrap shrink-0 shadow-sm"
+            className="hidden sm:inline-flex items-center justify-center min-h-[38px] px-4 rounded-lg bg-[#D94A56] hover:bg-[#C33B47] dark:hover:bg-[#e15b67] text-xs font-semibold text-white whitespace-nowrap shrink-0 shadow-sm"
           >
             {isEditingExisting ? 'Save Changes' : 'Save Soul'}
           </button>
         </div>
       </div>
 
-      {/* Sticky Bottom Action Bar on Mobile */}
-      <div className="sm:hidden shrink-0 flex items-center gap-2.5 p-3 border-t border-[#E1E6F0] bg-white dark:border-[#27272F] dark:bg-[#111114] pb-[calc(0.75rem+env(safe-area-inset-bottom))]">
-        <button
-          type="button"
-          onClick={onCancel}
-          className="flex-1 min-h-[44px] rounded-xl border border-[#D9E0EC] bg-[#F4F6FB] text-xs font-medium text-[#5F677A] hover:text-[#111318] dark:border-[#27272F] dark:bg-[#18181B] dark:text-[#A1A1AA] dark:hover:text-white flex items-center justify-center"
-        >
-          Cancel
-        </button>
-        <button
-          type="submit"
-          className="flex-1 min-h-[44px] rounded-xl bg-[#D94A56] text-xs font-semibold text-white flex items-center justify-center shadow-md"
-        >
-          {isEditingExisting ? 'Save Changes' : 'Save Soul'}
-        </button>
-      </div>
+      {/* Sticky Bottom Action Bar on Mobile (omitted when embedded inside SoulStudioView compact header) */}
+      {!embedded && (
+        <div className="sm:hidden shrink-0 flex items-center gap-2.5 p-2.5 border-t border-[#E1E6F0] bg-white dark:border-[#27272F] dark:bg-[#111114] pb-[calc(0.65rem+env(safe-area-inset-bottom))]">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="flex-1 min-h-[42px] rounded-xl border border-[#D9E0EC] bg-[#F4F6FB] text-xs font-medium text-[#5F677A] hover:text-[#111318] dark:border-[#27272F] dark:bg-[#18181B] dark:text-[#A1A1AA] dark:hover:text-white flex items-center justify-center"
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="flex-1 min-h-[42px] rounded-xl bg-[#D94A56] text-xs font-semibold text-white flex items-center justify-center shadow-md"
+          >
+            {isEditingExisting ? 'Save Changes' : 'Save Soul'}
+          </button>
+        </div>
+      )}
 
       {activeBanner && (
-        <div className="px-4 sm:px-6 py-2 bg-[#D94A56]/10 border-b border-[#D94A56]/25 flex items-center justify-between gap-2 text-xs text-[#C33B47] dark:text-[#F9C6CB] shrink-0">
+        <div className="px-3 sm:px-6 py-2 bg-[#D94A56]/10 border-b border-[#D94A56]/25 flex items-center justify-between gap-2 text-xs text-[#C33B47] dark:text-[#F9C6CB] shrink-0">
           <div className="flex items-center gap-2 min-w-0">
             <Sparkles className="w-3.5 h-3.5 text-[#D94A56] shrink-0" />
             <span className="truncate">{activeBanner}</span>
           </div>
-          <span className="text-[11px] font-mono tabular-nums text-[#C33B47] dark:text-[#F4A3AA] whitespace-nowrap shrink-0">
+          <span className="text-[11px] font-mono tabular-nums text-[#C33B47] dark:text-[#F4A3AA] whitespace-nowrap shrink-0 hidden sm:inline">
             Review &amp; customize freely
           </span>
         </div>
       )}
 
-      {/* Main Split: Left Section Rail + Right Scrollable Form */}
+      {/* Main Split: Left Section Rail (Desktop) + Mobile Section Dropdown + Scrollable Form */}
       <div className="flex-1 flex flex-col md:flex-row min-h-0">
-        {/* Section Rail */}
+        {/* Compact Mobile Section Dropdown */}
+        <div className="md:hidden shrink-0 border-b border-[#E1E6F0] bg-[#F1F4FA] dark:border-[#27272F] dark:bg-[#111114] px-3 py-2">
+          <label htmlFor="manual-studio-section-select" className="sr-only">
+            Studio Section
+          </label>
+          <select
+            id="manual-studio-section-select"
+            value={activeSection}
+            onChange={(e) => setActiveSection(e.target.value as ManualSectionId)}
+            className="w-full min-h-[38px] rounded-xl border border-[#D9E0EC] bg-white px-3 text-xs font-semibold text-[#111318] dark:border-[#27272F] dark:bg-[#09090B] dark:text-[#F4F4F5]"
+          >
+            {SECTIONS.map((sec) => (
+              <option key={sec.id} value={sec.id}>
+                {sec.number} · {sec.label}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* Desktop Section Rail */}
         <nav
           aria-label="Manual Studio sections"
-          className="md:w-64 shrink-0 border-b md:border-b-0 md:border-r border-[#E1E6F0] bg-[#F1F4FA] dark:border-[#27272F] dark:bg-[#111114] p-2.5 sm:p-3 flex md:flex-col gap-1.5 overflow-x-auto md:overflow-y-auto"
+          className="hidden md:flex md:w-64 shrink-0 md:border-r border-[#E1E6F0] bg-[#F1F4FA] dark:border-[#27272F] dark:bg-[#111114] p-3 flex-col gap-1.5 overflow-y-auto"
         >
           {SECTIONS.map((sec) => {
             const active = activeSection === sec.id;
@@ -619,7 +650,7 @@ export const ManualSoulEditor: React.FC<ManualSoulEditorProps> = ({
                 key={sec.id}
                 type="button"
                 onClick={() => setActiveSection(sec.id)}
-                className={`px-3 py-2.5 rounded-xl border text-left flex items-center gap-2.5 transition-colors whitespace-nowrap md:whitespace-normal shrink-0 ${
+                className={`px-3 py-2.5 rounded-xl border text-left flex items-center gap-2.5 transition-colors whitespace-normal shrink-0 ${
                   active
                     ? 'border-[#D94A56]/50 bg-[#D94A56]/10 text-[#111318] dark:border-[#D94A56]/60 dark:bg-[#D94A56]/12 dark:text-white'
                     : 'border-transparent bg-transparent hover:bg-white text-[#5F677A] hover:text-[#111318] dark:hover:bg-[#18181B] dark:text-[#A1A1AA] dark:hover:text-[#F4F4F5]'
@@ -640,7 +671,7 @@ export const ManualSoulEditor: React.FC<ManualSoulEditorProps> = ({
         </nav>
 
         {/* Scrollable Content */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-5 bg-[#F7F9FC] dark:bg-[#09090B]">
+        <div className="flex-1 overflow-y-auto p-3 sm:p-6 space-y-3.5 sm:space-y-5 bg-[#F7F9FC] dark:bg-[#09090B]">
           {errorMsg && (
             <div
               role="alert"
@@ -1600,24 +1631,24 @@ export const ManualSoulEditor: React.FC<ManualSoulEditorProps> = ({
             </div>
           )}
 
-          {/* SECTION 4: Visuals, 4-Angle Anchors & Scene Studio */}
+          {/* SECTION 4: Visuals & 4-Angle Anchors */}
           {activeSection === 'visuals' && (
-            <div className="space-y-5 max-w-5xl">
-              <div className="flex items-center justify-between gap-3">
+            <div className="space-y-3.5 sm:space-y-5 max-w-5xl">
+              <div className="flex items-center justify-between gap-2.5">
                 <span className="text-xs font-medium text-[#5F677A] dark:text-[#A1A1AA]">
-                  Section 04 · Visuals, 4-Angle Anchors &amp; Scene Studio
+                  Section 04 · Visuals &amp; 4-Angle Anchors
                 </span>
                 <button
                   type="button"
                   onClick={handleRandomizeVisuals}
-                  className="px-3 py-1.5 rounded-lg border border-[#D9E0EC] bg-white hover:border-[#D94A56] text-xs font-medium text-[#111318] shadow-xs dark:border-[#27272F] dark:bg-[#18181B] dark:text-[#E4E4EC] dark:shadow-none flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                  className="px-2.5 sm:px-3 py-1.5 rounded-lg border border-[#D9E0EC] bg-white hover:border-[#D94A56] text-xs font-medium text-[#111318] shadow-xs dark:border-[#27272F] dark:bg-[#18181B] dark:text-[#E4E4EC] dark:shadow-none flex items-center gap-1.5 whitespace-nowrap shrink-0"
                 >
                   <Shuffle className="w-3.5 h-3.5 text-[#D94A56]" />
                   <span>Randomize Appearance</span>
                 </button>
               </div>
 
-              <div className="rounded-2xl border border-[#E1E6F0] bg-white shadow-xs dark:border-[#27272F] dark:bg-[#18181B] dark:shadow-none p-4 sm:p-5">
+              <div className="rounded-2xl border border-[#E1E6F0] bg-white shadow-xs dark:border-[#27272F] dark:bg-[#18181B] dark:shadow-none p-3 sm:p-5">
                 <PortraitStudioPanel
                   soul={buildExportableSoul()}
                   requestSoulId={existingSoul?.id || ''}

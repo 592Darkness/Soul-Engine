@@ -841,7 +841,10 @@ export function validateChatRequestPayload(body: unknown): ChatRequestValidation
     const isFinalRawTurn = turnIdx === rawTurns.length - 1;
 
     if (typeof turn === 'string') {
-      const cleanText = turn.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim();
+      const cleanText = turn
+        .replace(/\[VOICE_NOTE[^\]]*\]/gi, '')
+        .replace(/\[?\[SEND_PHOTO(?:\s*:[^\]]*)?\]?\]/gi, '')
+        .trim();
       if (cleanText.length > 0) {
         preMergedTurns.push({ role: 'user', parts: [{ text: cleanText }] });
       } else if (isFinalRawTurn) {
@@ -931,7 +934,10 @@ export function validateChatRequestPayload(body: unknown): ChatRequestValidation
       }
 
       if (typeof part === 'string') {
-        const cleanText = part.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim();
+        const cleanText = part
+          .replace(/\[VOICE_NOTE[^\]]*\]/gi, '')
+          .replace(/\[?\[SEND_PHOTO(?:\s*:[^\]]*)?\]?\]/gi, '')
+          .trim();
         if (cleanText.length > 0) {
           validParts.push({ text: cleanText });
         }
@@ -972,7 +978,10 @@ export function validateChatRequestPayload(body: unknown): ChatRequestValidation
             debugShape,
           };
         }
-        const cleanText = partRec.text.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim();
+        const cleanText = partRec.text
+          .replace(/\[VOICE_NOTE[^\]]*\]/gi, '')
+          .replace(/\[?\[SEND_PHOTO(?:\s*:[^\]]*)?\]?\]/gi, '')
+          .trim();
         if (cleanText.length > 0) {
           validParts.push({ text: cleanText });
         }
@@ -1100,7 +1109,10 @@ export function validateChatRequestPayload(body: unknown): ChatRequestValidation
   if (mergedTurns[mergedTurns.length - 1].role !== 'user') {
     const fallbackUserMsg =
       typeof record.userMessage === 'string'
-        ? record.userMessage.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim()
+        ? record.userMessage
+            .replace(/\[VOICE_NOTE[^\]]*\]/gi, '')
+            .replace(/\[?\[SEND_PHOTO(?:\s*:[^\]]*)?\]?\]/gi, '')
+            .trim()
         : '';
     if (fallbackUserMsg) {
       mergedTurns.push({ role: 'user', parts: [{ text: fallbackUserMsg }] });

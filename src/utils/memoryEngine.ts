@@ -37,6 +37,11 @@ import {
   UNTRUSTED_DATA_SYSTEM_RULE,
   wrapUntrustedExternalData,
 } from './promptSanitizer.ts';
+import {
+  buildChatPhotoPromptDirective,
+  stripChatPhotoTags,
+} from './chatPhotoSynthesis.ts';
+import { isVisualAnchorComplete } from './visualAnchor.ts';
 
 export {
   LOREBOOK_STOPWORDS,
@@ -1056,6 +1061,15 @@ export function buildSoulSystemInstruction(params: {
     lines.push(`\n${voiceNoteDirective}`);
   }
 
+  if (!groupContext) {
+    lines.push(
+      `\n${buildChatPhotoPromptDirective({
+        soulName: soul.name,
+        anchorsLocked: isVisualAnchorComplete(soul.avatarConfig),
+      })}`
+    );
+  }
+
   return lines.join('\n').replace(/\{\{user\}\}/gi, userName).replace(/\{\{char\}\}/gi, soul.name);
 }
 
@@ -1113,7 +1127,7 @@ export function normalizeConversationContents(
     for (const rawPart of rawParts) {
       if (rawPart === null || rawPart === undefined) continue;
       if (typeof rawPart === 'string') {
-        const cleanText = rawPart.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim();
+        const cleanText = stripChatPhotoTags(rawPart.replace(/\[VOICE_NOTE[^\]]*\]/gi, '')).trim();
         if (cleanText) validParts.push({ text: cleanText });
         continue;
       }
@@ -1129,7 +1143,7 @@ export function normalizeConversationContents(
       }
       const cleanText =
         typeof p.text === 'string'
-          ? p.text.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim()
+          ? stripChatPhotoTags(p.text.replace(/\[VOICE_NOTE[^\]]*\]/gi, '')).trim()
           : '';
       if (cleanText) {
         validParts.push({ text: cleanText });
@@ -1206,7 +1220,7 @@ export function buildGeminiContents(
   for (const msg of sliced) {
     if (msg.isOOC) continue;
     let text = getActiveMessageText(msg).trim();
-    text = text.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim();
+    text = stripChatPhotoTags(text.replace(/\[VOICE_NOTE[^\]]*\]/gi, '')).trim();
 
     const hasInlineImg = Boolean(msg.imageUrl && msg.imageUrl.startsWith('data:'));
     if (!text && !hasInlineImg) continue;

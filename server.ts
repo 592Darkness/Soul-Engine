@@ -2882,9 +2882,14 @@ app.post('/api/ai/image', aiRateLimit, async (req, res) => {
     };
 
     const rawMode = typeof body.mode === 'string' ? body.mode.trim() : 'scene';
-    if (rawMode !== 'scene' && rawMode !== 'profile_and_anchors' && rawMode !== 'complete_anchors') {
+    if (
+      rawMode !== 'scene' &&
+      rawMode !== 'chat_photo' &&
+      rawMode !== 'profile_and_anchors' &&
+      rawMode !== 'complete_anchors'
+    ) {
       res.status(400).json({
-        error: 'Invalid image generation mode. Expected scene, profile_and_anchors, or complete_anchors.',
+        error: 'Invalid image generation mode. Expected scene, chat_photo, profile_and_anchors, or complete_anchors.',
       });
       return;
     }
@@ -3350,6 +3355,7 @@ app.post('/api/ai/image', aiRateLimit, async (req, res) => {
     });
 
     res.json({
+      mode: rawMode,
       imageBase64: generated.imageBase64,
       mimeType: generated.mimeType,
       modelUsed: generated.modelUsed,

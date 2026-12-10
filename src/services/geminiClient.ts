@@ -166,7 +166,10 @@ export function serializeChatContentsForApi(
     for (const turn of rawContents) {
       if (!turn) continue;
       if (typeof turn === 'string') {
-        const cleanText = String(turn).replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim();
+        const cleanText = String(turn)
+          .replace(/\[VOICE_NOTE[^\]]*\]/gi, '')
+          .replace(/\[?\[SEND_PHOTO(?:\s*:[^\]]*)?\]?\]/gi, '')
+          .trim();
         if (cleanText) {
           const last = cleaned[cleaned.length - 1];
           if (last && last.role === 'user') {
@@ -210,7 +213,10 @@ export function serializeChatContentsForApi(
       for (const rawPart of rawParts) {
         if (rawPart === null || rawPart === undefined) continue;
         if (typeof rawPart === 'string') {
-          const cleanText = rawPart.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim();
+          const cleanText = rawPart
+            .replace(/\[VOICE_NOTE[^\]]*\]/gi, '')
+            .replace(/\[?\[SEND_PHOTO(?:\s*:[^\]]*)?\]?\]/gi, '')
+            .trim();
           if (cleanText) {
             validParts.push({ text: cleanText });
           }
@@ -222,7 +228,10 @@ export function serializeChatContentsForApi(
           continue;
         }
         if (typeof p.text === 'string') {
-          const cleanText = p.text.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim();
+          const cleanText = p.text
+            .replace(/\[VOICE_NOTE[^\]]*\]/gi, '')
+            .replace(/\[?\[SEND_PHOTO(?:\s*:[^\]]*)?\]?\]/gi, '')
+            .trim();
           if (cleanText) {
             validParts.push({ text: cleanText });
           }
@@ -255,7 +264,10 @@ export function serializeChatContentsForApi(
 
   const cleanFallback =
     typeof fallbackUserMessage === 'string'
-      ? fallbackUserMessage.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim()
+      ? fallbackUserMessage
+          .replace(/\[VOICE_NOTE[^\]]*\]/gi, '')
+          .replace(/\[?\[SEND_PHOTO(?:\s*:[^\]]*)?\]?\]/gi, '')
+          .trim()
       : '';
 
   if (cleaned.length === 0 && cleanFallback) {
@@ -437,7 +449,10 @@ export async function streamSoulReply(params: {
         }
         if (payload.done) {
           if (typeof payload.text === 'string' && payload.text.trim()) {
-            fullText = stripVoiceNoteTags(payload.text);
+            fullText = stripVoiceNoteTags(payload.text).replace(
+              /\[?\[SEND_PHOTO(?:\s*:[^\]]*)?\]?\]/gi,
+              ''
+            ).trim();
           }
           if (payload.voiceNote) {
             serverVoiceNote = payload.voiceNote;
@@ -1004,6 +1019,7 @@ export async function completeSoulVisualAnchors(params: {
 
 export async function generateFreeAiPortrait(params: {
   prompt: string;
+  mode?: 'scene' | 'chat_photo';
   soulId?: string;
   soulName?: string;
   model?: string;
@@ -1032,7 +1048,7 @@ export async function generateFreeAiPortrait(params: {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          mode: 'scene',
+          mode: params.mode || 'chat_photo',
           prompt: cleanPrompt,
           ...(params.soulId ? { soulId: params.soulId } : {}),
           ...(params.soulName ? { soulName: params.soulName } : {}),

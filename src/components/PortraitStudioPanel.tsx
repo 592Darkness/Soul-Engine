@@ -3,11 +3,9 @@ import {
   ArrowLeftRight,
   Check,
   Copy,
-  Download,
   Grid2x2,
   ImagePlus,
   Loader2,
-  Lock,
   Palette,
   RefreshCw,
   RotateCcw,
@@ -16,7 +14,6 @@ import {
   Sparkles,
   Trash2,
   Upload,
-  Wand2,
   X,
 } from 'lucide-react';
 import type { AnchorAngle, Soul, SoulVisualAnchors } from '../types/soul';
@@ -27,7 +24,6 @@ import {
 import {
   analyzeSoulVisualAnchors,
   completeSoulVisualAnchors,
-  generateFreeAiPortrait,
   generateProfileAndAnchors,
 } from '../services/geminiClient';
 import {
@@ -56,13 +52,7 @@ import {
 } from '../utils/visualAnchor';
 import { HelpTip } from './HelpTip';
 
-export type PortraitTab = 'upload' | 'scene' | 'presets';
-
-const FREE_AI_MODELS = [
-  { id: '@cf/black-forest-labs/flux-2-klein-9b', label: 'FLUX.2 Klein 9B (Balanced + Anchor Ref)' },
-  { id: '@cf/black-forest-labs/flux-2-dev', label: 'FLUX.2 Dev (Max Realism + Anchor Ref)' },
-  { id: '@cf/black-forest-labs/flux-1-schnell', label: 'FLUX.1 Schnell (Ultra-Fast Text)' },
-] as const;
+export type PortraitTab = 'upload' | 'presets';
 
 const DEFAULT_FLUX_MODEL_ID = '@cf/black-forest-labs/flux-2-klein-9b';
 
@@ -94,47 +84,22 @@ export const PortraitStudioPanel: React.FC<{
 
   const [activeTab, setActiveTab] = useState<PortraitTab>(initialTab);
   const [uploading, setUploading] = useState(false);
-  const [generating, setGenerating] = useState(false);
-  const [savingGenerated, setSavingGenerated] = useState(false);
   const [anchorBusyLabel, setAnchorBusyLabel] = useState<string | null>(null);
   const [copiedTurnaround, setCopiedTurnaround] = useState(false);
-  const [useFrontImg2Img, setUseFrontImg2Img] = useState(() => Boolean(soul.avatarConfig?.anchorLocked));
   const [stagedSheet, setStagedSheet] = useState<StagedTurnaroundSheet | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
-  const [promptText, setPromptText] = useState(() => buildSmartPortraitPrompt(soul));
-  const [promptDirty, setPromptDirty] = useState(false);
-  const [selectedModel, setSelectedModel] = useState<string>(FREE_AI_MODELS[0].id);
-  const [generatedPreview, setGeneratedPreview] = useState<{
-    dataUrl: string;
-    modelUsed?: string;
-    seed?: number;
-  } | null>(null);
+  const selectedModel = DEFAULT_FLUX_MODEL_ID;
   const generateAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    if (soul.avatarConfig?.anchorLocked) {
-      setUseFrontImg2Img(true);
-    }
-  }, [soul.avatarConfig?.anchorLocked]);
-
-  useEffect(() => {
-    setPromptDirty(false);
-    setPromptText(buildSmartPortraitPrompt(soul));
-    setGeneratedPreview(null);
     setStagedSheet(null);
     setErrorMsg(null);
     setSuccessMsg(null);
     setAnchorBusyLabel(null);
     setCopiedTurnaround(false);
   }, [soul.id]);
-
-  useEffect(() => {
-    if (!promptDirty) {
-      setPromptText(buildSmartPortraitPrompt(soul));
-    }
-  }, [soul.appearance, soul.tagline, soul.traits, soul.category, soul.pronouns, promptDirty]);
 
   useEffect(() => {
     return () => {
@@ -164,7 +129,7 @@ export const PortraitStudioPanel: React.FC<{
         .filter(Boolean)
     : [];
 
-  const isBusy = uploading || generating || savingGenerated || Boolean(anchorBusyLabel);
+  const isBusy = uploading || Boolean(anchorBusyLabel);
 
   const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -184,8 +149,8 @@ export const PortraitStudioPanel: React.FC<{
       });
       setSuccessMsg(
         result.storage === 'supabase'
-          ? 'Profile portrait uploaded. Complete the 4 studio anchors below to unlock Scene generation.'
-          : 'Profile portrait saved locally. Complete the 4 studio anchors below to unlock Scene generation.'
+          ? 'Profile portrait uploaded. Complete the 4 studio anchors below to unlock contextual chat photos.'
+          : 'Profile portrait saved locally. Complete the 4 studio anchors below to unlock contextual chat photos.'
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not upload profile picture.');
@@ -290,9 +255,8 @@ export const PortraitStudioPanel: React.FC<{
         },
       });
 
-      setGeneratedPreview(null);
       setSuccessMsg(
-        `Profile photo + all 4 studio anchors locked with Seed #${generated.visualSeed}. Scene tab is unlocked.`
+        `Profile photo + all 4 studio anchors locked with Seed #${generated.visualSeed}. Contextual chat photos are unlocked.`
       );
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
@@ -855,103 +819,17 @@ export const PortraitStudioPanel: React.FC<{
     }
   };
 
-  const handleGenerateScene = async () => {
-    if (!anchorLocked) {
-      setErrorMsg('Complete all 4 torso-up visual anchors below before generating Soul scenes.');
-      return;
-    }
-    const clean = promptText.trim();
-    if (!clean) {
-      setErrorMsg('Enter a scene prompt before generating.');
-      return;
-    }
-    generateAbortRef.current?.abort();
-    const ac = new AbortController();
-    generateAbortRef.current = ac;
-
-    setErrorMsg(null);
-    setSuccessMsg(null);
-    setGenerating(true);
-    try {
-      const res = await generateFreeAiPortrait({
-        prompt: clean,
-        soulId: apiSoulId,
-        soulName: soul.name,
-        model: selectedModel,
-        steps: 4,
-        anchorConfig: {
-          anchors: soul.avatarConfig?.anchors,
-          visualAnchorSpec: soul.avatarConfig?.visualAnchorSpec,
-          visualSeed: soul.avatarConfig?.visualSeed,
-          anchorLocked: soul.avatarConfig?.anchorLocked,
-        },
-        useFrontAnchorImg2Img: useFrontImg2Img,
-        signal: ac.signal,
-      });
-      setGeneratedPreview({
-        dataUrl: res.dataUrl,
-        modelUsed: res.modelUsed,
-        seed: res.visualSeed,
-      });
-    } catch (err) {
-      if ((err as Error).name !== 'AbortError') {
-        setErrorMsg(err instanceof Error ? err.message : 'Scene generation failed.');
-      }
-    } finally {
-      setGenerating(false);
-    }
-  };
-
-  const handleDownloadGeneratedScene = () => {
-    if (!generatedPreview?.dataUrl) return;
-    const a = document.createElement('a');
-    a.href = generatedPreview.dataUrl;
-    const safeName = (soul.name || 'soul').toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    a.download = `${safeName}-scene.png`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-  };
-
-  const handleApplyGeneratedAsProfile = async () => {
-    if (!generatedPreview?.dataUrl) return;
-    setErrorMsg(null);
-    setSuccessMsg(null);
-    setSavingGenerated(true);
-    try {
-      const uploaded = await uploadPortraitDataUrl(generatedPreview.dataUrl, {
-        soulId: storageSoulKey,
-      });
-      onUpdateSoulPatch(soul.id, {
-        avatarUrl: uploaded.url,
-        avatarConfig: {
-          ...soul.avatarConfig,
-          portraitUrl: uploaded.url,
-        },
-      });
-      setSuccessMsg(
-        uploaded.storage === 'supabase'
-          ? 'Profile portrait updated in cloud storage (4 studio anchors preserved).'
-          : 'Profile portrait updated (4 studio anchors preserved).'
-      );
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not save generated profile photo.');
-    } finally {
-      setSavingGenerated(false);
-    }
-  };
-
   return (
-    <div className={compact || hideAppearanceCard ? 'space-y-4' : 'grid grid-cols-1 lg:grid-cols-2 gap-5'}>
-      {/* Profile Picture + Scene Tab Card */}
+    <div className={compact || hideAppearanceCard ? 'space-y-3 sm:space-y-4' : 'grid grid-cols-1 lg:grid-cols-2 gap-3.5 sm:gap-5'}>
+      {/* Profile Picture Card */}
       <div
-        className={`rounded-2xl border border-[#E1E6F0] bg-[#F4F6FB] dark:border-[#272730] dark:bg-[#16161B] p-4 sm:p-5 space-y-4 ${
+        className={`rounded-2xl border border-[#E1E6F0] bg-[#F4F6FB] dark:border-[#272730] dark:bg-[#16161B] p-3 sm:p-5 space-y-3 sm:space-y-4 ${
           hideAppearanceCard ? 'w-full' : ''
         }`}
       >
         <div className="flex items-center justify-between gap-2">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-[#5F677A] dark:text-[#9898A6]">
-            Profile Picture &amp; Scene Studio
+            Profile Picture &amp; Visual Style
           </h3>
           <span className="text-[11px] font-mono tabular-nums text-[#5F677A] dark:text-[#9898A6]">
             WebP (&lt;180 KB)
@@ -959,8 +837,8 @@ export const PortraitStudioPanel: React.FC<{
         </div>
 
         {/* Separate Active Profile Picture Preview */}
-        <div className="flex items-center gap-4">
-          <div className="h-20 w-20 sm:h-24 sm:w-24 rounded-2xl overflow-hidden border border-[#E1E6F0] bg-white dark:border-[#272730] dark:bg-[#1C1C22] shrink-0">
+        <div className="flex items-center gap-3 sm:gap-4">
+          <div className="h-16 w-16 sm:h-24 sm:w-24 rounded-2xl overflow-hidden border border-[#E1E6F0] bg-white dark:border-[#272730] dark:bg-[#1C1C22] shrink-0">
             {previewSrc ? (
               <img
                 src={previewSrc}
@@ -975,7 +853,7 @@ export const PortraitStudioPanel: React.FC<{
             )}
           </div>
 
-          <div className="flex-1 min-w-0 space-y-2">
+          <div className="flex-1 min-w-0 space-y-1.5 sm:space-y-2">
             <div className="text-sm font-semibold text-[#111318] dark:text-[#F2F2F5] truncate">
               {soul.name || 'New Soul'}
             </div>
@@ -997,11 +875,11 @@ export const PortraitStudioPanel: React.FC<{
           </div>
         </div>
 
-        {/* Studio Switcher Tabs: Upload / Scene / Presets */}
+        {/* Switcher Tabs: Upload / Presets */}
         <div
           role="tablist"
-          aria-label="Portrait studio sections"
-          className="grid grid-cols-3 gap-1.5 rounded-xl border border-[#E1E6F0] bg-white p-1 dark:border-[#272730] dark:bg-[#0E0E11]"
+          aria-label="Profile portrait options"
+          className="grid grid-cols-2 gap-1.5 rounded-xl border border-[#E1E6F0] bg-white p-1 dark:border-[#272730] dark:bg-[#0E0E11]"
         >
           <button
             type="button"
@@ -1016,21 +894,6 @@ export const PortraitStudioPanel: React.FC<{
           >
             <ImagePlus className="w-3.5 h-3.5 shrink-0" />
             <span>Upload</span>
-          </button>
-
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'scene'}
-            onClick={() => setActiveTab('scene')}
-            className={`px-2.5 py-2 rounded-lg text-[11px] font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-              activeTab === 'scene'
-                ? 'bg-[#D94A56] text-white'
-                : 'text-[#5F677A] hover:text-[#111318] dark:text-[#9898A6] dark:hover:text-[#F2F2F5]'
-            }`}
-          >
-            <Wand2 className="w-3.5 h-3.5 shrink-0" />
-            <span>Scene</span>
           </button>
 
           <button
@@ -1112,200 +975,74 @@ export const PortraitStudioPanel: React.FC<{
           </div>
         )}
 
-        {/* Tab 2: Dedicated Identity-Locked Scene Generator */}
-        {activeTab === 'scene' && (
-          <div className="space-y-3 pt-1">
-            <div className="flex items-center justify-between gap-2">
+        {/* Tab 2: Built-in Starter Presets */}
+        {activeTab === 'presets' && (
+          <div className="pt-1 space-y-2.5">
+            {/* Compact Mobile Dropdown */}
+            <div className="sm:hidden space-y-2">
               <label
-                htmlFor={`cf-scene-prompt-${soul.id}`}
-                className="text-[11px] font-semibold uppercase tracking-wider text-[#5F677A] dark:text-[#9898A6]"
+                htmlFor={`starter-preset-select-${soul.id}`}
+                className="block text-[11px] font-semibold text-[#5F677A] dark:text-[#9898A6]"
               >
-                Scene Prompt (Identity Auto-Locked)
+                Starter Preset
               </label>
-              <button
-                type="button"
-                onClick={() => {
-                  setPromptDirty(false);
-                  setPromptText(buildSmartPortraitPrompt(soul));
-                }}
-                className="text-[11px] font-medium text-[#D94A56] hover:underline flex items-center gap-1 whitespace-nowrap shrink-0"
-              >
-                <RefreshCw className="w-3 h-3" />
-                <span>Refresh from traits</span>
-              </button>
-            </div>
-
-            <textarea
-              id={`cf-scene-prompt-${soul.id}`}
-              rows={3}
-              value={promptText}
-              onChange={(e) => {
-                setPromptDirty(true);
-                setPromptText(e.target.value);
-              }}
-              placeholder="Describe the scene, candid framing, lighting, setting, and mood..."
-              className="w-full rounded-xl border border-[#D9E0EC] bg-white text-[#111318] placeholder:text-[#5F677A] dark:border-[#272730] dark:bg-[#0E0E11] p-3 text-xs leading-relaxed dark:text-[#F2F2F5] dark:placeholder:text-[#686878] focus:outline-none focus:border-[#D94A56]"
-            />
-
-            <div className="flex flex-wrap items-center gap-2">
               <select
-                aria-label="Scene image model"
-                value={selectedModel}
-                onChange={(e) => setSelectedModel(e.target.value)}
-                className="min-h-[38px] rounded-xl border border-[#D9E0EC] bg-white text-[#111318] dark:border-[#272730] dark:bg-[#0E0E11] dark:text-[#F2F2F5] px-2.5 text-xs font-medium focus:outline-none focus:border-[#D94A56]"
+                id={`starter-preset-select-${soul.id}`}
+                value={activeStarter.id}
+                onChange={(e) => handleSelectStarterPreset(e.target.value)}
+                className="w-full min-h-[40px] rounded-xl border border-[#D9E0EC] bg-white px-3 text-xs font-semibold text-[#111318] dark:border-[#272730] dark:bg-[#0E0E11] dark:text-[#F2F2F5]"
               >
-                {FREE_AI_MODELS.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label}
+                {STARTER_PORTRAITS.map((preset) => (
+                  <option key={preset.id} value={preset.id}>
+                    {preset.label} — {preset.vibe}
                   </option>
                 ))}
               </select>
-
-              <button
-                type="button"
-                onClick={() => void handleGenerateScene()}
-                disabled={isBusy || !anchorLocked || !promptText.trim()}
-                title={
-                  anchorLocked
-                    ? 'Generate an anchor-locked scene using visualAnchorSpec and deterministic seed'
-                    : 'Complete all 4 studio anchors first'
-                }
-                className="min-h-[38px] px-3.5 py-2 rounded-xl bg-[#D94A56] hover:bg-[#C33B47] text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0"
-              >
-                {generating ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Lock className="w-3.5 h-3.5" />
-                )}
-                <span>{generating ? 'Generating Scene…' : 'Generate Locked Scene'}</span>
-              </button>
+              <div className="flex items-center gap-3 rounded-xl border border-[#D9E0EC] bg-white dark:border-[#272730] dark:bg-[#0E0E11] p-2.5">
+                <img
+                  src={activeStarter.imageSrc}
+                  alt={activeStarter.label}
+                  className="h-12 w-12 rounded-lg object-cover shrink-0"
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold truncate">{activeStarter.label}</div>
+                  <div className="text-[11px] text-[#5F677A] dark:text-[#8E8E9E] truncate">{activeStarter.vibe}</div>
+                </div>
+              </div>
             </div>
 
-            {anchorLocked ? (
-              <div className="space-y-2">
-                <label className="flex items-center gap-2 text-[11px] text-[#5F677A] dark:text-[#9898A6] cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={useFrontImg2Img}
-                    onChange={(e) => setUseFrontImg2Img(e.target.checked)}
-                    className="rounded border-[#D9E0EC] text-[#D94A56] focus:ring-[#D94A56]"
-                  />
-                  <span>Lock Face &amp; Hair to Studio Anchors (FLUX.2 Multi-Ref)</span>
-                </label>
-                <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/5 px-3 py-2 text-[11px] text-[#5F677A] dark:text-[#9898A6]">
-                  <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                    Identity Lock Active ·{' '}
-                  </span>
-                  <span className="font-mono tabular-nums">Seed #{effectiveSeed}</span>
-                  {visualAnchorSpec ? (
-                    <span className="block mt-0.5 line-clamp-2 text-[11px]">
-                      {visualAnchorSpec}
-                    </span>
-                  ) : null}
-                </div>
-              </div>
-            ) : (
-              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-[11px] text-amber-800 dark:text-amber-300 space-y-2">
-                <div className="flex items-start gap-2">
-                  <ShieldAlert className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                  <span>
-                    Complete all 4 torso-up studio anchors ({filledAnchorCount}/4) below before generating scenes.
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void handleGenerateProfileAndAnchors()}
-                  disabled={isBusy}
-                  className="px-3 py-1.5 rounded-lg bg-[#D94A56] hover:bg-[#C33B47] text-white text-[11px] font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 whitespace-nowrap shrink-0"
-                >
-                  <Sparkles className="w-3 h-3" />
-                  <span>Generate Profile + 4 Anchors</span>
-                </button>
-              </div>
-            )}
-
-            {generatedPreview && (
-              <div className="rounded-xl border border-[#D9E0EC] bg-white dark:border-[#272730] dark:bg-[#0E0E11] p-3 flex flex-col sm:flex-row sm:items-center gap-3">
-                <img
-                  src={generatedPreview.dataUrl}
-                  alt={`Generated locked scene for ${soul.name}`}
-                  className="h-28 w-28 rounded-xl object-cover border border-[#E1E6F0] dark:border-[#272730] shrink-0"
-                />
-                <div className="flex-1 min-w-0 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[#111318] dark:text-[#F2F2F5]">
-                      Identity-Locked Scene Ready
-                    </span>
-                    {generatedPreview.seed && (
-                      <span className="text-[10px] font-mono tabular-nums text-[#5F677A] dark:text-[#8E8E9E]">
-                        #{generatedPreview.seed}
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-[11px] text-[#5F677A] dark:text-[#9898A6]">
-                    Download your scene or optionally apply it as {soul.name}&apos;s profile photo without altering the 4 studio anchors.
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleDownloadGeneratedScene}
-                      className="px-3 py-1.5 rounded-lg bg-[#D94A56] hover:bg-[#C33B47] text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>Download Scene</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleApplyGeneratedAsProfile()}
-                      disabled={savingGenerated || generating}
-                      className="px-3 py-1.5 rounded-lg border border-[#D9E0EC] bg-[#F4F6FB] hover:border-[#D94A56] text-[#111318] dark:border-[#272730] dark:bg-[#16161B] dark:text-[#F2F2F5] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      {savingGenerated ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Check className="w-3.5 h-3.5 text-[#D94A56]" />
-                      )}
-                      <span>{savingGenerated ? 'Saving…' : 'Set as Profile Photo'}</span>
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-
-        {/* Tab 3: Built-in Starter Presets */}
-        {activeTab === 'presets' && (
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
-            {STARTER_PORTRAITS.map((preset) => {
-              const isSelected = !customPortraitUrl && activeStarter.id === preset.id;
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  onClick={() => handleSelectStarterPreset(preset.id)}
-                  className={`group rounded-xl border p-1.5 text-left transition-all ${
-                    isSelected
-                      ? 'border-[#D94A56] bg-[#D94A56]/10'
-                      : 'border-[#E1E6F0] bg-white hover:border-[#D94A56]/60 dark:border-[#272730] dark:bg-[#0E0E11]'
-                  }`}
-                >
-                  <div className="aspect-square w-full rounded-lg overflow-hidden bg-[#121217] mb-1.5">
-                    <img
-                      src={preset.imageSrc}
-                      alt={preset.label}
-                      className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-200"
-                    />
-                  </div>
-                  <div className="text-[11px] font-semibold text-[#111318] dark:text-[#F2F2F5] truncate">
-                    {preset.label}
-                  </div>
-                  <div className="text-[10px] text-[#5F677A] dark:text-[#8E8E9E] truncate">
-                    {preset.vibe}
-                  </div>
-                </button>
-              );
-            })}
+            {/* Desktop Grid */}
+            <div className="hidden sm:grid sm:grid-cols-4 gap-2">
+              {STARTER_PORTRAITS.map((preset) => {
+                const isSelected = !customPortraitUrl && activeStarter.id === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => handleSelectStarterPreset(preset.id)}
+                    className={`group rounded-xl border p-1.5 text-left transition-all ${
+                      isSelected
+                        ? 'border-[#D94A56] bg-[#D94A56]/10'
+                        : 'border-[#E1E6F0] bg-white hover:border-[#D94A56]/60 dark:border-[#272730] dark:bg-[#0E0E11]'
+                    }`}
+                  >
+                    <div className="aspect-square w-full rounded-lg overflow-hidden bg-[#121217] mb-1.5">
+                      <img
+                        src={preset.imageSrc}
+                        alt={preset.label}
+                        className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-200"
+                      />
+                    </div>
+                    <div className="text-[11px] font-semibold text-[#111318] dark:text-[#F2F2F5] truncate">
+                      {preset.label}
+                    </div>
+                    <div className="text-[10px] text-[#5F677A] dark:text-[#8E8E9E] truncate">
+                      {preset.vibe}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
 
@@ -1329,7 +1066,7 @@ export const PortraitStudioPanel: React.FC<{
 
       {/* Physical Appearance Card (hidden if ManualSoulEditor renders its own appearance block) */}
       {!hideAppearanceCard && (
-        <div className="rounded-2xl border border-[#E1E6F0] bg-[#F4F6FB] dark:border-[#272730] dark:bg-[#16161B] p-4 sm:p-5 space-y-3 flex flex-col justify-between">
+        <div className="rounded-2xl border border-[#E1E6F0] bg-[#F4F6FB] dark:border-[#272730] dark:bg-[#16161B] p-3 sm:p-5 space-y-2.5 sm:space-y-3 flex flex-col justify-between">
           <div>
             <div className="flex items-center justify-between mb-2">
               <label
@@ -1340,7 +1077,7 @@ export const PortraitStudioPanel: React.FC<{
               </label>
               <HelpTip
                 title="Aesthetic Description"
-                body="Shapes how this Soul describes themselves, their clothing, hair, style, and pre-fills Free AI profile & 4-angle anchor prompts."
+                body="Shapes how this Soul describes themselves, their clothing, hair, style, and pre-fills profile & 4-angle anchor prompts."
               />
             </div>
             <textarea
@@ -1349,7 +1086,7 @@ export const PortraitStudioPanel: React.FC<{
               value={soul.appearance || ''}
               onChange={(e) => onUpdateSoulPatch(soul.id, { appearance: e.target.value })}
               placeholder="e.g. Dark wavy hair, amber eyes, olive skin undertone, sharp jawline, charcoal ribbed knit sweater, silver ring..."
-              className="w-full rounded-xl border border-[#D9E0EC] bg-white text-[#111318] placeholder:text-[#5F677A] dark:border-[#272730] dark:bg-[#0E0E11] p-3 text-xs sm:text-sm leading-relaxed dark:text-[#F2F2F5] dark:placeholder:text-[#686878] focus:outline-none focus:border-[#D94A56]"
+              className="w-full rounded-xl border border-[#D9E0EC] bg-white text-[#111318] placeholder:text-[#5F677A] dark:border-[#272730] dark:bg-[#0E0E11] p-2.5 sm:p-3 text-xs sm:text-sm leading-relaxed dark:text-[#F2F2F5] dark:placeholder:text-[#686878] focus:outline-none focus:border-[#D94A56]"
             />
           </div>
 
@@ -1361,7 +1098,7 @@ export const PortraitStudioPanel: React.FC<{
 
       {/* Visual Identity Anchors (4/4 Required) Card */}
       <div
-        className={`rounded-2xl border border-[#E1E6F0] bg-[#F4F6FB] dark:border-[#272730] dark:bg-[#16161B] p-4 sm:p-5 space-y-4 ${
+        className={`rounded-2xl border border-[#E1E6F0] bg-[#F4F6FB] dark:border-[#272730] dark:bg-[#16161B] p-3 sm:p-5 space-y-3 sm:space-y-4 ${
           compact || hideAppearanceCard ? '' : 'lg:col-span-2'
         }`}
       >
@@ -1387,14 +1124,14 @@ export const PortraitStudioPanel: React.FC<{
             ) : (
               <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-700 dark:text-amber-400">
                 <ShieldAlert className="w-4 h-4 shrink-0" />
-                <span>Incomplete — Scene Gen Locked</span>
+                <span>Incomplete — Chat Photos Locked</span>
               </span>
             )}
           </div>
         </div>
 
         <p className="text-xs text-[#5F677A] dark:text-[#9898A6] leading-relaxed">
-          All 4 torso-up studio turnaround views (Front, Left Side, Right Side, Back) and the extracted physical spec are required to lock {soul.name || 'this Soul'}&apos;s identity for the Scene generator. Your primary Profile Picture above stays independent.
+          All 4 torso-up studio turnaround views (Front, Left Side, Right Side, Back) and the extracted physical spec lock {soul.name || 'this Soul'}&apos;s identity for contextual chat photos. Your primary Profile Picture above stays independent.
         </p>
 
         {/* Flow A & Flow B Quick Turnaround Action Bar */}
@@ -1668,7 +1405,7 @@ export const PortraitStudioPanel: React.FC<{
               htmlFor={`anchor-spec-${soul.id}`}
               className="text-[11px] font-semibold uppercase tracking-wider text-[#5F677A] dark:text-[#9898A6]"
             >
-              Locked Physical Identity Spec (Auto-Injected Into Scene Prompts)
+              Locked Physical Identity Spec (Auto-Injected Into Chat Photos)
             </label>
           </div>
           <textarea

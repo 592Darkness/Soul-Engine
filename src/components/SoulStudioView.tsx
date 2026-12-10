@@ -1,7 +1,7 @@
 import React, { Suspense, lazy, useRef, useState } from 'react';
 import {
+  ArrowLeft,
   AudioLines,
-  ImagePlus,
   Loader2,
   Mic,
   Play,
@@ -19,7 +19,6 @@ import {
 import { analyzeVoiceCloneSample, synthesizeSoulVoice } from '../services/geminiClient';
 import { DarkSuspenseFallback } from './DarkSuspenseFallback';
 import { HelpTip } from './HelpTip';
-import { PortraitStudioPanel } from './PortraitStudioPanel';
 import { VoiceAuditionSelector } from './soulStudio/VoiceAuditionSelector';
 import { VoiceNotePlayer } from './VoiceNotePlayer';
 
@@ -27,7 +26,7 @@ const ManualSoulEditor = lazy(() =>
   import('./soulStudio/ManualSoulEditor').then((m) => ({ default: m.ManualSoulEditor }))
 );
 
-export type SoulStudioSubTab = 'editor' | 'portrait' | 'voice';
+export type SoulStudioSubTab = 'editor' | 'voice';
 
 export interface SoulStudioViewProps {
   souls: Soul[];
@@ -51,8 +50,6 @@ export const SoulStudioView: React.FC<SoulStudioViewProps> = ({
   activeSoul,
   journals,
   memories,
-  personas,
-  activePersona,
   initialSubTab = 'editor',
   onSelectSoul,
   onSaveSoul,
@@ -72,7 +69,6 @@ export const SoulStudioView: React.FC<SoulStudioViewProps> = ({
   const [sampleSentence, setSampleSentence] = useState(
     `Hey, just leaving you a quick voice note—how is your day holding up so far?`
   );
-  const [sampleNotes, setSampleNotes] = useState('');
   const [isAnalyzingVoice, setIsAnalyzingVoice] = useState(false);
   const [isSynthesizingVoice, setIsSynthesizingVoice] = useState(false);
   const [previewAudioUrl, setPreviewAudioUrl] = useState<string | null>(null);
@@ -152,8 +148,61 @@ export const SoulStudioView: React.FC<SoulStudioViewProps> = ({
   return (
     <div className="flex-1 flex flex-col h-full overflow-hidden bg-[#F7F9FC] dark:bg-[#0E0E11] text-[#111318] dark:text-[#F2F2F5]">
       {/* Studio Header & Sub-Tab Bar */}
-      <div className="shrink-0 border-b border-[#E1E6F0] dark:border-[#272730] bg-white/90 dark:bg-[#16161B]/95 backdrop-blur px-4 sm:px-6 py-3.5 space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="shrink-0 border-b border-[#E1E6F0] dark:border-[#272730] bg-white/95 dark:bg-[#16161B]/95 backdrop-blur px-3 sm:px-6 py-2.5 sm:py-3.5 space-y-2 sm:space-y-3">
+        {/* Compact Single-Row Mobile Header */}
+        <div className="flex sm:hidden items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onSwitchToChat}
+            aria-label="Back to Chat"
+            className="min-h-[38px] min-w-[38px] rounded-xl border border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#121217] flex items-center justify-center text-[#5F677A] dark:text-[#9898A6] hover:text-[#111318] dark:hover:text-white shrink-0"
+          >
+            <ArrowLeft className="w-4 h-4" />
+          </button>
+
+          <select
+            value={isCreatingNew ? '__new__' : selectedSoul?.id || ''}
+            onChange={(e) => {
+              if (e.target.value === '__new__' || !e.target.value) {
+                handleStartNewSoul();
+              } else {
+                handleSelectExisting(e.target.value);
+              }
+            }}
+            aria-label="Select Soul to customize"
+            className="flex-1 min-w-0 min-h-[38px] rounded-xl border border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#121217] px-2.5 text-xs font-semibold truncate"
+          >
+            {souls.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.name}
+              </option>
+            ))}
+            <option value="__new__">+ New Soul</option>
+          </select>
+
+          <button
+            type="button"
+            onClick={handleStartNewSoul}
+            aria-label="Create new Soul"
+            className="min-h-[38px] px-2.5 rounded-xl border border-dashed border-[#D94A56]/60 bg-[#D94A56]/10 text-[#D94A56] text-xs font-semibold flex items-center gap-1 shrink-0 whitespace-nowrap"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>New</span>
+          </button>
+
+          {subTab === 'editor' && (
+            <button
+              type="submit"
+              form="manual-soul-editor-form"
+              className="min-h-[38px] px-3 rounded-xl bg-[#D94A56] hover:bg-[#C33B47] text-white text-xs font-semibold shrink-0 whitespace-nowrap"
+            >
+              Save
+            </button>
+          )}
+        </div>
+
+        {/* Desktop Studio Header */}
+        <div className="hidden sm:flex items-center justify-between gap-3">
           <div className="flex items-center gap-3">
             <div className="h-10 w-10 rounded-2xl bg-[#D94A56]/15 text-[#D94A56] flex items-center justify-center shrink-0">
               <Sparkles className="w-5 h-5" />
@@ -166,7 +215,7 @@ export const SoulStudioView: React.FC<SoulStudioViewProps> = ({
                 </span>
               </h1>
               <p className="text-xs text-[#5F677A] dark:text-[#9898A6]">
-                Soul Editor, 2.5D Living Portraits, and Global Voice Lab in one place
+                Soul Editor, 4-Angle Visual Anchors, and Global Voice Lab in one place
               </p>
             </div>
           </div>
@@ -174,7 +223,7 @@ export const SoulStudioView: React.FC<SoulStudioViewProps> = ({
           <div className="flex items-center gap-2 flex-wrap">
             {souls.length > 0 && (
               <div className="flex items-center gap-1.5 text-xs">
-                <span className="text-[#5F677A] dark:text-[#9898A6] font-medium hidden sm:inline">
+                <span className="text-[#5F677A] dark:text-[#9898A6] font-medium">
                   Tuning Soul:
                 </span>
                 <select
@@ -218,19 +267,19 @@ export const SoulStudioView: React.FC<SoulStudioViewProps> = ({
           </div>
         </div>
 
-        {/* Focused Sub-Tabs */}
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-xs font-semibold">
+        {/* Focused 2 Sub-Tabs */}
+        <div className="grid grid-cols-2 sm:flex sm:items-center gap-1.5 text-xs font-semibold">
           <button
             type="button"
             onClick={() => setSubTab('editor')}
-            className={`min-h-[38px] px-4 rounded-xl flex items-center gap-2 transition-all ${
+            className={`min-h-[36px] sm:min-h-[38px] px-3 sm:px-4 rounded-xl flex items-center justify-center sm:justify-start gap-1.5 sm:gap-2 transition-all ${
               subTab === 'editor'
                 ? 'bg-[#D94A56] text-white shadow-sm'
-                : 'text-[#5F677A] dark:text-[#9898A6] hover:text-[#111318] dark:hover:text-[#F2F2F5] hover:bg-slate-900/5 dark:hover:bg-white/5'
+                : 'text-[#5F677A] dark:text-[#9898A6] hover:text-[#111318] dark:hover:text-[#F2F2F5] bg-[#F4F6FB] sm:bg-transparent dark:bg-[#121217] sm:dark:bg-transparent hover:bg-slate-900/5 dark:hover:bg-white/5'
             }`}
           >
-            <Wand2 className="w-4 h-4 shrink-0" />
-            <span>Soul Editor / Creator</span>
+            <Wand2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            <span className="truncate">Soul Editor</span>
             {isCreatingNew && (
               <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-white/20 text-white font-mono">
                 Draft
@@ -242,44 +291,29 @@ export const SoulStudioView: React.FC<SoulStudioViewProps> = ({
             type="button"
             onClick={() => {
               setIsCreatingNew(false);
-              setSubTab('portrait');
-            }}
-            className={`min-h-[38px] px-4 rounded-xl flex items-center gap-2 transition-all ${
-              subTab === 'portrait'
-                ? 'bg-[#D94A56] text-white shadow-sm'
-                : 'text-[#5F677A] dark:text-[#9898A6] hover:text-[#111318] dark:hover:text-[#F2F2F5] hover:bg-slate-900/5 dark:hover:bg-white/5'
-            }`}
-          >
-            <ImagePlus className="w-4 h-4 shrink-0" />
-            <span>Portrait Studio</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setIsCreatingNew(false);
               setSubTab('voice');
             }}
-            className={`min-h-[38px] px-4 rounded-xl flex items-center gap-2 transition-all ${
+            className={`min-h-[36px] sm:min-h-[38px] px-3 sm:px-4 rounded-xl flex items-center justify-center sm:justify-start gap-1.5 sm:gap-2 transition-all ${
               subTab === 'voice'
                 ? 'bg-[#D94A56] text-white shadow-sm'
-                : 'text-[#5F677A] dark:text-[#9898A6] hover:text-[#111318] dark:hover:text-[#F2F2F5] hover:bg-slate-900/5 dark:hover:bg-white/5'
+                : 'text-[#5F677A] dark:text-[#9898A6] hover:text-[#111318] dark:hover:text-[#F2F2F5] bg-[#F4F6FB] sm:bg-transparent dark:bg-[#121217] sm:dark:bg-transparent hover:bg-slate-900/5 dark:hover:bg-white/5'
             }`}
           >
-            <AudioLines className="w-4 h-4 shrink-0" />
-            <span>Voice Lab</span>
+            <AudioLines className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+            <span className="truncate">Voice Lab</span>
           </button>
         </div>
       </div>
 
       {/* Sub-Tab Stage Content */}
       <div className="flex-1 min-h-0 overflow-y-auto">
-        {/* 1. Soul Editor / Creator Sub-Tab */}
+        {/* 1. Soul Editor Sub-Tab */}
         {subTab === 'editor' && (
-          <div className="h-full flex flex-col p-3 sm:p-5">
+          <div className="h-full flex flex-col p-2.5 sm:p-5">
             <Suspense fallback={<DarkSuspenseFallback variant="panel" label="Loading Soul Editor…" />}>
               <ManualSoulEditor
                 key={isCreatingNew ? 'new-soul-draft' : selectedSoul?.id || 'none'}
+                embedded
                 draft={
                   isCreatingNew
                     ? createEmptySoulDraft()
@@ -309,44 +343,11 @@ export const SoulStudioView: React.FC<SoulStudioViewProps> = ({
           </div>
         )}
 
-        {/* 2. Portrait Studio Sub-Tab */}
-        {subTab === 'portrait' && (
-          <div className="max-w-4xl mx-auto p-4 sm:p-6 space-y-6">
-            {!selectedSoul ? (
-              <div className="p-8 text-center space-y-3">
-                <ImagePlus className="w-8 h-8 text-[#D94A56] mx-auto opacity-70" />
-                <h3 className="font-semibold text-sm">No Soul Selected</h3>
-                <p className="text-xs text-[#5F677A] dark:text-[#9898A6]">
-                  Select an existing Soul above or create one in the Soul Editor.
-                </p>
-              </div>
-            ) : (
-              <>
-                <div className="flex items-center justify-between gap-3">
-                  <div>
-                    <h2 className="font-display text-xl font-bold tracking-tight">
-                      Portrait Studio · {selectedSoul.name}
-                    </h2>
-                    <p className="text-xs text-[#5F677A] dark:text-[#9898A6]">
-                      Customize profile portraits, visual aesthetics, and 2.5D living appearances
-                    </p>
-                  </div>
-                </div>
-
-                  <PortraitStudioPanel
-                    soul={selectedSoul}
-                    onUpdateSoulPatch={onUpdateSoulPatch}
-                  />
-                </>
-              )}
-            </div>
-          )}
-
-        {/* 3. Voice Lab Sub-Tab */}
+        {/* 2. Voice Lab Sub-Tab */}
         {subTab === 'voice' && (
-          <div className="max-w-4xl mx-auto p-4 sm:p-6 space-y-6">
+          <div className="max-w-4xl mx-auto p-3 sm:p-6 space-y-4 sm:space-y-6">
             {!selectedSoul ? (
-              <div className="p-8 text-center space-y-3">
+              <div className="p-6 text-center space-y-3">
                 <AudioLines className="w-8 h-8 text-[#D94A56] mx-auto opacity-70" />
                 <h3 className="font-semibold text-sm">No Soul Selected</h3>
                 <p className="text-xs text-[#5F677A] dark:text-[#9898A6]">
@@ -355,12 +356,12 @@ export const SoulStudioView: React.FC<SoulStudioViewProps> = ({
               </div>
             ) : (
               <>
-                <div className="flex items-center justify-between gap-3">
-                  <div>
-                    <h2 className="font-display text-xl font-bold tracking-tight">
+                <div className="flex items-center justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <h2 className="font-display text-base sm:text-xl font-bold tracking-tight truncate">
                       Voice Lab · {selectedSoul.name}
                     </h2>
-                    <p className="text-xs text-[#5F677A] dark:text-[#9898A6]">
+                    <p className="text-xs text-[#5F677A] dark:text-[#9898A6] truncate">
                       Gemini TTS voice auditioning, pitch calibration, and audio cloning
                     </p>
                   </div>
@@ -368,16 +369,16 @@ export const SoulStudioView: React.FC<SoulStudioViewProps> = ({
                     <button
                       type="button"
                       onClick={onOpenVoiceCall}
-                      className="min-h-[38px] px-3.5 rounded-xl bg-[#D94A56] text-white text-xs font-semibold flex items-center gap-1.5 hover:bg-[#C33B47]"
+                      className="min-h-[38px] px-3 sm:px-3.5 rounded-xl bg-[#D94A56] text-white text-xs font-semibold flex items-center gap-1.5 hover:bg-[#C33B47] shrink-0 whitespace-nowrap"
                     >
                       <Mic className="w-3.5 h-3.5" />
-                      <span>Start Voice Call</span>
+                      <span>Voice Call</span>
                     </button>
                   )}
                 </div>
 
-                {/* Voice Auditions Grid */}
-                <div className="rounded-2xl border border-[#E1E6F0] dark:border-[#272730] bg-white dark:bg-[#16161B] p-5 space-y-4">
+                {/* Voice Auditions Selector */}
+                <div className="rounded-2xl border border-[#E1E6F0] dark:border-[#272730] bg-white dark:bg-[#16161B] p-3 sm:p-5 space-y-3 sm:space-y-4">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold uppercase tracking-wider text-[#5F677A] dark:text-[#9898A6]">
                       Active Voice Print

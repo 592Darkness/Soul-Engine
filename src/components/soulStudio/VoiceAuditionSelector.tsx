@@ -81,17 +81,17 @@ export const VoiceAuditionSelector: React.FC<VoiceAuditionSelectorProps> = ({
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-3 sm:space-y-4">
       {/* Top Banner / Title */}
-      <div className="rounded-2xl border border-[#E1E6F0] bg-[#F4F6FB] dark:border-[#27272F] dark:bg-[#141418] p-4 sm:p-5 space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="rounded-2xl border border-[#E1E6F0] bg-[#F4F6FB] dark:border-[#27272F] dark:bg-[#141418] p-3 sm:p-5 space-y-2.5 sm:space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3">
           <div className="flex items-center gap-2.5">
-            <div className="h-9 w-9 rounded-xl bg-[#D94A56]/12 dark:bg-[#D94A56]/15 text-[#D94A56] flex items-center justify-center shrink-0">
+            <div className="h-8 w-8 sm:h-9 sm:w-9 rounded-xl bg-[#D94A56]/12 dark:bg-[#D94A56]/15 text-[#D94A56] flex items-center justify-center shrink-0">
               <Volume2 className="w-4 h-4" />
             </div>
-            <div>
+            <div className="min-w-0">
               <div className="flex items-center gap-2">
-                <h3 className="text-sm font-semibold text-[#111318] dark:text-white">
+                <h3 className="text-xs sm:text-sm font-semibold text-[#111318] dark:text-white truncate">
                   Gemini Core Voice Catalog (8 Native Voices)
                 </h3>
                 <HelpTip
@@ -99,8 +99,8 @@ export const VoiceAuditionSelector: React.FC<VoiceAuditionSelectorProps> = ({
                   body="All 8 core Gemini voices work natively across real-time streaming chat TTS, voice notes, previews, and Live calls—so your chosen voice always sounds consistent."
                 />
               </div>
-              <p className="text-xs text-[#5F677A] dark:text-[#A1A1AA]">
-                Current Voice: <span className="text-[#111318] dark:text-white font-semibold">{activeMeta.name}</span> ({activeMeta.tone}) · Native TTS &amp; Live Voice
+              <p className="text-[11px] sm:text-xs text-[#5F677A] dark:text-[#A1A1AA] truncate">
+                Current: <span className="text-[#111318] dark:text-white font-semibold">{activeMeta.name}</span> ({activeMeta.tone})
               </p>
             </div>
           </div>
@@ -132,7 +132,7 @@ export const VoiceAuditionSelector: React.FC<VoiceAuditionSelectorProps> = ({
         {auditionError && (
           <div
             role="alert"
-            className="rounded-xl border border-rose-200 bg-rose-50 text-rose-800 dark:border-red-500/35 dark:bg-red-500/10 px-3.5 py-2 text-xs dark:text-red-300 flex items-center justify-between gap-2"
+            className="rounded-xl border border-rose-200 bg-rose-50 text-rose-800 dark:border-red-500/35 dark:bg-red-500/10 px-3 py-2 text-xs dark:text-red-300 flex items-center justify-between gap-2"
           >
             <div className="flex items-center gap-2 min-w-0">
               <AlertCircle className="w-4 h-4 text-rose-600 dark:text-red-400 shrink-0" />
@@ -158,8 +158,74 @@ export const VoiceAuditionSelector: React.FC<VoiceAuditionSelectorProps> = ({
           </div>
         )}
 
-        {/* Filter Chips by Vibe */}
-        <div className="flex flex-wrap items-center gap-1.5 pt-1">
+        {/* Compact Mobile Dropdown Selectors (replaces bulky mobile chip/grid blocks) */}
+        <div className="sm:hidden space-y-2.5 pt-1">
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label htmlFor="voice-vibe-select-mobile" className="block text-[11px] font-medium text-[#5F677A] dark:text-[#A1A1AA] mb-1">
+                Vibe Filter
+              </label>
+              <select
+                id="voice-vibe-select-mobile"
+                value={activeFilter}
+                onChange={(e) => setActiveFilter(e.target.value as VoiceVibeFilter)}
+                className="w-full min-h-[38px] rounded-xl border border-[#D9E0EC] bg-white px-2.5 text-xs font-medium text-[#111318] dark:border-[#27272F] dark:bg-[#09090B] dark:text-white"
+              >
+                {VIBE_FILTERS.map((filter) => (
+                  <option key={filter} value={filter}>
+                    {filter}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="voice-select-mobile" className="block text-[11px] font-medium text-[#5F677A] dark:text-[#A1A1AA] mb-1">
+                Voice Actor
+              </label>
+              <select
+                id="voice-select-mobile"
+                value={normalizeCoreVoice(selectedVoice)}
+                onChange={(e) => onSelectVoice(e.target.value as VoiceName)}
+                className="w-full min-h-[38px] rounded-xl border border-[#D9E0EC] bg-white px-2.5 text-xs font-semibold text-[#111318] dark:border-[#27272F] dark:bg-[#09090B] dark:text-white"
+              >
+                {(filteredVoices.length > 0 ? filteredVoices : [activeMeta]).map((v) => (
+                  <option key={v.id} value={v.id}>
+                    {v.name} — {v.tone}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-[#E1E6F0] bg-white dark:border-[#27272F] dark:bg-[#09090B] p-2.5 flex items-center justify-between gap-2.5">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-[#111318] dark:text-white truncate">
+                {activeMeta.name} · {activeMeta.tone}
+              </div>
+              <p className="text-[11px] text-[#5F677A] dark:text-[#A1A1AA] line-clamp-1">
+                {activeMeta.tagline}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => toggleVoice(selectedVoice, { vocalDelivery })}
+              disabled={isLoading(selectedVoice)}
+              className="min-h-[34px] px-2.5 rounded-lg border border-[#E1E6F0] bg-[#F4F6FB] dark:border-[#27272F] dark:bg-[#18181B] text-xs font-semibold flex items-center gap-1.5 shrink-0"
+            >
+              {isLoading(selectedVoice) ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D94A56]" />
+              ) : isPlaying(selectedVoice) ? (
+                <Square className="w-3 h-3 fill-current text-[#D94A56]" />
+              ) : (
+                <Play className="w-3 h-3 fill-current text-[#D94A56]" />
+              )}
+              <span>{isPlaying(selectedVoice) ? 'Stop' : 'Preview'}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Desktop Filter Chips by Vibe */}
+        <div className="hidden sm:flex flex-wrap items-center gap-1.5 pt-1">
           {VIBE_FILTERS.map((filter) => {
             const isSelected = activeFilter === filter;
             return (
@@ -178,7 +244,7 @@ export const VoiceAuditionSelector: React.FC<VoiceAuditionSelectorProps> = ({
             );
           })}
 
-          <div className="relative ml-auto w-full sm:w-48 mt-1 sm:mt-0">
+          <div className="relative ml-auto w-48">
             <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-[#5F677A] dark:text-[#71717A]" />
             <input
               type="text"
@@ -190,8 +256,8 @@ export const VoiceAuditionSelector: React.FC<VoiceAuditionSelectorProps> = ({
           </div>
         </div>
 
-        {/* Core 8 Voice Grid */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-[380px] overflow-y-auto pr-1 pt-1">
+        {/* Desktop Core 8 Voice Grid */}
+        <div className="hidden sm:grid sm:grid-cols-2 lg:grid-cols-3 gap-2.5 max-h-[380px] overflow-y-auto pr-1 pt-1">
           {filteredVoices.map((v) => {
             const isSelected = normalizeCoreVoice(selectedVoice) === v.id;
             const playing = isPlaying(v.id);
@@ -291,11 +357,11 @@ export const VoiceAuditionSelector: React.FC<VoiceAuditionSelectorProps> = ({
       </div>
 
       {/* Per-Soul Vocal Delivery & Cadence Direction Field */}
-      <div className="rounded-2xl border border-[#E1E6F0] bg-[#F4F6FB] dark:border-[#27272F] dark:bg-[#18181B] p-4 sm:p-5 space-y-3.5">
+      <div className="rounded-2xl border border-[#E1E6F0] bg-[#F4F6FB] dark:border-[#27272F] dark:bg-[#18181B] p-3 sm:p-5 space-y-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <Mic className="w-4 h-4 text-[#D94A56]" />
-            <h4 className="text-sm font-semibold text-[#111318] dark:text-white">
+            <h4 className="text-xs sm:text-sm font-semibold text-[#111318] dark:text-white">
               Vocal Style, Delivery &amp; Pacing Direction
             </h4>
           </div>
@@ -305,12 +371,34 @@ export const VoiceAuditionSelector: React.FC<VoiceAuditionSelectorProps> = ({
           />
         </div>
 
-        <p className="text-xs text-[#5F677A] dark:text-[#A1A1AA] leading-relaxed">
-          Guide how your Soul speaks—inflection, breathiness, pause timing, and emotional temperature. Tap a preset chip to quickly configure delivery style:
+        <p className="text-[11px] sm:text-xs text-[#5F677A] dark:text-[#A1A1AA] leading-relaxed">
+          Guide inflection, breathiness, pause timing, and emotional temperature.
         </p>
 
-        {/* Quick Chips */}
-        <div className="flex flex-wrap gap-2">
+        {/* Mobile Preset Selector Dropdown */}
+        <div className="sm:hidden">
+          <label htmlFor="vocal-preset-mobile" className="block text-[11px] font-medium text-[#5F677A] dark:text-[#A1A1AA] mb-1">
+            Apply Delivery Preset
+          </label>
+          <select
+            id="vocal-preset-mobile"
+            value=""
+            onChange={(e) => {
+              if (e.target.value) handleQuickChipClick(e.target.value);
+            }}
+            className="w-full min-h-[38px] rounded-xl border border-[#D9E0EC] bg-white px-2.5 text-xs font-medium text-[#111318] dark:border-[#27272F] dark:bg-[#09090B] dark:text-white"
+          >
+            <option value="">Choose preset to toggle…</option>
+            {VOCAL_DELIVERY_PRESETS.map((chip) => (
+              <option key={chip.label} value={chip.label}>
+                {vocalDelivery.toLowerCase().includes(chip.label.toLowerCase()) ? `✓ ${chip.label}` : chip.label} — {chip.description}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* Desktop Quick Chips */}
+        <div className="hidden sm:flex flex-wrap gap-2">
           {VOCAL_DELIVERY_PRESETS.map((chip) => {
             const isChipActive = vocalDelivery.toLowerCase().includes(chip.label.toLowerCase());
             return (

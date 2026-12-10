@@ -101,6 +101,7 @@ import {
   fetchProactiveThoughtOrOutreach,
   fetchSoulReaction,
   fetchUrlPreview,
+  generateFreeAiPortrait,
   orchestrateGroupTurn,
   streamSoulReply,
   synthesizeVoiceNote,
@@ -111,9 +112,19 @@ import {
 import { uid } from '../hooks/useSoulEngineStore';
 import { resolveSoulPortraitStage } from '../data/starterPortraits';
 import {
+  uploadChatPhotoToStorage,
   uploadOrCompressPortrait,
   uploadVoiceNoteToStorage,
 } from '../utils/assetUpload';
+import {
+  buildContextualChatPhotoPrompt,
+  buildUnanchoredPhotoExcuse,
+  detectUserPhotoRequest,
+  extractChatPhotoDirective,
+  stripChatPhotoTags,
+  stripStreamingChatPhotoMarker,
+} from '../utils/chatPhotoSynthesis';
+import { isVisualAnchorComplete } from '../utils/visualAnchor';
 import { ActionProposalCard } from './ActionProposalCard';
 import { ConfirmModal } from './ConfirmModal';
 import { HelpTip } from './HelpTip';
@@ -134,7 +145,6 @@ interface ChatViewProps {
   journals: JournalEntry[];
   calendarEvents: CalendarEvent[];
   persona: UserPersona;
-  shortcuts: ChatShortcut[];
   settings: AppSettings;
   personalContext?: PersonalContextHubState;
   onAppendMessage: (
@@ -174,11 +184,6 @@ interface ChatViewProps {
 
 const REACTION_CHOICES = ['❤️', '😂', '😮', '🔥', '👍', '🥺'];
 
-const BUILTIN_SLASH_COMMANDS = [
-  { command: '/ooc', label: 'OOC Scene Direction', hint: 'Inject high-priority scene cue' },
-  { command: '/note', label: 'Save Shared Note', hint: 'Append directly to shared notes' },
-];
-
 export const ChatView: React.FC<ChatViewProps> = ({
   activeSoul,
   activeGroup,
@@ -193,7 +198,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
   journals,
   calendarEvents,
   persona,
-  shortcuts,
   settings,
   personalContext,
   onAppendMessage,
@@ -235,6 +239,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [reactPickerMsgId, setReactPickerMsgId] = useState<string | null>(null);
   const [actionMenuMsgId, setActionMenuMsgId] = useState<string | null>(null);
   const [isGeneratingVoiceNote, setIsGeneratingVoiceNote] = useState(false);
+  const [isGeneratingChatPhoto, setIsGeneratingChatPhoto] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
   const [isTranscribing, setIsTranscribing] = useState(false);
 
@@ -334,21 +339,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
     [branches, activeSoul, activeGroup]
   );
 
-  const slashSuggestions = useMemo(() => {
-    if (!draft.startsWith('/') || draft.includes(' ')) return [];
-    const q = draft.toLowerCase();
-    const combined = [
-      ...BUILTIN_SLASH_COMMANDS.map((c) => ({ ...c, prompt: '' })),
-      ...shortcuts.map((s) => ({
-        command: s.command,
-        label: s.label,
-        hint: s.prompt,
-        prompt: s.prompt,
-      })),
-    ];
-    return combined.filter((item) => item.command.toLowerCase().startsWith(q));
-  }, [draft, shortcuts]);
-
   const mentionSuggestions = useMemo(() => {
     if (!activeGroup || groupSouls.length === 0) return [];
     const match = draft.match(/(?:^|\s)@([^\s]*)$/);
@@ -418,6 +408,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setStreamingText('');
     setStreamingSpeaker(null);
     setIsGeneratingVoiceNote(false);
+    setIsGeneratingChatPhoto(false);
     setQueuedCount(0);
     setRetryStatus(null);
     setErrorMsg(null);
@@ -585,8 +576,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
         });
 
         if (res.message) {
-          const { isVoiceNote: taggedVoiceNote, cleanText: cleanOutreachMsg } =
+          const { isVoiceNote: taggedVoiceNote, cleanText: strippedVoice } =
             extractVoiceNoteDirective(res.message);
+          const cleanOutreachMsg = stripChatPhotoTags(strippedVoice);
           if (!cleanOutreachMsg) return;
           const msgId = uid('msg');
           const voiceProb = getVoiceNoteFrequencyProbability(
@@ -704,6 +696,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setRetryStatus(null);
     setStreamingText('');
     setIsGeneratingVoiceNote(false);
+    setIsGeneratingChatPhoto(false);
     isProcessingRef.current = false;
     setIsStreaming(false);
     setStreamingSpeaker(null);
@@ -790,6 +783,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
       const explicitVoiceNote =
         !activeGroup && !options?.oocDirective && isExplicitVoiceNoteRequest(queryHint);
+      const userAskedForPhoto =
+        !activeGroup && !options?.oocDirective && detectUserPhotoRequest(queryHint);
+      const timeCtx = buildTimeAwarenessContext({
+        lastMessageAt: lastMsgAt,
+        sleepStart: speaker.proactive.sleepStart,
+        wakeTime: speaker.proactive.wakeTime,
+        calendarEvents: speakerEvents,
+        workspaceSnapshot,
+        permissions: resolveSoulPermissions(speaker),
+        timeZone: settings.timeZone,
+        now: new Date(),
+      });
 
       const systemInstruction = buildSoulSystemInstruction({
         soul: speaker,
@@ -865,7 +870,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
           setRetryStatus(null);
           const idx = partial.indexOf('[[PROPOSED_ACTION');
           const visible = idx >= 0 ? partial.slice(0, idx).trimEnd() : partial;
-          setStreamingText(stripLeadingTimestampBracket(stripStreamingVoiceNoteMarker(visible)));
+          setStreamingText(
+            stripLeadingTimestampBracket(
+              stripStreamingChatPhotoMarker(stripStreamingVoiceNoteMarker(visible))
+            )
+          );
         },
         onRetryStatus: (st) => setRetryStatus(st),
       });
@@ -876,12 +885,81 @@ export const ChatView: React.FC<ChatViewProps> = ({
       );
       const { isVoiceNote: modelRequestedVoiceNote, cleanText: strippedVoiceText } =
         extractVoiceNoteDirective(stripLeadingTimestampBracket(cleanText));
-      const cleanReply =
-        stripLeadingTimestampBracket(strippedVoiceText).trim() ||
+      const {
+        hasPhotoDirective,
+        sceneHint,
+        cleanText: strippedPhotoText,
+      } = extractChatPhotoDirective(strippedVoiceText);
+      let finalCleanReply =
+        stripLeadingTimestampBracket(strippedPhotoText).trim() ||
         (proposals.length > 0 ? 'Proposed a Workspace action below for your approval.' : '');
-      if (!cleanReply) {
+
+      const shouldSendChatPhoto =
+        !activeGroup && !options?.oocDirective && (hasPhotoDirective || userAskedForPhoto);
+
+      if (!finalCleanReply && !shouldSendChatPhoto) {
         throw new Error('The model returned an empty reply. Please try again.');
       }
+
+      let generatedChatImageUrl: string | undefined;
+      if (shouldSendChatPhoto) {
+        if (!isVisualAnchorComplete(speaker.avatarConfig)) {
+          if (
+            userAskedForPhoto &&
+            !/anchor|locked|soul studio|4.*photo|visual identity/i.test(finalCleanReply)
+          ) {
+            finalCleanReply = buildUnanchoredPhotoExcuse(speaker);
+          }
+        } else if (!signal.aborted) {
+          setStreamingText('');
+          setRetryStatus(null);
+          setIsGeneratingChatPhoto(true);
+          try {
+            const photoPrompt = buildContextualChatPhotoPrompt({
+              soul: speaker,
+              userMessage: queryHint,
+              assistantCaption: finalCleanReply,
+              sceneHint,
+              recentMessages: historyMessages.slice(-6),
+              timeOfDayPhase: timeCtx.phase,
+            });
+            const photoRes = await generateFreeAiPortrait({
+              mode: 'chat_photo',
+              prompt: photoPrompt,
+              soulId: speaker.id,
+              soulName: speaker.name,
+              anchorConfig: {
+                anchors: speaker.avatarConfig?.anchors,
+                visualAnchorSpec: speaker.avatarConfig?.visualAnchorSpec,
+                visualSeed: speaker.avatarConfig?.visualSeed,
+                anchorLocked: speaker.avatarConfig?.anchorLocked,
+              },
+              useFrontAnchorImg2Img: true,
+              signal,
+            });
+            const uploaded = await uploadChatPhotoToStorage(
+              photoRes.dataUrl,
+              speaker.id,
+              replyMsgId
+            );
+            generatedChatImageUrl = uploaded.url;
+          } catch (photoErr) {
+            if ((photoErr as Error).name !== 'AbortError') {
+              setErrorMsg(
+                photoErr instanceof Error
+                  ? photoErr.message
+                  : 'Photo synthesis failed; delivered text reply.'
+              );
+            }
+          } finally {
+            if (pipelineRunIdRef.current === activeRunId) {
+              setIsGeneratingChatPhoto(false);
+            }
+          }
+        }
+      }
+
+      const cleanReply = finalCleanReply || 'Here.';
 
       const recentAssistantMsgs = historyMessages
         .filter((m) => m.role === 'soul' && (!m.speakerSoulId || m.speakerSoulId === speaker.id))
@@ -900,7 +978,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         ? {
             ...serverVoiceNote,
             transcript: stripLeadingTimestampBracket(
-              stripVoiceNoteTags(serverVoiceNote.transcript || cleanReply)
+              stripChatPhotoTags(stripVoiceNoteTags(serverVoiceNote.transcript || cleanReply))
             ),
           }
         : undefined;
@@ -962,6 +1040,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           variants: [...msg.variants, cleanReply],
           activeVariantIndex: msg.variants.length,
           sources: sources.length > 0 ? sources : msg.sources,
+          ...(generatedChatImageUrl ? { imageUrl: generatedChatImageUrl } : {}),
           ...(voiceNoteAttachment ? { voiceNote: voiceNoteAttachment } : {}),
           ...(proposals.length > 0 ? { actionProposals: proposals } : {}),
         }));
@@ -975,6 +1054,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         variants: [cleanReply],
         activeVariantIndex: 0,
         createdAt: Date.now(),
+        ...(generatedChatImageUrl ? { imageUrl: generatedChatImageUrl } : {}),
         ...(voiceNoteAttachment ? { voiceNote: voiceNoteAttachment } : {}),
         ...(sources.length > 0 ? { sources } : {}),
         ...(proposals.length > 0 ? { actionProposals: proposals } : {}),
@@ -1211,43 +1291,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
     // Pause any playing voice note when user sends a new message
     voiceNoteAudio.stop();
 
-    const rawText = draft.trim();
-    if (!target || (!rawText && !pendingImageUrl)) return;
+    const text = draft.trim();
+    if (!target || (!text && !pendingImageUrl)) return;
     const currentTargetKey =
       target.type === 'soul' ? `soul:${target.soulId}` : `group:${target.groupId}`;
 
-    // Built-in Slash Commands (/note, /ooc)
-    if (rawText.startsWith('/note ') && activeSoul) {
-      const noteText = rawText.slice(6).trim();
-      if (noteText) {
-        onUpdateSoulPatch(activeSoul.id, {
-          sharedNotes: activeSoul.sharedNotes ? `${activeSoul.sharedNotes}\n${noteText}` : noteText,
-        });
-        setDraft('');
-        onAppendMessage(target, {
-          id: uid('msg'),
-          role: 'user',
-          variants: [`[Saved Shared Note] ${noteText}`],
-          activeVariantIndex: 0,
-          createdAt: Date.now(),
-          isOOC: true,
-        });
-        return;
-      }
-    }
-
-    const matchedShortcut = shortcuts.find(
-      (s) => s.command.toLowerCase() === rawText.toLowerCase()
-    );
-    const text = matchedShortcut ? matchedShortcut.prompt : rawText;
-
-    const isSlashOOC = text.startsWith('/ooc ');
-    if ((oocMode || isSlashOOC) && text && fallbackSoul) {
-      const cleanOoc = isSlashOOC ? text.slice(5).trim() : text;
+    if (oocMode && text && fallbackSoul) {
       const oocMsg: ChatMessage = {
         id: uid('msg'),
         role: 'user',
-        variants: [`[OOC Direction] ${cleanOoc}`],
+        variants: [`[OOC Direction] ${text}`],
         activeVariantIndex: 0,
         createdAt: Date.now(),
         isOOC: true,
@@ -1258,13 +1311,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
       if (isProcessingRef.current) {
         pendingTurnQueueRef.current.push({
           targetKey: currentTargetKey,
-          text: cleanOoc,
-          oocDirective: cleanOoc,
+          text,
+          oocDirective: text,
         });
         setQueuedCount(pendingTurnQueueRef.current.length);
         return;
       }
-      await executeReplyPipeline(messages, cleanOoc, undefined, cleanOoc);
+      await executeReplyPipeline(messages, text, undefined, text);
       return;
     }
 
@@ -1428,7 +1481,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           mode: 'thought',
         });
         if (res.thought) {
-          const cleanThought = stripVoiceNoteTags(res.thought);
+          const cleanThought = stripChatPhotoTags(stripVoiceNoteTags(res.thought));
           if (cleanThought) setThoughtBubble(cleanThought);
         }
       } catch (err) {
@@ -1766,10 +1819,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
   };
 
   const renderWhatsAppText = (raw: string) => {
-    const sanitized = stripVoiceNoteTags(raw);
+    const sanitized = stripChatPhotoTags(stripVoiceNoteTags(raw));
     const parts = sanitized.split(/(https?:\/\/[^\s)>\]"']+)/gi);
     return (
-      <p className="text-[15px] leading-[1.55] whitespace-pre-wrap break-words">
+      <p className="text-[13.5px] sm:text-[15px] leading-[1.5] sm:leading-[1.55] whitespace-pre-wrap break-words">
         {parts.map((part, i) =>
           /^https?:\/\//i.test(part) ? (
             <a
@@ -1794,7 +1847,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
   return (
     <div className="relative flex flex-col h-full min-h-0 bg-[#F7F9FC] dark:bg-[#0E0E11] text-[#111318] dark:text-[#F2F2F5]">
-      {/* Immersive 2.5D Living Portrait Background Stage */}
+      {/* Immersive Living Portrait Background Stage */}
       {isImmersive && activeSoul && (
         <div className="absolute inset-0 z-0 pointer-events-none opacity-85">
           <LivingPortraitStage
@@ -1811,12 +1864,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
       )}
 
       {/* Clean Top Presence Header (<= 54px) */}
-      <div className="relative z-20 shrink-0 h-[54px] px-3 sm:px-5 flex items-center justify-between gap-2 border-b border-[#E1E6F0] dark:border-[#272730] bg-white/95 backdrop-blur dark:bg-[#16161B]">
-        <div className="flex items-center gap-2.5 min-w-0">
+      <div className="relative z-20 shrink-0 h-[50px] sm:h-[54px] px-3 sm:px-5 flex items-center justify-between gap-2 border-b border-[#E1E6F0] dark:border-[#272730] bg-white/95 backdrop-blur dark:bg-[#16161B]">
+        <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
           <button
             type="button"
             onClick={() => !activeGroup && activeSoul && onOpenSoulEditor(activeSoul)}
-            className="flex items-center gap-2.5 min-w-0 text-left min-h-[42px] rounded-xl pr-1"
+            className="flex items-center gap-2 sm:gap-2.5 min-w-0 text-left min-h-[40px] rounded-xl pr-1"
             aria-label={
               activeGroup ? `Group ${activeGroup.title}` : `Edit ${activeSoul?.name || 'Soul'}`
             }
@@ -1832,23 +1885,25 @@ export const ChatView: React.FC<ChatViewProps> = ({
             ) : null}
 
             <div className="min-w-0">
-              <h2 className="font-display text-[15px] font-semibold truncate leading-tight">
+              <h2 className="font-display text-sm sm:text-[15px] font-semibold truncate leading-tight">
                 {activeGroup ? activeGroup.title : activeSoul?.name}
               </h2>
               <p className="text-[11px] text-[#5F677A] dark:text-[#9898A6] truncate">
-                {isGeneratingVoiceNote
-                  ? 'recording voice note'
-                  : activeGroup
-                    ? retryStatus
-                      ? `retrying (${retryStatus.attempt})…`
-                      : `${groupSouls.length} Souls · ${activeGroup.turnMode}`
-                    : isStreaming
+                {isGeneratingChatPhoto
+                  ? 'snapping a photo'
+                  : isGeneratingVoiceNote
+                    ? 'recording voice note'
+                    : activeGroup
                       ? retryStatus
                         ? `retrying (${retryStatus.attempt})…`
-                        : 'typing…'
-                      : activeSoul
-                        ? `${activeSoul.mindMap.emotionalTrajectory || 'Calm'} · ${activeSoul.voiceName}`
-                        : ''}
+                        : `${groupSouls.length} Souls · ${activeGroup.turnMode}`
+                      : isStreaming
+                        ? retryStatus
+                          ? `retrying (${retryStatus.attempt})…`
+                          : 'typing…'
+                        : activeSoul
+                          ? `${activeSoul.mindMap.emotionalTrajectory || 'Calm'} · ${activeSoul.voiceName}`
+                          : ''}
               </p>
             </div>
           </button>
@@ -1913,7 +1968,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       </button>
                       <HelpTip
                         title="Stage Presets"
-                        body="Balanced shows full sidebars; Focused hides sidebars with a 2.5D Living Portrait card; Immersive renders the full living portrait behind chat."
+                        body="Balanced shows full sidebars; Focused hides sidebars with a Living Portrait card; Immersive renders the full living portrait behind chat."
                         align="right"
                       />
                     </div>
@@ -2021,9 +2076,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
         </div>
       </div>
 
-      {/* Focused 2.5D Living Portrait Stage Card */}
+      {/* Focused Living Portrait Stage Card */}
       {isFocused && activeSoul && (
-        <div className="relative z-10 mx-auto mt-2 px-4 w-full max-w-2xl flex items-center justify-between gap-3 rounded-2xl border border-[#E1E6F0] dark:border-[#272730] bg-white dark:bg-[#16161B] py-2 shadow-sm">
+        <div className="relative z-10 mx-auto mt-2 px-3 sm:px-4 w-full max-w-2xl flex items-center justify-between gap-2.5 sm:gap-3 rounded-2xl border border-[#E1E6F0] dark:border-[#272730] bg-white dark:bg-[#16161B] py-2 shadow-sm">
           <div className="flex items-center gap-3 min-w-0">
             <LivingPortraitStage
               name={activeSoul.name}
@@ -2123,7 +2178,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           prevScrollMetaRef.current.scrollHeight = e.currentTarget.scrollHeight;
           if (actionMenuMsgId) setActionMenuMsgId(null);
         }}
-        className="relative z-10 flex-1 overflow-y-auto px-3 sm:px-6 py-4 space-y-3.5"
+        className="relative z-10 flex-1 overflow-y-auto px-2.5 sm:px-6 py-3 sm:py-4 space-y-2.5 sm:space-y-3.5"
       >
         {!activeGroup && hasOlderMessages && onLoadOlderMessages && (
           <div className="flex justify-center pb-1">
@@ -2192,7 +2247,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         {messages.map((msg, idx) => {
           const isUser = msg.role === 'user';
           const speaker = (msg.speakerSoulId && soulsById[msg.speakerSoulId]) || fallbackSoul;
-          const rawActiveText = stripVoiceNoteTags(getActiveMessageText(msg));
+          const rawActiveText = stripChatPhotoTags(stripVoiceNoteTags(getActiveMessageText(msg)));
           const activeText = isUser ? rawActiveText : stripLeadingTimestampBracket(rawActiveText);
           const isEditing = editingId === msg.id;
           const canRetryMessage = isUser && idx > lastSoulMessageIndex;
@@ -2221,7 +2276,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
               )}
 
               <div
-                className={`group flex gap-2.5 max-w-2xl mx-auto ${
+                className={`group flex gap-2 sm:gap-2.5 max-w-2xl mx-auto ${
                   isUser ? 'justify-end' : 'justify-start'
                 }`}
               >
@@ -2287,7 +2342,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       e.preventDefault();
                       setActionMenuMsgId(msg.id);
                     }}
-                    className={`relative rounded-2xl px-3.5 py-2.5 shadow-sm transition-shadow ${
+                    className={`relative rounded-2xl px-3 py-2 sm:px-3.5 sm:py-2.5 shadow-sm transition-shadow ${
                       canRetryMessage && !isEditing ? 'cursor-pointer select-none sm:select-text' : ''
                     } ${
                       isActionMenuOpen
@@ -2371,7 +2426,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           isUser ? 'bg-black/15' : 'bg-[#F4F6FB] dark:bg-black/15'
                         }`}
                       >
-                        {stripVoiceNoteTags(getActiveMessageText(quotedMsg))}
+                        {stripChatPhotoTags(stripVoiceNoteTags(getActiveMessageText(quotedMsg)))}
                       </div>
                     )}
 
@@ -2465,9 +2520,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
                               durationSec={voiceNoteData.durationSec}
                               transcript={
                                 isUser
-                                  ? stripVoiceNoteTags(voiceNoteData.transcript || activeText)
+                                  ? stripChatPhotoTags(stripVoiceNoteTags(voiceNoteData.transcript || activeText))
                                   : stripLeadingTimestampBracket(
-                                      stripVoiceNoteTags(voiceNoteData.transcript || activeText)
+                                      stripChatPhotoTags(stripVoiceNoteTags(voiceNoteData.transcript || activeText))
                                     )
                               }
                               voiceName={voiceNoteData.voiceName}
@@ -2706,14 +2761,17 @@ export const ChatView: React.FC<ChatViewProps> = ({
           );
         })}
 
-        {isStreaming && !isGeneratingVoiceNote && (streamingSpeaker || fallbackSoul) && (
-          <div className="flex gap-2.5 max-w-2xl mx-auto justify-start">
+        {isStreaming &&
+          !isGeneratingVoiceNote &&
+          !isGeneratingChatPhoto &&
+          (streamingSpeaker || fallbackSoul) && (
+          <div className="flex gap-2 sm:gap-2.5 max-w-2xl mx-auto justify-start">
             <SoulAvatar
               name={(streamingSpeaker || fallbackSoul).name}
               src={(streamingSpeaker || fallbackSoul).avatarUrl}
               size="sm"
             />
-            <div className="rounded-2xl rounded-bl-sm px-4 py-2.5 bg-white dark:bg-[#1C1C22] border border-[#E1E6F0] dark:border-[#272730] shadow-sm">
+            <div className="rounded-2xl rounded-bl-sm px-3.5 py-2 sm:px-4 sm:py-2.5 bg-white dark:bg-[#1C1C22] border border-[#E1E6F0] dark:border-[#272730] shadow-sm">
               {streamingText ? (
                 renderWhatsAppText(streamingText)
               ) : retryStatus ? (
@@ -2740,14 +2798,30 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </div>
         )}
 
-        {isGeneratingVoiceNote && (
-          <div className="flex gap-2.5 max-w-2xl mx-auto justify-start">
+        {isGeneratingChatPhoto && (
+          <div className="flex gap-2 sm:gap-2.5 max-w-2xl mx-auto justify-start">
             <SoulAvatar
               name={(streamingSpeaker || activeSoul)?.name || 'Soul'}
               src={(streamingSpeaker || activeSoul)?.avatarUrl}
               size="sm"
             />
-            <div className="rounded-2xl rounded-bl-sm px-4 py-2.5 bg-white dark:bg-[#1C1C22] border border-[#E1E6F0] dark:border-[#272730] text-[#111318] dark:text-[#F2F2F5] shadow-sm">
+            <div className="rounded-2xl rounded-bl-sm px-3.5 py-2 sm:px-4 sm:py-2.5 bg-white dark:bg-[#1C1C22] border border-[#E1E6F0] dark:border-[#272730] text-[#111318] dark:text-[#F2F2F5] shadow-sm">
+              <div className="flex items-center gap-2 text-xs text-[#5F677A] dark:text-[#9898A6]">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D94A56] shrink-0" />
+                <span>snapping a photo…</span>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {isGeneratingVoiceNote && (
+          <div className="flex gap-2 sm:gap-2.5 max-w-2xl mx-auto justify-start">
+            <SoulAvatar
+              name={(streamingSpeaker || activeSoul)?.name || 'Soul'}
+              src={(streamingSpeaker || activeSoul)?.avatarUrl}
+              size="sm"
+            />
+            <div className="rounded-2xl rounded-bl-sm px-3.5 py-2 sm:px-4 sm:py-2.5 bg-white dark:bg-[#1C1C22] border border-[#E1E6F0] dark:border-[#272730] text-[#111318] dark:text-[#F2F2F5] shadow-sm">
               <div className="flex items-center gap-2 text-xs text-[#5F677A] dark:text-[#9898A6]">
                 <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D94A56] shrink-0" />
                 <span>recording voice note</span>
@@ -2815,35 +2889,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       )}
 
       {/* Sleek Decluttered Composer */}
-      <div className="relative z-10 shrink-0 px-3 sm:px-6 py-2.5 border-t border-[#E1E6F0] dark:border-[#272730] bg-white/95 backdrop-blur dark:bg-[#16161B] space-y-2">
-        {/* Slash Command Autocomplete */}
-        {slashSuggestions.length > 0 && (
-          <div className="max-w-2xl mx-auto rounded-xl border border-[#E1E6F0] dark:border-[#272730] bg-white dark:bg-[#0E0E11] p-1.5 space-y-0.5 text-xs shadow-lg">
-            {slashSuggestions.map((item) => (
-              <button
-                key={item.command}
-                type="button"
-                onClick={() => {
-                  if (item.prompt) {
-                    setDraft(item.prompt);
-                  } else if (item.command === '/ooc') {
-                    setOocMode(true);
-                    setDraft('');
-                  } else {
-                    setDraft(`${item.command} `);
-                  }
-                }}
-                className="w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between hover:bg-[#F4F6FB] dark:hover:bg-[#1C1C22] text-left"
-              >
-                <span>
-                  <strong className="font-mono-tabular text-[#D94A56] mr-2">{item.command}</strong>
-                  <span className="text-[#111318] dark:text-[#F2F2F5]">{item.label}</span>
-                </span>
-                <span className="text-[10px] text-[#5F677A] dark:text-[#9898A6] truncate max-w-[180px]">{item.hint}</span>
-              </button>
-            ))}
-          </div>
-        )}
+      <div className="relative z-10 shrink-0 px-2.5 sm:px-6 py-2 sm:py-2.5 border-t border-[#E1E6F0] dark:border-[#272730] bg-white/95 backdrop-blur dark:bg-[#16161B] space-y-2">
 
         {/* @Mention Autocomplete inside Group Chats */}
         {mentionSuggestions.length > 0 && (
@@ -2951,20 +2997,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   </button>
                 </>
               )}
-
-              {shortcuts.map((sc) => (
-                <button
-                  key={sc.id}
-                  type="button"
-                  onClick={() => {
-                    setDraft(sc.prompt);
-                    setAttachOpen(false);
-                  }}
-                  className="px-2.5 py-1.5 rounded-lg border border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#16161B] text-[#3B4252] dark:text-[#D6D6DF] hover:border-[#D94A56]"
-                >
-                  {sc.label}
-                </button>
-              ))}
             </div>
           </div>
         )}
@@ -3022,12 +3054,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   ? 'Live OOC scene direction…'
                   : isTranscribing
                     ? 'Transcribing voice note…'
-                    : activeGroup
-                      ? `Text ${activeGroup.title}… (@ /)`
-                      : `Text ${activeSoul?.name || 'Soul'}… (/ cmd)`
+                      : activeGroup
+                        ? `Text ${activeGroup.title}…`
+                        : `Text ${activeSoul?.name || 'Soul'}…`
               }
               aria-label="Message input"
-              className="w-full min-h-[44px] max-h-32 resize-none rounded-2xl border border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#0E0E11] px-3.5 py-2.5 text-sm sm:text-[15px] leading-[22px] placeholder:truncate focus:outline-none focus:ring-2 focus:ring-[#D94A56]"
+              className="w-full min-h-[42px] sm:min-h-[44px] max-h-32 resize-none rounded-2xl border border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#0E0E11] px-3 sm:px-3.5 py-2 sm:py-2.5 text-[13.5px] sm:text-[15px] leading-[21px] sm:leading-[22px] placeholder:truncate focus:outline-none focus:ring-2 focus:ring-[#D94A56]"
             />
           </div>
 

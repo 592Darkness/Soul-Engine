@@ -6,7 +6,6 @@ import {
   type CalendarEvent,
   type ChatBranch,
   type ChatMessage,
-  type ChatShortcut,
   type CustomWebhookConfig,
   type DiaryEntry,
   type GitHubConnectorConfig,
@@ -29,7 +28,6 @@ import {
   deleteCalendarEventRow,
   deleteCalendarEventsBatch,
   deleteChatBranchRow,
-  deleteChatShortcutRow,
   deleteDiaryRow,
   deleteGroupCascade,
   deleteGroupMessageRow,
@@ -2087,25 +2085,6 @@ export function useSoulEngineStore(
     }
   };
 
-  const addShortcut = (s: Omit<ChatShortcut, 'id'>) => {
-    const created: ChatShortcut = { ...s, id: uid('sc') };
-    commitState((prev) => ({
-      ...prev,
-      shortcuts: [...prev.shortcuts, created],
-    }));
-    dirtyTrackerRef.current.markShortcutDirty(created.id);
-    scheduleDebouncedCloudSync();
-  };
-
-  const deleteShortcut = (id: string) => {
-    commitState((prev) => ({
-      ...prev,
-      shortcuts: prev.shortcuts.filter((s) => s.id !== id),
-    }));
-    dirtyTrackerRef.current.unmarkShortcut(id);
-    enqueueCloudWrite((client, uidValue) => deleteChatShortcutRow(client, uidValue, id));
-  };
-
   const updateSettings = (patch: Partial<AppSettings>) => {
     commitState((prev) => ({
       ...prev,
@@ -2303,8 +2282,6 @@ export function useSoulEngineStore(
     addPersona,
     updatePersona,
     deletePersona,
-    addShortcut,
-    deleteShortcut,
     updateSettings,
     updateIcsConfig,
     updateGitHubConfig,

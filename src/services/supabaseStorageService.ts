@@ -226,7 +226,7 @@ create trigger on_auth_user_created
   after insert on auth.users
   for each row execute function public.handle_new_user();
 
--- 2. Souls (full personality, psychology, cadence, voice, 2.5D portrait config, proactive rules, permissions)
+-- 2. Souls (full personality, psychology, cadence, voice, portrait config, proactive rules, permissions)
 create table if not exists public.souls (
   id text not null,
   user_id uuid not null references auth.users(id) on delete cascade,

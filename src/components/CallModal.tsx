@@ -483,7 +483,7 @@ export function CallModal({ open, soul, userName, model, onClose }: CallModalPro
           </div>
         </div>
 
-        {/* 2.5D Living Portrait Stage */}
+        {/* Living Portrait Stage */}
         <div className="relative flex-1 bg-[#0B0B0F] dark:bg-[#1A1614]">
           <LivingPortraitStage
             name={soul.name}

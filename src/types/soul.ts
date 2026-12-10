@@ -192,7 +192,7 @@ export interface Soul {
   vocalDelivery?: string;
   voiceLanguage: string;
   clonedVoiceProfile?: string;
-  // 2.5D Living Portrait + Proactive settings
+  // Living Portrait + Proactive settings
   avatarConfig: AvatarConfig;
   proactive: ProactiveConfig;
   permissions?: SoulServicePermissions;

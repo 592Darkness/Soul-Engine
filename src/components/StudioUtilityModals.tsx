@@ -1,21 +1,17 @@
 import React, { useRef, useState } from 'react';
 import {
   Bell,
-  Command,
   Database,
   Download,
   Globe,
   Moon,
-  Plus,
   Settings,
   Sun,
-  Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import type {
   AppSettings,
-  ChatShortcut,
   GeminiModelId,
   Soul,
   SoulEngineState,
@@ -33,154 +29,7 @@ import { HelpTip } from './HelpTip';
 import { TEXT_GENERATION_MODELS } from '../constants/modelRegistry';
 
 // ============================================================================
-// 2. Keyboard Shortcut & Slash Command Cheat Sheet Modal
-// ============================================================================
-export const ShortcutsCheatSheetModal: React.FC<{
-  open: boolean;
-  shortcuts: ChatShortcut[];
-  onAddShortcut: (s: Omit<ChatShortcut, 'id'>) => void;
-  onDeleteShortcut: (id: string) => void;
-  onClose: () => void;
-}> = ({ open, shortcuts, onAddShortcut, onDeleteShortcut, onClose }) => {
-  const [label, setLabel] = useState('');
-  const [command, setCommand] = useState('');
-  const [prompt, setPrompt] = useState('');
-
-  if (!open) return null;
-
-  const builtInCommands = [
-    { cmd: '/ooc <direction>', desc: 'Inject a high-priority Out-of-Character scene cue' },
-    { cmd: '/note <text>', desc: 'Append directly to shared companion notes' },
-  ];
-
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!label.trim() || !prompt.trim()) return;
-    onAddShortcut({
-      label: label.trim(),
-      command: command.trim() || `/${label.trim().toLowerCase().replace(/\s+/g, '')}`,
-      prompt: prompt.trim(),
-    });
-    setLabel('');
-    setCommand('');
-    setPrompt('');
-  };
-
-  return (
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label="Keyboard Shortcuts and Slash Commands"
-      className="fixed inset-0 z-50 bg-slate-900/45 dark:bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
-    >
-      <div className="w-full sm:max-w-lg max-h-[88dvh] rounded-t-3xl sm:rounded-2xl border border-[#E1E6F0] bg-white text-[#111318] dark:border-[#272730] dark:bg-[#16161B] dark:text-[#F2F2F5] flex flex-col overflow-hidden shadow-2xl">
-        <div className="px-5 py-4 border-b border-[#E1E6F0] bg-[#F4F7FC] dark:border-[#272730] dark:bg-[#121217] flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <Command className="w-4 h-4 text-[#D94A56]" />
-            <h2 className="font-display text-base font-semibold">
-              Slash Commands & Shortcuts
-            </h2>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close shortcuts"
-            className="p-2 rounded-xl text-[#5F677A] hover:text-[#111318] hover:bg-slate-900/5 dark:text-[#9898A6] dark:hover:text-[#F2F2F5] dark:hover:bg-[#18181B]"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
-          <div className="space-y-1.5">
-            <div className="font-semibold text-[#5F677A] dark:text-[#9898A6]">Built-in Slash Commands & Hotkeys</div>
-            {builtInCommands.map((item) => (
-              <div
-                key={item.cmd}
-                className="flex items-center justify-between gap-3 rounded-xl border border-[#E1E6F0] bg-[#F4F6FB] dark:border-[#272730] dark:bg-[#0E0E11] px-3 py-2"
-              >
-                <span className="font-mono-tabular font-semibold text-[#C33B47] dark:text-[#D94A56]">{item.cmd}</span>
-                <span className="text-[#5F677A] dark:text-[#9898A6] text-right">{item.desc}</span>
-              </div>
-            ))}
-            <div className="flex items-center justify-between rounded-xl border border-[#E1E6F0] bg-[#F4F6FB] dark:border-[#272730] dark:bg-[#0E0E11] px-3 py-2">
-              <span className="font-mono-tabular font-semibold text-[#111318] dark:text-[#F2F2F5]">Enter / Shift+Enter</span>
-              <span className="text-[#5F677A] dark:text-[#9898A6]">Send text / Insert line break</span>
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="font-semibold text-[#5F677A] dark:text-[#9898A6]">Your Custom Chat Shortcuts</div>
-            {shortcuts.map((sc) => (
-              <div
-                key={sc.id}
-                className="flex items-center justify-between gap-2 rounded-xl border border-[#E1E6F0] bg-[#F4F6FB] dark:border-[#272730] dark:bg-[#0E0E11] px-3 py-2"
-              >
-                <div className="min-w-0">
-                  <span className="font-mono-tabular font-semibold text-[#C33B47] dark:text-[#D94A56] mr-2">
-                    {sc.command}
-                  </span>
-                  <span className="font-medium">{sc.label}</span>
-                  <span className="text-[#5F677A] dark:text-[#9898A6] ml-1.5 truncate">— {sc.prompt}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => onDeleteShortcut(sc.id)}
-                  aria-label={`Delete ${sc.label}`}
-                  className="p-1 text-[#5F677A] hover:text-rose-600 dark:text-[#9898A6] dark:hover:text-red-400 shrink-0"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            ))}
-          </div>
-
-          <form onSubmit={handleSubmit} className="rounded-xl border border-[#E1E6F0] bg-[#F4F6FB] dark:border-[#272730] dark:bg-[#0E0E11] p-3 space-y-2">
-            <div className="font-semibold flex items-center gap-1.5">
-              <Plus className="w-3.5 h-3.5 text-[#D94A56]" />
-              Add Custom Shortcut
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <input
-                type="text"
-                value={label}
-                onChange={(e) => setLabel(e.target.value)}
-                placeholder="Label (e.g. Goodnight)"
-                className="rounded-lg border border-[#D9E0EC] bg-white text-[#111318] dark:border-[#272730] dark:bg-[#16161B] dark:text-[#F2F2F5] px-2.5 py-1.5"
-              />
-              <input
-                type="text"
-                value={command}
-                onChange={(e) => setCommand(e.target.value)}
-                placeholder="/command"
-                className="rounded-lg border border-[#D9E0EC] bg-white text-[#111318] dark:border-[#272730] dark:bg-[#16161B] dark:text-[#F2F2F5] px-2.5 py-1.5 font-mono-tabular"
-              />
-            </div>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={prompt}
-                onChange={(e) => setPrompt(e.target.value)}
-                placeholder="Prompt text..."
-                className="flex-1 rounded-lg border border-[#D9E0EC] bg-white text-[#111318] dark:border-[#272730] dark:bg-[#16161B] dark:text-[#F2F2F5] px-2.5 py-1.5"
-              />
-              <button
-                type="submit"
-                disabled={!label.trim() || !prompt.trim()}
-                className="px-3.5 rounded-lg bg-[#D94A56] text-white font-semibold disabled:opacity-40"
-              >
-                Add
-              </button>
-            </div>
-          </form>
-        </div>
-      </div>
-    </div>
-  );
-};
-
-// ============================================================================
-// 3. System Settings & Database Backup Modal (NO API key fields)
+// System Settings & Database Backup Modal (NO API key fields)
 // ============================================================================
 export const SystemSettingsModal: React.FC<{
   open: boolean;
