@@ -2,7 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { createSoulEngineApp } from '../../server';
+import {
+  createSoulEngineApp,
+  sanitizeStudioImagePrompt,
+  buildCleanStudioAttireFallbackPrompt,
+} from '../../server';
 import {
   SlidingWindowRateLimiter,
   signOAuthStateToken,
@@ -1074,22 +1078,33 @@ test('POST /api/ai/image enforces JWT auth (401), CORS, IDOR, 503 unconfigured c
     await unconfSrv.close();
   }
 
-  // 2. Configured app: test 401, 403 CORS, 403 IDOR, Flux-1-Schnell binary proxy, SDXL fallback, and 429 rate limit
+  // 2. Configured app: test 401, 403 CORS, 403 IDOR, Flux-2-Klein binary proxy, Flux-1-Schnell fallback, and 429 rate limit
   let virtualNow = 1_700_000_000_000;
   const limiter = new SlidingWindowRateLimiter();
   const cfCalls: Array<{ url: string; authHeader: string; body: Record<string, unknown> }> = [];
-  let mode: 'binary-primary' | 'fallback-sdxl' = 'binary-primary';
+  let mode: 'binary-primary' | 'fallback-schnell' = 'binary-primary';
 
   const mockFetch: typeof fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     const headers = new Headers(init?.headers);
     const authHeader = headers.get('Authorization') || '';
-    const parsedBody = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
-    cfCalls.push({ url, authHeader, body: parsedBody });
+    let parsedBody: Record<string, unknown> = {};
+    if (init?.body instanceof FormData) {
+      for (const [key, val] of (init.body as FormData).entries()) {
+        parsedBody[key] = val;
+      }
+    } else if (typeof init?.body === 'string') {
+      try {
+        parsedBody = JSON.parse(init.body);
+      } catch {}
+    }
+    if (url.includes('api.cloudflare.com')) {
+      cfCalls.push({ url, authHeader, body: parsedBody });
+    }
 
-    if (mode === 'fallback-sdxl' && url.includes('flux-1-schnell')) {
+    if (mode === 'fallback-schnell' && url.includes('flux-2-klein-9b')) {
       return new Response(
-        JSON.stringify({ success: false, errors: [{ message: 'Flux temporarily unavailable' }] }),
+        JSON.stringify({ success: false, errors: [{ message: 'Flux 2 Klein temporarily unavailable' }] }),
         { status: 502, headers: { 'Content-Type': 'application/json' } }
       );
     }
@@ -1185,16 +1200,15 @@ test('POST /api/ai/image enforces JWT auth (401), CORS, IDOR, 503 unconfigured c
     };
     assert.equal(okJson.mimeType, 'image/png');
     assert.equal(okJson.imageBase64, expectedBase64);
-    assert.equal(okJson.modelUsed, '@cf/black-forest-labs/flux-1-schnell');
+    assert.equal(okJson.modelUsed, '@cf/black-forest-labs/flux-2-klein-9b');
     assert.equal(okJson.visualSeed, 424242);
     assert.equal(okJson.appliedAnchorSpec, lockedAnchorConfig.visualAnchorSpec);
     assert.equal(cfCalls.length, 1);
     assert.equal(
       cfCalls[0].url,
-      'https://api.cloudflare.com/client/v4/accounts/cf-account-test-1234/ai/run/@cf/black-forest-labs/flux-1-schnell'
+      'https://api.cloudflare.com/client/v4/accounts/cf-account-test-1234/ai/run/@cf/black-forest-labs/flux-2-klein-9b'
     );
     assert.equal(cfCalls[0].authHeader, 'Bearer cf-secret-token-should-never-leak');
-    assert.equal(cfCalls[0].body.steps, 4);
     assert.equal('seed' in cfCalls[0].body, false);
     assert.ok(
       String(cfCalls[0].body.prompt).includes(lockedAnchorConfig.visualAnchorSpec),
@@ -1205,9 +1219,9 @@ test('POST /api/ai/image enforces JWT auth (401), CORS, IDOR, 503 unconfigured c
       'Expected scene prompt to follow visualAnchorSpec'
     );
 
-    // Primary Flux failure triggers SDXL fallback cleanly
+    // Primary Flux-2-Klein failure triggers Flux-1-Schnell fallback cleanly
     cfCalls.length = 0;
-    mode = 'fallback-sdxl';
+    mode = 'fallback-schnell';
     const fallbackRes = await fetch(`${baseUrl}/api/ai/image`, {
       method: 'POST',
       headers: {
@@ -1228,10 +1242,10 @@ test('POST /api/ai/image enforces JWT auth (401), CORS, IDOR, 503 unconfigured c
     };
     assert.equal(fallbackJson.imageBase64, expectedBase64);
     assert.equal(fallbackJson.mimeType, 'image/png');
-    assert.equal(fallbackJson.modelUsed, '@cf/stabilityai/stable-diffusion-xl-base-1.0');
-    assert.equal(cfCalls.length, 2);
-    assert.ok(cfCalls[1].url.endsWith('/ai/run/@cf/stabilityai/stable-diffusion-xl-base-1.0'));
-    assert.equal(cfCalls[1].body.seed, 424242);
+    assert.equal(fallbackJson.modelUsed, '@cf/black-forest-labs/flux-1-schnell');
+    assert.equal(cfCalls.length, 3);
+    assert.ok(cfCalls[2].url.endsWith('/ai/run/@cf/black-forest-labs/flux-1-schnell'));
+    assert.equal('seed' in cfCalls[2].body, false);
 
     // Rate limit enforcement: saturate the 60/min 'ai:user:img-user-1' bucket -> 429 + Retry-After
     mode = 'binary-primary';
@@ -1288,7 +1302,16 @@ test('POST /api/ai/image rejects unlocked/incomplete visual anchors with 400 and
 
   const mockFetch: typeof fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    let body: Record<string, unknown> = {};
+    if (init?.body instanceof FormData) {
+      for (const [key, val] of (init.body as FormData).entries()) {
+        body[key] = val;
+      }
+    } else if (typeof init?.body === 'string') {
+      try {
+        body = JSON.parse(init.body);
+      } catch {}
+    }
     cfRequests.push({ url, body });
     return new Response(samplePngBytes, {
       status: 200,
@@ -1389,7 +1412,6 @@ test('POST /api/ai/image rejects unlocked/incomplete visual anchors with 400 and
       },
       body: JSON.stringify({
         mode: 'profile_and_anchors',
-        model: '@cf/stabilityai/stable-diffusion-xl-base-1.0',
         soulId: 'soul-anchor-1',
         soulName: 'Maren',
         appearance: 'Chestnut bob, hazel eyes, charcoal knit',
@@ -1420,14 +1442,12 @@ test('POST /api/ai/image rejects unlocked/incomplete visual anchors with 400 and
     assert.equal(geminiCalls.length, 1);
     assert.equal(geminiCalls[0].model, 'gemini-3.5-flash-lite');
 
-    // 1 profile generation + 4 torso-up anchor generations = 5 Cloudflare calls, ALL sharing identical deterministic seed
+    // 1 profile generation + 4 torso-up anchor generations = 5 Cloudflare calls
     assert.equal(cfRequests.length, 5);
-    const seeds = new Set(cfRequests.map((c) => c.body.seed));
-    assert.equal(seeds.size, 1);
-    assert.equal(seeds.has(flowAJson.visualSeed), true);
+    assert.ok(cfRequests.every((r) => !('seed' in r.body)));
 
     const anchorPrompts = cfRequests.slice(1).map((c) => String(c.body.prompt));
-    assert.ok(anchorPrompts.every((p) => p.includes('torso-up')));
+    assert.ok(anchorPrompts.every((p) => p.includes('head-and-shoulders')));
     assert.ok(anchorPrompts.some((p) => p.includes('front-facing')));
     assert.ok(anchorPrompts.some((p) => p.includes('left side profile')));
     assert.ok(anchorPrompts.some((p) => p.includes('right side profile')));
@@ -1575,7 +1595,7 @@ test('Visual anchor quadrant splitter & Character Card V2 import/export preserve
   assert.notEqual(importedPartial.soul.avatarConfig.anchorLocked, true);
 });
 
-test('POST /api/ai/image with useFrontAnchorImg2Img prioritizes SDXL, passes Front anchor bytes + seed + visualAnchorSpec, and sets img2imgUsed', async () => {
+test('POST /api/ai/image passes anchor reference images via multipart/form-data (input_image_0) to FLUX.2 when anchor conditioning is enabled and sets multiRefUsed', async () => {
   const samplePngBytes = Buffer.from(
     '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489',
     'hex'
@@ -1585,7 +1605,16 @@ test('POST /api/ai/image with useFrontAnchorImg2Img prioritizes SDXL, passes Fro
 
   const mockFetch: typeof fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    let body: Record<string, unknown> = {};
+    if (init?.body instanceof FormData) {
+      for (const [key, val] of (init.body as FormData).entries()) {
+        body[key] = val;
+      }
+    } else if (typeof init?.body === 'string') {
+      try {
+        body = JSON.parse(init.body);
+      } catch {}
+    }
     cfCalls.push({ url, body });
     return new Response(samplePngBytes, {
       status: 200,
@@ -1638,17 +1667,18 @@ test('POST /api/ai/image with useFrontAnchorImg2Img prioritizes SDXL, passes Fro
       visualSeed?: number;
       appliedAnchorSpec?: string;
       img2imgUsed?: boolean;
+      multiRefUsed?: boolean;
     };
-    assert.equal(json.modelUsed, '@cf/stabilityai/stable-diffusion-xl-base-1.0');
+    assert.equal(json.modelUsed, '@cf/black-forest-labs/flux-2-klein-9b');
     assert.equal(json.visualSeed, 424242);
     assert.equal(json.img2imgUsed, true);
+    assert.equal(json.multiRefUsed, true);
     assert.ok(json.appliedAnchorSpec?.includes('Oval face, amber eyes'));
 
     assert.equal(cfCalls.length, 1);
-    assert.ok(cfCalls[0].url.includes('stable-diffusion-xl-base-1.0'));
-    assert.equal(cfCalls[0].body.seed, 424242);
-    assert.equal(cfCalls[0].body.strength, 0.65);
-    assert.ok(Array.isArray(cfCalls[0].body.image) && (cfCalls[0].body.image as number[]).length > 0);
+    assert.ok(cfCalls[0].url.includes('flux-2-klein-9b'));
+    assert.ok(cfCalls[0].body.input_image_0 !== undefined, 'Expected input_image_0 in FormData');
+    assert.equal('seed' in cfCalls[0].body, false);
     assert.ok(String(cfCalls[0].body.prompt).includes('Oval face, amber eyes, messy espresso bob'));
     assert.ok(String(cfCalls[0].body.prompt).includes('Coffee shop window seat in warm morning rain'));
   } finally {
@@ -1800,7 +1830,7 @@ test('POST /api/ai/anchors/analyze falls back through gemini-3.5-flash-lite -> g
   }
 });
 
-test('POST /api/ai/image trims CF env vars, parses JSON result.image and binary images, falls back on rejected img2img, and surfaces Cloudflare HTTP status errors', async () => {
+test('POST /api/ai/image trims CF env vars, parses JSON result.image and binary images, falls back on rejected multi-reference, and surfaces Cloudflare HTTP status errors', async () => {
   const samplePngBytes = Buffer.from(
     '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489',
     'hex'
@@ -1828,14 +1858,23 @@ test('POST /api/ai/image trims CF env vars, parses JSON result.image and binary 
   process.env.CF_API_TOKEN = ' \tcf-trimmed-token-secret  ';
 
   const cfCalls: Array<{ url: string; authHeader: string; body: Record<string, unknown> }> = [];
-  let scenario: 'flux-json' | 'sdxl-binary-jpeg' | 'img2img-rejected-fallback' | 'all-error' =
+  let scenario: 'flux-json' | 'flux-dev-binary-jpeg' | 'multiref-rejected-fallback' | 'all-error' =
     'flux-json';
 
   const mockFetch: typeof fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     const headers = new Headers(init?.headers);
     const authHeader = headers.get('Authorization') || '';
-    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    let body: Record<string, unknown> = {};
+    if (init?.body instanceof FormData) {
+      for (const [key, val] of (init.body as FormData).entries()) {
+        body[key] = val;
+      }
+    } else if (typeof init?.body === 'string') {
+      try {
+        body = JSON.parse(init.body);
+      } catch {}
+    }
     cfCalls.push({ url, authHeader, body });
 
     if (scenario === 'flux-json') {
@@ -1848,19 +1887,19 @@ test('POST /api/ai/image trims CF env vars, parses JSON result.image and binary 
       );
     }
 
-    if (scenario === 'sdxl-binary-jpeg') {
+    if (scenario === 'flux-dev-binary-jpeg') {
       return new Response(sampleJpegBytes, {
         status: 200,
         headers: { 'Content-Type': 'image/jpeg' },
       });
     }
 
-    if (scenario === 'img2img-rejected-fallback') {
-      if (Array.isArray(body.image)) {
+    if (scenario === 'multiref-rejected-fallback') {
+      if (body.input_image_0 !== undefined) {
         return new Response(
           JSON.stringify({
             success: false,
-            errors: [{ message: 'Invalid img2img dimensions for SDXL' }],
+            errors: [{ message: 'Invalid multi-reference payload for FLUX.2' }],
           }),
           { status: 400, headers: { 'Content-Type': 'application/json' } }
         );
@@ -1911,17 +1950,17 @@ test('POST /api/ai/image trims CF env vars, parses JSON result.image and binary 
     };
     assert.equal(jsonBody.imageBase64, sampleBase64Png);
     assert.equal(jsonBody.mimeType, 'image/png');
-    assert.equal(jsonBody.modelUsed, '@cf/black-forest-labs/flux-1-schnell');
+    assert.equal(jsonBody.modelUsed, '@cf/black-forest-labs/flux-2-klein-9b');
     assert.equal(
       cfCalls[0].url,
-      'https://api.cloudflare.com/client/v4/accounts/cf-trimmed-acct-9999/ai/run/@cf/black-forest-labs/flux-1-schnell'
+      'https://api.cloudflare.com/client/v4/accounts/cf-trimmed-acct-9999/ai/run/@cf/black-forest-labs/flux-2-klein-9b'
     );
     assert.equal(cfCalls[0].authHeader, 'Bearer cf-trimmed-token-secret');
     assert.equal('seed' in cfCalls[0].body, false);
 
-    // 2. Binary image/jpeg response from SDXL
+    // 2. Binary image/jpeg response from FLUX.2 Dev
     cfCalls.length = 0;
-    scenario = 'sdxl-binary-jpeg';
+    scenario = 'flux-dev-binary-jpeg';
     const binRes = await fetch(`${baseUrl}/api/ai/image`, {
       method: 'POST',
       headers: {
@@ -1930,7 +1969,7 @@ test('POST /api/ai/image trims CF env vars, parses JSON result.image and binary 
       },
       body: JSON.stringify({
         mode: 'scene',
-        model: '@cf/stabilityai/stable-diffusion-xl-base-1.0',
+        model: '@cf/black-forest-labs/flux-2-dev',
         prompt: 'Morning studio portrait',
         anchorConfig: lockedAnchorConfig,
       }),
@@ -1944,12 +1983,11 @@ test('POST /api/ai/image trims CF env vars, parses JSON result.image and binary 
     };
     assert.equal(binBody.imageBase64, sampleBase64Jpeg);
     assert.equal(binBody.mimeType, 'image/jpeg');
-    assert.equal(binBody.modelUsed, '@cf/stabilityai/stable-diffusion-xl-base-1.0');
-    assert.equal(binBody.img2imgUsed, false);
+    assert.equal(binBody.modelUsed, '@cf/black-forest-labs/flux-2-dev');
 
-    // 3. Rejected SDXL img2img falls back automatically to clean text+seed generation
+    // 3. Rejected FLUX.2 multi-ref form-data falls back automatically to clean text JSON generation
     cfCalls.length = 0;
-    scenario = 'img2img-rejected-fallback';
+    scenario = 'multiref-rejected-fallback';
     const fallbackRes = await fetch(`${baseUrl}/api/ai/image`, {
       method: 'POST',
       headers: {
@@ -1958,7 +1996,7 @@ test('POST /api/ai/image trims CF env vars, parses JSON result.image and binary 
       },
       body: JSON.stringify({
         mode: 'scene',
-        model: '@cf/stabilityai/stable-diffusion-xl-base-1.0',
+        model: '@cf/black-forest-labs/flux-2-dev',
         prompt: 'Rooftop evening light',
         useFrontAnchorImg2Img: true,
         anchorConfig: lockedAnchorConfig,
@@ -1969,18 +2007,16 @@ test('POST /api/ai/image trims CF env vars, parses JSON result.image and binary 
       imageBase64?: string;
       modelUsed?: string;
       img2imgUsed?: boolean;
+      multiRefUsed?: boolean;
       visualSeed?: number;
     };
     assert.equal(fbBody.imageBase64, sampleBase64Png);
-    assert.equal(fbBody.modelUsed, '@cf/stabilityai/stable-diffusion-xl-base-1.0');
-    assert.equal(fbBody.img2imgUsed, false);
-    assert.equal(fbBody.visualSeed, 777111);
+    assert.equal(fbBody.modelUsed, '@cf/black-forest-labs/flux-2-dev');
+    assert.equal(fbBody.multiRefUsed, false);
     assert.equal(cfCalls.length, 2);
-    assert.ok(Array.isArray(cfCalls[0].body.image));
-    assert.equal(cfCalls[0].body.strength, 0.65);
-    assert.equal(cfCalls[1].body.image, undefined);
-    assert.equal(cfCalls[1].body.strength, undefined);
-    assert.equal(cfCalls[1].body.seed, 777111);
+    assert.ok(cfCalls[0].body.input_image_0 !== undefined);
+    assert.equal(cfCalls[1].body.input_image_0, undefined);
+    assert.equal('seed' in cfCalls[1].body, false);
 
     // 4. Upstream error surfaces HTTP status + Cloudflare message clearly
     cfCalls.length = 0;
@@ -2009,6 +2045,7 @@ test('POST /api/ai/image trims CF env vars, parses JSON result.image and binary 
     else process.env.CF_API_TOKEN = prevApiToken;
   }
 });
+
 
 test('POST /api/ai/anchors/analyze succeeds in text-only mode (0 images + appearance text) and normalizes application/octet-stream Supabase Storage images to image/webp for Gemini Vision', async () => {
   const capturedParts: Array<Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>> = [];
@@ -2269,7 +2306,49 @@ test('POST /api/ai/anchors/analyze accepts data:image/jpeg;base64 payloads direc
   }
 });
 
-test("POST /api/ai/image omits seed from @cf/black-forest-labs/flux-1-schnell, passes seed to SDXL, and retries without seed on unevaluated properties 'seed' errors", async () => {
+test('POST /api/ai/image rejects deprecated SDXL with 400, sanitizes studio prompts, retries 400 NSFW with clean studio attire, and omits seed from FLUX models', async () => {
+  // 1. Direct unit verification of sanitizeStudioImagePrompt
+  const rawSpicyPrompt =
+    'torso-up portrait in lace-trim dress with sheer boudoir styling and off-shoulder neckline, sensual seductive gaze, bare cleavage and nude lips';
+  const sanitized = sanitizeStudioImagePrompt(rawSpicyPrompt);
+  assert.equal(sanitized.includes('torso-up'), false);
+  assert.equal(sanitized.includes('lace-trim'), false);
+  assert.equal(sanitized.includes('lace'), false);
+  assert.equal(sanitized.includes('off-shoulder'), false);
+  assert.ok(sanitized.includes('head-and-shoulders'));
+  assert.ok(sanitized.includes('tailored'));
+  assert.ok(sanitized.includes('knit'));
+  for (const forbidden of [
+    'lingerie',
+    'boudoir',
+    'sensual',
+    'seductive',
+    'nude',
+    'naked',
+    'bare',
+    'cleavage',
+    'sheer',
+  ]) {
+    assert.equal(new RegExp(`\\b${forbidden}\\b`, 'i').test(sanitized), false);
+  }
+
+  // 2. Direct unit verification of buildCleanStudioAttireFallbackPrompt
+  const fallbackPrompt = buildCleanStudioAttireFallbackPrompt({
+    soulName: 'Soren',
+    lockedSpec:
+      'Chiseled jawline, slate blue eyes, messy jet-black undercut, lace-trim collar with boudoir flair.',
+  });
+  assert.ok(fallbackPrompt.includes('Portrait of Soren'));
+  assert.ok(fallbackPrompt.includes('Chiseled jawline'));
+  assert.ok(fallbackPrompt.includes('slate blue eyes'));
+  assert.ok(
+    fallbackPrompt.includes(
+      'wearing a simple dark studio top, head-and-shoulders studio portrait against a neutral gray background'
+    )
+  );
+  assert.equal(fallbackPrompt.includes('boudoir'), false);
+  assert.equal(fallbackPrompt.includes('lace-trim'), false);
+
   const samplePngBytes = Buffer.from(
     '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489',
     'hex'
@@ -2289,19 +2368,28 @@ test("POST /api/ai/image omits seed from @cf/black-forest-labs/flux-1-schnell, p
   };
 
   const cfCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
-  let rejectSdxlSeedOnce = false;
+  let triggerNsfwRejectOnce = false;
 
   const mockFetch: typeof fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    let body: Record<string, unknown> = {};
+    if (init?.body instanceof FormData) {
+      for (const [key, val] of (init.body as FormData).entries()) {
+        body[key] = val;
+      }
+    } else if (typeof init?.body === 'string') {
+      try {
+        body = JSON.parse(init.body);
+      } catch {}
+    }
     cfCalls.push({ url, body });
 
-    if (rejectSdxlSeedOnce && typeof body.seed === 'number') {
-      rejectSdxlSeedOnce = false;
+    if (triggerNsfwRejectOnce) {
+      triggerNsfwRejectOnce = false;
       return new Response(
         JSON.stringify({
           success: false,
-          errors: [{ message: "Additional or unevaluated properties 'seed' at '/' not allowed" }],
+          errors: [{ message: 'Input prompt contains NSFW content' }],
         }),
         { status: 400, headers: { 'Content-Type': 'application/json' } }
       );
@@ -2326,7 +2414,27 @@ test("POST /api/ai/image omits seed from @cf/black-forest-labs/flux-1-schnell, p
 
   const { baseUrl, close } = await startEphemeralServer(app);
   try {
-    // 1. Flux.1 Schnell never receives seed (only { prompt, steps }) even when visualSeed is locked
+    // 3. Deprecated SDXL model ID is rejected with 400 and clear error
+    const deprecatedRes = await fetch(`${baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer flux-seed-jwt',
+      },
+      body: JSON.stringify({
+        mode: 'scene',
+        model: '@cf/stabilityai/stable-diffusion-xl-base-1.0',
+        prompt: 'Reading quietly in study',
+        anchorConfig: lockedAnchorConfig,
+      }),
+    });
+    assert.equal(deprecatedRes.status, 400);
+    const depJson = (await deprecatedRes.json()) as { error?: string };
+    assert.ok(depJson.error?.includes('Unsupported Cloudflare image generation model'));
+    assert.ok(depJson.error?.includes('FLUX.2 Klein 9B'));
+
+    // 4. Flux.1 Schnell never receives seed (only { prompt, steps })
+    cfCalls.length = 0;
     const fluxRes = await fetch(`${baseUrl}/api/ai/image`, {
       method: 'POST',
       headers: {
@@ -2336,7 +2444,7 @@ test("POST /api/ai/image omits seed from @cf/black-forest-labs/flux-1-schnell, p
       body: JSON.stringify({
         mode: 'scene',
         model: '@cf/black-forest-labs/flux-1-schnell',
-        prompt: 'Rainy cafe window seat',
+        prompt: 'Rainy cafe window seat with lace-trim curtains',
         steps: 4,
         anchorConfig: lockedAnchorConfig,
       }),
@@ -2347,11 +2455,12 @@ test("POST /api/ai/image omits seed from @cf/black-forest-labs/flux-1-schnell, p
     assert.deepEqual(Object.keys(cfCalls[0].body).sort(), ['prompt', 'steps']);
     assert.equal('seed' in cfCalls[0].body, false);
     assert.equal(cfCalls[0].body.steps, 4);
+    assert.ok(String(cfCalls[0].body.prompt).includes('tailored curtains'));
 
-    // 2. SDXL receives seed by default, and retries without seed if Cloudflare returns unevaluated properties 'seed'
+    // 5. Cloudflare 400 NSFW error triggers automatic retry once with clean studio attire fallback prompt
     cfCalls.length = 0;
-    rejectSdxlSeedOnce = true;
-    const sdxlRes = await fetch(`${baseUrl}/api/ai/image`, {
+    triggerNsfwRejectOnce = true;
+    const nsfwRetryRes = await fetch(`${baseUrl}/api/ai/image`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -2359,16 +2468,21 @@ test("POST /api/ai/image omits seed from @cf/black-forest-labs/flux-1-schnell, p
       },
       body: JSON.stringify({
         mode: 'scene',
-        model: '@cf/stabilityai/stable-diffusion-xl-base-1.0',
-        prompt: 'Warm lantern library corner',
+        soulName: 'Aria',
+        model: '@cf/black-forest-labs/flux-2-klein-9b',
+        prompt: 'Glamour editorial photo shoot',
         anchorConfig: lockedAnchorConfig,
       }),
     });
-    assert.equal(sdxlRes.status, 200);
+    assert.equal(nsfwRetryRes.status, 200);
     assert.equal(cfCalls.length, 2);
-    assert.equal(cfCalls[0].body.seed, 445566);
-    assert.equal('seed' in cfCalls[1].body, false);
-    assert.ok(cfCalls[1].url.endsWith('/ai/run/@cf/stabilityai/stable-diffusion-xl-base-1.0'));
+    // Call 1 was flagged NSFW
+    // Call 2 automatically retried with clean studio attire fallback prompt
+    assert.ok(
+      String(cfCalls[1].body.prompt).includes(
+        'wearing a simple dark studio top, head-and-shoulders studio portrait against a neutral gray background'
+      )
+    );
   } finally {
     await close();
   }

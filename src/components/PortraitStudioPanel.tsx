@@ -59,11 +59,12 @@ import { HelpTip } from './HelpTip';
 export type PortraitTab = 'upload' | 'scene' | 'presets';
 
 const FREE_AI_MODELS = [
-  { id: '@cf/black-forest-labs/flux-1-schnell', label: 'Flux.1 Schnell (Fast)' },
-  { id: '@cf/stabilityai/stable-diffusion-xl-base-1.0', label: 'SDXL 1.0 (Detailed)' },
+  { id: '@cf/black-forest-labs/flux-2-klein-9b', label: 'FLUX.2 Klein 9B (Balanced + Anchor Ref)' },
+  { id: '@cf/black-forest-labs/flux-2-dev', label: 'FLUX.2 Dev (Max Realism + Anchor Ref)' },
+  { id: '@cf/black-forest-labs/flux-1-schnell', label: 'FLUX.1 Schnell (Ultra-Fast Text)' },
 ] as const;
 
-const SDXL_MODEL_ID = '@cf/stabilityai/stable-diffusion-xl-base-1.0';
+const DEFAULT_FLUX_MODEL_ID = '@cf/black-forest-labs/flux-2-klein-9b';
 
 interface StagedTurnaroundSheet {
   crops: Record<TurnaroundQuadrantId, TurnaroundQuadrantCrop>;
@@ -97,7 +98,7 @@ export const PortraitStudioPanel: React.FC<{
   const [savingGenerated, setSavingGenerated] = useState(false);
   const [anchorBusyLabel, setAnchorBusyLabel] = useState<string | null>(null);
   const [copiedTurnaround, setCopiedTurnaround] = useState(false);
-  const [useFrontImg2Img, setUseFrontImg2Img] = useState(false);
+  const [useFrontImg2Img, setUseFrontImg2Img] = useState(() => Boolean(soul.avatarConfig?.anchorLocked));
   const [stagedSheet, setStagedSheet] = useState<StagedTurnaroundSheet | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -111,6 +112,12 @@ export const PortraitStudioPanel: React.FC<{
     seed?: number;
   } | null>(null);
   const generateAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    if (soul.avatarConfig?.anchorLocked) {
+      setUseFrontImg2Img(true);
+    }
+  }, [soul.avatarConfig?.anchorLocked]);
 
   useEffect(() => {
     setPromptDirty(false);
@@ -379,7 +386,7 @@ export const PortraitStudioPanel: React.FC<{
         visualSeed: resolvedSeed,
         portraitImage: portraitPayload,
         angles: [...ANCHOR_ANGLES],
-        model: SDXL_MODEL_ID,
+        model: DEFAULT_FLUX_MODEL_ID,
         steps: 4,
         signal: ac.signal,
       });
@@ -870,7 +877,7 @@ export const PortraitStudioPanel: React.FC<{
         prompt: clean,
         soulId: apiSoulId,
         soulName: soul.name,
-        model: useFrontImg2Img ? SDXL_MODEL_ID : selectedModel,
+        model: selectedModel,
         steps: 4,
         anchorConfig: {
           anchors: soul.avatarConfig?.anchors,
@@ -1143,14 +1150,8 @@ export const PortraitStudioPanel: React.FC<{
             <div className="flex flex-wrap items-center gap-2">
               <select
                 aria-label="Scene image model"
-                value={useFrontImg2Img ? SDXL_MODEL_ID : selectedModel}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setSelectedModel(val);
-                  if (val !== SDXL_MODEL_ID) {
-                    setUseFrontImg2Img(false);
-                  }
-                }}
+                value={selectedModel}
+                onChange={(e) => setSelectedModel(e.target.value)}
                 className="min-h-[38px] rounded-xl border border-[#D9E0EC] bg-white text-[#111318] dark:border-[#272730] dark:bg-[#0E0E11] dark:text-[#F2F2F5] px-2.5 text-xs font-medium focus:outline-none focus:border-[#D94A56]"
               >
                 {FREE_AI_MODELS.map((m) => (
@@ -1186,16 +1187,10 @@ export const PortraitStudioPanel: React.FC<{
                   <input
                     type="checkbox"
                     checked={useFrontImg2Img}
-                    onChange={(e) => {
-                      const checked = e.target.checked;
-                      setUseFrontImg2Img(checked);
-                      if (checked) {
-                        setSelectedModel(SDXL_MODEL_ID);
-                      }
-                    }}
+                    onChange={(e) => setUseFrontImg2Img(e.target.checked)}
                     className="rounded border-[#D9E0EC] text-[#D94A56] focus:ring-[#D94A56]"
                   />
-                  <span>Condition generation using Front studio anchor (SDXL img2img)</span>
+                  <span>Lock Face &amp; Hair to Studio Anchors (FLUX.2 Multi-Ref)</span>
                 </label>
                 <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/5 px-3 py-2 text-[11px] text-[#5F677A] dark:text-[#9898A6]">
                   <span className="font-semibold text-emerald-700 dark:text-emerald-400">

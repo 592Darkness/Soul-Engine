@@ -354,9 +354,14 @@ export interface SoulEngineAppOptions {
   cloudflareConfig?: { accountId?: string; apiToken?: string };
 }
 
-const CF_FLUX_SCHNELL_MODEL = '@cf/black-forest-labs/flux-1-schnell';
-const CF_SDXL_MODEL = '@cf/stabilityai/stable-diffusion-xl-base-1.0';
-const ALLOWED_CF_IMAGE_MODELS = new Set<string>([CF_FLUX_SCHNELL_MODEL, CF_SDXL_MODEL]);
+const CF_FLUX_2_KLEIN_MODEL = '@cf/black-forest-labs/flux-2-klein-9b';
+const CF_FLUX_2_DEV_MODEL = '@cf/black-forest-labs/flux-2-dev';
+const CF_FLUX_1_SCHNELL_MODEL = '@cf/black-forest-labs/flux-1-schnell';
+const ALLOWED_CF_IMAGE_MODELS = new Set<string>([
+  CF_FLUX_2_KLEIN_MODEL,
+  CF_FLUX_2_DEV_MODEL,
+  CF_FLUX_1_SCHNELL_MODEL,
+]);
 
 const STREAM_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 
@@ -503,6 +508,63 @@ export async function graduateMemoriesToLorebook(
 }
 
 export const graduateMemoriesToLorebookServer = graduateMemoriesToLorebook;
+
+export function sanitizeStudioImagePrompt(prompt: string): string {
+  if (!prompt || typeof prompt !== 'string') return '';
+  let sanitized = prompt;
+
+  // 1. lace-trim / lace -> tailored
+  sanitized = sanitized.replace(/\blace(?:-|\s+)?trim\b/gi, 'tailored');
+  sanitized = sanitized.replace(/\blace\b/gi, 'tailored');
+
+  // 2. off-shoulder / off-the-shoulder -> knit
+  sanitized = sanitized.replace(/\boff(?:-|\s+)?(?:the(?:-|\s+)?)?shoulder\b/gi, 'knit');
+
+  // 3. torso-up / torso up -> head-and-shoulders
+  sanitized = sanitized.replace(/\btorso(?:-|\s+)?up\b/gi, 'head-and-shoulders');
+
+  // 4. Strip potentially flagged words: lingerie, boudoir, sensual, seductive, nude, naked, bare, cleavage, sheer
+  sanitized = sanitized.replace(
+    /\b(lingerie|boudoir|sensual|seductive|nude|naked|bare|cleavage|sheer)\b/gi,
+    ''
+  );
+
+  // Clean up punctuation artifacts and extra whitespace
+  return sanitized
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\s*,\s*,+/g, ',')
+    .replace(/\s*,\s*\./g, '.')
+    .replace(/(^|\n)\s*,\s*/g, '$1')
+    .replace(/\s*,\s*($|\n)/g, '$1')
+    .trim();
+}
+
+export function isCloudflareNsfwError(errorMessage: string): boolean {
+  return /nsfw/i.test(errorMessage);
+}
+
+export function buildCleanStudioAttireFallbackPrompt(params: {
+  soulName?: string;
+  lockedSpec?: string;
+  appearance?: string;
+}): string {
+  const source = params.lockedSpec || params.appearance || '';
+  const sanitized = sanitizeStudioImagePrompt(source);
+
+  // Extract core facial, hair, and eye descriptors from clauses
+  const clauses = sanitized.split(/[,.;\n]+/).map((c) => c.trim()).filter(Boolean);
+  const facialKeywords =
+    /\b(face|jaw|jawline|cheek|cheekbone|skin|eye|eyes|iris|brow|eyebrow|nose|lip|lips|hair|bob|curls|curly|wavy|straight|bangs|braid|ponytail|freckle|freckles|complexion|undertone|glance|gaze|features)\b/i;
+  const clothingKeywords =
+    /\b(dress|skirt|shirt|top|suit|jacket|coat|hoodie|sweater|knit|blazer|turtleneck|corset|strap|fabric|attire|outfit|collar|cleavage|waist|hips|legs|torso|tailored)\b/i;
+
+  const relevant = clauses.filter((c) => facialKeywords.test(c) && !clothingKeywords.test(c));
+  const coreDesc = relevant.length > 0 ? relevant.join(', ') : sanitized.slice(0, 300);
+
+  const prefix = params.soulName ? `Portrait of ${params.soulName.trim()}` : 'Studio portrait';
+  const descPart = coreDesc ? `${prefix}, ${coreDesc}` : prefix;
+  return `${descPart}, wearing a simple dark studio top, head-and-shoulders studio portrait against a neutral gray background`;
+}
 
 export function createSoulEngineApp(options?: SoulEngineAppOptions) {
   const app = express();
@@ -2221,14 +2283,18 @@ function extractCloudflareJsonErrorDetail(errJson: unknown): string {
   return '';
 }
 
+interface CloudflareReferenceImage {
+  buffer: Buffer;
+  mimeType?: string;
+}
+
 async function attemptSingleCloudflareImageRequest(params: {
   accountId: string;
   apiToken: string;
   model: string;
   prompt: string;
-  steps: number;
-  seed?: number;
-  initImageBytes?: number[];
+  steps?: number;
+  referenceImages?: CloudflareReferenceImage[];
   signal: AbortSignal;
   fetchFn: typeof fetch;
 }): Promise<
@@ -2237,6 +2303,7 @@ async function attemptSingleCloudflareImageRequest(params: {
       imageBase64: string;
       mimeType: string;
       modelUsed: string;
+      multiRefUsed: boolean;
       img2imgUsed: boolean;
     }
   | {
@@ -2256,36 +2323,54 @@ async function attemptSingleCloudflareImageRequest(params: {
     ? AbortSignal.any([params.signal, timeoutSignal])
     : timeoutSignal;
 
-  const usingImg2Img =
-    params.model === CF_SDXL_MODEL &&
-    Array.isArray(params.initImageBytes) &&
-    params.initImageBytes.length > 0;
+  const supportsMultiRef =
+    (params.model === CF_FLUX_2_KLEIN_MODEL || params.model === CF_FLUX_2_DEV_MODEL) &&
+    Array.isArray(params.referenceImages) &&
+    params.referenceImages.length > 0;
 
   const cfUrl = `https://api.cloudflare.com/client/v4/accounts/${params.accountId}/ai/run/${params.model}`;
-  const cfBody: Record<string, unknown> =
-    params.model === CF_FLUX_SCHNELL_MODEL
-      ? {
-          prompt: params.prompt,
-          steps: params.steps,
-        }
-      : {
-          prompt: params.prompt,
-          num_steps: Math.max(4, Math.min(20, params.steps * 5)),
-          ...(typeof params.seed === 'number' ? { seed: params.seed } : {}),
-          ...(usingImg2Img ? { image: params.initImageBytes, strength: 0.65 } : {}),
-        };
 
   let upstreamRes: Response;
   try {
-    upstreamRes = await params.fetchFn(cfUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${params.apiToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(cfBody),
-      signal: requestSignal,
-    });
+    if (supportsMultiRef) {
+      const formData = new FormData();
+      formData.append('prompt', params.prompt);
+      params.referenceImages!.slice(0, 2).forEach((ref, idx) => {
+        const mime = ref.mimeType || 'image/jpeg';
+        const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
+        const blob = new Blob([ref.buffer as unknown as BlobPart], { type: mime });
+        formData.append(`input_image_${idx}`, blob, `input_image_${idx}.${ext}`);
+      });
+
+      upstreamRes = await params.fetchFn(cfUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${params.apiToken}`,
+        },
+        body: formData,
+        signal: requestSignal,
+      });
+    } else {
+      const cfBody: Record<string, unknown> =
+        params.model === CF_FLUX_1_SCHNELL_MODEL
+          ? {
+              prompt: params.prompt,
+              steps: params.steps ?? 4,
+            }
+          : {
+              prompt: params.prompt,
+            };
+
+      upstreamRes = await params.fetchFn(cfUrl, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${params.apiToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(cfBody),
+        signal: requestSignal,
+      });
+    }
   } catch (fetchErr) {
     if (params.signal.aborted || isAbortError(fetchErr)) {
       throw new CloudflareProxyError('Request aborted.', 499);
@@ -2326,7 +2411,7 @@ async function attemptSingleCloudflareImageRequest(params: {
 
     return {
       ok: false,
-      status: upstreamRes.status === 429 ? 429 : 502,
+      status: upstreamRes.status === 429 ? 429 : upstreamRes.status === 400 ? 400 : 502,
       upstreamStatus: upstreamRes.status,
       error: cleanDetail
         ? `Cloudflare Workers AI error (HTTP ${upstreamRes.status}): ${cleanDetail}`
@@ -2378,7 +2463,8 @@ async function attemptSingleCloudflareImageRequest(params: {
       imageBase64: cleanBase64,
       mimeType: detectImageMimeType(probeBuf, prefixMatch?.[1]),
       modelUsed: params.model,
-      img2imgUsed: usingImg2Img,
+      multiRefUsed: supportsMultiRef,
+      img2imgUsed: supportsMultiRef,
     };
   }
 
@@ -2415,7 +2501,8 @@ async function attemptSingleCloudflareImageRequest(params: {
               prefixMatch?.[1]
             ),
             modelUsed: params.model,
-            img2imgUsed: usingImg2Img,
+            multiRefUsed: supportsMultiRef,
+            img2imgUsed: supportsMultiRef,
           };
         }
       }
@@ -2440,17 +2527,9 @@ async function attemptSingleCloudflareImageRequest(params: {
     imageBase64: imgBuffer.toString('base64'),
     mimeType: detectImageMimeType(imgBuffer, contentType),
     modelUsed: params.model,
-    img2imgUsed: usingImg2Img,
+    multiRefUsed: supportsMultiRef,
+    img2imgUsed: supportsMultiRef,
   };
-}
-
-function isCloudflareSeedSchemaError(errorMessage: string): boolean {
-  const lower = errorMessage.toLowerCase();
-  return (
-    (lower.includes('unevaluated properties') && lower.includes('seed')) ||
-    (lower.includes('additional') && lower.includes('seed') && lower.includes('not allowed')) ||
-    (lower.includes("'seed'") && lower.includes('not allowed'))
-  );
 }
 
 async function runCloudflareImageGeneration(params: {
@@ -2458,109 +2537,116 @@ async function runCloudflareImageGeneration(params: {
   apiToken: string;
   prompt: string;
   candidateModels: string[];
-  steps: number;
+  steps?: number;
   seed?: number;
-  initImageBytes?: number[];
+  referenceImages?: CloudflareReferenceImage[];
+  nsfwFallbackPrompt?: string;
   signal: AbortSignal;
   fetchFn: typeof fetch;
-}): Promise<{ imageBase64: string; mimeType: string; modelUsed: string; img2imgUsed: boolean }> {
-  const boundedPrompt = params.prompt.replace(/\s+/g, ' ').trim().slice(0, 2000);
+}): Promise<{
+  imageBase64: string;
+  mimeType: string;
+  modelUsed: string;
+  multiRefUsed: boolean;
+  img2imgUsed: boolean;
+}> {
+  const boundedPrompt = sanitizeStudioImagePrompt(params.prompt).slice(0, 2000);
   let lastStatus = 502;
   let lastError = 'Cloudflare Workers AI image generation failed.';
 
-  const attemptWithSeedGuard = async (
+  const executeWithNsfwRetry = async (
     reqParams: Parameters<typeof attemptSingleCloudflareImageRequest>[0]
   ) => {
-    const firstAttempt = await attemptSingleCloudflareImageRequest(reqParams);
-    if (
-      !firstAttempt.ok &&
-      !firstAttempt.authFatal &&
-      typeof reqParams.seed === 'number' &&
-      isCloudflareSeedSchemaError(firstAttempt.error)
-    ) {
-      return attemptSingleCloudflareImageRequest({
+    let res = await attemptSingleCloudflareImageRequest(reqParams);
+    if (!res.ok && !res.authFatal && isCloudflareNsfwError(res.error) && params.nsfwFallbackPrompt) {
+      console.warn(
+        '[CloudflareImage] Upstream flagged prompt as NSFW; retrying with clean studio-attire fallback prompt.'
+      );
+      const sanitizedFallback = sanitizeStudioImagePrompt(params.nsfwFallbackPrompt).slice(0, 2000);
+      res = await attemptSingleCloudflareImageRequest({
         ...reqParams,
-        seed: undefined,
+        prompt: sanitizedFallback,
       });
     }
-    return firstAttempt;
+    return res;
   };
 
   for (const candidateModel of params.candidateModels) {
-    const canTryImg2Img =
-      candidateModel === CF_SDXL_MODEL &&
-      Array.isArray(params.initImageBytes) &&
-      params.initImageBytes.length > 0;
+    const isMultiRefModel =
+      (candidateModel === CF_FLUX_2_KLEIN_MODEL || candidateModel === CF_FLUX_2_DEV_MODEL) &&
+      Array.isArray(params.referenceImages) &&
+      params.referenceImages.length > 0;
 
-    if (canTryImg2Img) {
-      const img2imgAttempt = await attemptWithSeedGuard({
+    if (isMultiRefModel) {
+      // 1. Try multipart/form-data with input_image_0 (and input_image_1)
+      const multiRefAttempt = await executeWithNsfwRetry({
         accountId: params.accountId,
         apiToken: params.apiToken,
         model: candidateModel,
         prompt: boundedPrompt,
         steps: params.steps,
-        seed: params.seed,
-        initImageBytes: params.initImageBytes,
+        referenceImages: params.referenceImages,
         signal: params.signal,
         fetchFn: params.fetchFn,
       });
 
-      if (img2imgAttempt.ok) {
+      if (multiRefAttempt.ok) {
         return {
-          imageBase64: img2imgAttempt.imageBase64,
-          mimeType: img2imgAttempt.mimeType,
-          modelUsed: img2imgAttempt.modelUsed,
+          imageBase64: multiRefAttempt.imageBase64,
+          mimeType: multiRefAttempt.mimeType,
+          modelUsed: multiRefAttempt.modelUsed,
+          multiRefUsed: true,
           img2imgUsed: true,
         };
       }
 
-      if (img2imgAttempt.authFatal) {
-        throw new CloudflareProxyError(img2imgAttempt.error, 502);
+      if (multiRefAttempt.authFatal) {
+        throw new CloudflareProxyError(multiRefAttempt.error, 502);
       }
 
-      lastStatus = img2imgAttempt.status;
-      lastError = img2imgAttempt.error;
+      lastStatus = multiRefAttempt.status;
+      lastError = multiRefAttempt.error;
 
-      // Automatically fall back to clean text + seed generation if SDXL rejected img2img
-      if (img2imgAttempt.upstreamStatus !== 429) {
-        const cleanRetry = await attemptWithSeedGuard({
+      // 2. Automatically fall back to clean text JSON { prompt } on the same model if multi-reference form-data fails
+      if (multiRefAttempt.upstreamStatus !== 429) {
+        const textFallbackAttempt = await executeWithNsfwRetry({
           accountId: params.accountId,
           apiToken: params.apiToken,
           model: candidateModel,
           prompt: boundedPrompt,
           steps: params.steps,
-          seed: params.seed,
           signal: params.signal,
           fetchFn: params.fetchFn,
         });
 
-        if (cleanRetry.ok) {
+        if (textFallbackAttempt.ok) {
           return {
-            imageBase64: cleanRetry.imageBase64,
-            mimeType: cleanRetry.mimeType,
-            modelUsed: cleanRetry.modelUsed,
+            imageBase64: textFallbackAttempt.imageBase64,
+            mimeType: textFallbackAttempt.mimeType,
+            modelUsed: textFallbackAttempt.modelUsed,
+            multiRefUsed: false,
             img2imgUsed: false,
           };
         }
 
-        if (cleanRetry.authFatal) {
-          throw new CloudflareProxyError(cleanRetry.error, 502);
+        if (textFallbackAttempt.authFatal) {
+          throw new CloudflareProxyError(textFallbackAttempt.error, 502);
         }
 
-        lastStatus = cleanRetry.status;
-        lastError = cleanRetry.error;
+        lastStatus = textFallbackAttempt.status;
+        lastError = textFallbackAttempt.error;
       }
 
       continue;
     }
 
-    const attempt = await attemptWithSeedGuard({
+    // Standard text-to-image attempt (e.g. FLUX.1 Schnell or FLUX.2 without reference images)
+    const attempt = await executeWithNsfwRetry({
       accountId: params.accountId,
       apiToken: params.apiToken,
       model: candidateModel,
       prompt: boundedPrompt,
       steps: params.steps,
-      seed: params.seed,
       signal: params.signal,
       fetchFn: params.fetchFn,
     });
@@ -2570,6 +2656,7 @@ async function runCloudflareImageGeneration(params: {
         imageBase64: attempt.imageBase64,
         mimeType: attempt.mimeType,
         modelUsed: attempt.modelUsed,
+        multiRefUsed: false,
         img2imgUsed: false,
       };
     }
@@ -2816,19 +2903,23 @@ app.post('/api/ai/image', aiRateLimit, async (req, res) => {
         ? Math.min(8, Math.max(1, Math.round(parsedSteps)))
         : 4;
 
-    let candidateModels: string[] = [CF_FLUX_SCHNELL_MODEL, CF_SDXL_MODEL];
+    let candidateModels: string[] = [CF_FLUX_2_KLEIN_MODEL, CF_FLUX_1_SCHNELL_MODEL];
     if (body.model !== undefined && body.model !== null && String(body.model).trim() !== '') {
       const requestedModel = String(body.model).trim();
       if (!ALLOWED_CF_IMAGE_MODELS.has(requestedModel)) {
         res.status(400).json({
-          error: 'Unsupported Cloudflare image generation model.',
+          error:
+            'Unsupported Cloudflare image generation model. Supported models are FLUX.2 Klein 9B, FLUX.2 Dev, and FLUX.1 Schnell.',
         });
         return;
       }
-      candidateModels =
-        requestedModel === CF_SDXL_MODEL
-          ? [CF_SDXL_MODEL]
-          : [CF_FLUX_SCHNELL_MODEL, CF_SDXL_MODEL];
+      if (requestedModel === CF_FLUX_2_DEV_MODEL) {
+        candidateModels = [CF_FLUX_2_DEV_MODEL, CF_FLUX_2_KLEIN_MODEL, CF_FLUX_1_SCHNELL_MODEL];
+      } else if (requestedModel === CF_FLUX_1_SCHNELL_MODEL) {
+        candidateModels = [CF_FLUX_1_SCHNELL_MODEL];
+      } else {
+        candidateModels = [CF_FLUX_2_KLEIN_MODEL, CF_FLUX_1_SCHNELL_MODEL];
+      }
     }
 
     const ac = new AbortController();
@@ -2846,17 +2937,18 @@ app.post('/api/ai/image', aiRateLimit, async (req, res) => {
       }
 
       const rawPrompt = typeof body.prompt === 'string' ? body.prompt.replace(/\s+/g, ' ').trim() : '';
-      const baseProfilePrompt =
+      const baseProfilePrompt = sanitizeStudioImagePrompt(
         rawPrompt ||
         [
           appearance,
           soulName ? `Portrait of ${soulName}` : '',
           tagline,
           traits.length > 0 ? `expression feels ${traits.slice(0, 4).join(', ')}` : '',
-          'editorial torso-up portrait photography, soft natural ambient studio lighting, crisp facial details, neutral clean backdrop',
+          'editorial head-and-shoulders portrait photography, soft natural ambient studio lighting, crisp facial details, neutral clean backdrop',
         ]
           .filter(Boolean)
-          .join(', ');
+          .join(', ')
+      );
 
       if (!baseProfilePrompt) {
         res.status(400).json({
@@ -2869,6 +2961,11 @@ app.post('/api/ai/image', aiRateLimit, async (req, res) => {
         normalizeVisualSeed(body.visualSeed) ??
         deriveDeterministicVisualSeed(soulId || soulName || baseProfilePrompt);
 
+      const nsfwFallbackPrompt = buildCleanStudioAttireFallbackPrompt({
+        soulName,
+        appearance: appearance || baseProfilePrompt,
+      });
+
       const profileImg = await runCloudflareImageGeneration({
         accountId,
         apiToken,
@@ -2876,6 +2973,7 @@ app.post('/api/ai/image', aiRateLimit, async (req, res) => {
         candidateModels,
         steps,
         seed: visualSeed,
+        nsfwFallbackPrompt,
         signal: ac.signal,
         fetchFn: activeFetch,
       });
@@ -2920,9 +3018,16 @@ app.post('/api/ai/image', aiRateLimit, async (req, res) => {
         });
       }
 
+      const profileBuf = Buffer.from(profileImg.imageBase64, 'base64');
+      const profileRefImages: CloudflareReferenceImage[] = [
+        { buffer: profileBuf, mimeType: profileImg.mimeType },
+      ];
+
       const anchorEntries = await Promise.all(
         ANCHOR_ANGLES.map(async (angle) => {
-          const anglePrompt = buildAnchorFramingPrompt(visualAnchorSpec, angle, appearance);
+          const anglePrompt = sanitizeStudioImagePrompt(
+            buildAnchorFramingPrompt(visualAnchorSpec, angle, appearance)
+          );
           const generated = await runCloudflareImageGeneration({
             accountId,
             apiToken,
@@ -2930,6 +3035,8 @@ app.post('/api/ai/image', aiRateLimit, async (req, res) => {
             candidateModels,
             steps,
             seed: visualSeed,
+            referenceImages: profileRefImages,
+            nsfwFallbackPrompt,
             signal: ac.signal,
             fetchFn: activeFetch,
           });
@@ -3065,22 +3172,29 @@ app.post('/api/ai/image', aiRateLimit, async (req, res) => {
         normalizeVisualSeed(body.visualSeed) ??
         deriveDeterministicVisualSeed(soulId || soulName || resolvedSpec);
 
-      const explicitFluxOnly =
-        typeof body.model === 'string' && body.model.trim() === CF_FLUX_SCHNELL_MODEL;
-      const completeModels =
-        refImage && !explicitFluxOnly
-          ? [CF_SDXL_MODEL, CF_FLUX_SCHNELL_MODEL]
-          : candidateModels;
+      const completeModels = candidateModels;
 
-      const referenceBuffer = refImage ? Buffer.from(refImage.data, 'base64') : null;
-      const initImageBytes =
-        referenceBuffer && completeModels.includes(CF_SDXL_MODEL)
-          ? Array.from(new Uint8Array(referenceBuffer))
-          : undefined;
+      let referenceImages: CloudflareReferenceImage[] = [];
+      if (refImage) {
+        referenceImages = [
+          {
+            buffer: Buffer.from(refImage.data, 'base64'),
+            mimeType: refImage.mimeType,
+          },
+        ];
+      }
+
+      const nsfwFallbackPrompt = buildCleanStudioAttireFallbackPrompt({
+        soulName,
+        lockedSpec: resolvedSpec,
+        appearance,
+      });
 
       const generatedEntries = await Promise.all(
         targetAngles.map(async (angle) => {
-          const anglePrompt = buildAnchorFramingPrompt(resolvedSpec, angle, appearance);
+          const anglePrompt = sanitizeStudioImagePrompt(
+            buildAnchorFramingPrompt(resolvedSpec, angle, appearance)
+          );
           const generated = await runCloudflareImageGeneration({
             accountId,
             apiToken,
@@ -3088,7 +3202,8 @@ app.post('/api/ai/image', aiRateLimit, async (req, res) => {
             candidateModels: completeModels,
             steps,
             seed: visualSeed,
-            initImageBytes,
+            referenceImages: referenceImages.length > 0 ? referenceImages : undefined,
+            nsfwFallbackPrompt,
             signal: ac.signal,
             fetchFn: activeFetch,
           });
@@ -3186,32 +3301,50 @@ app.post('/api/ai/image', aiRateLimit, async (req, res) => {
     const visualSeed =
       normalizeVisualSeed(resolvedAnchorCfg.visualSeed) ??
       deriveDeterministicVisualSeed(soulId || soulName || lockedSpec);
-    const enforcedPrompt = buildEnforcedScenePrompt(cleanPrompt, lockedSpec);
+    const enforcedPrompt = sanitizeStudioImagePrompt(
+      buildEnforcedScenePrompt(cleanPrompt, lockedSpec)
+    );
 
-    let initImageBytes: number[] | undefined;
-    if (body.useFrontAnchorImg2Img === true && resolvedAnchorCfg.anchors?.front) {
-      try {
-        const frontImg = await resolveInlineImageInput(resolvedAnchorCfg.anchors.front, activeFetch);
-        const referenceBuffer = Buffer.from(frontImg.data, 'base64');
-        initImageBytes = Array.from(new Uint8Array(referenceBuffer));
-      } catch {
-        // Proceed cleanly with locked text spec + deterministic seed if remote front anchor is unreachable
+    const nsfwFallbackPrompt = buildCleanStudioAttireFallbackPrompt({
+      soulName,
+      lockedSpec,
+      appearance,
+    });
+
+    const referenceImages: CloudflareReferenceImage[] = [];
+    // Condition generation using Front (and side) studio anchors if conditioning is active
+    const isConditioningActive =
+      body.useFrontAnchorImg2Img === true ||
+      (body.useFrontAnchorImg2Img !== false && Boolean(resolvedAnchorCfg.anchors?.front));
+
+    if (isConditioningActive) {
+      const candidatesToResolve = [
+        resolvedAnchorCfg.anchors?.front || (typeof body.portraitImage === 'string' ? body.portraitImage : undefined),
+        resolvedAnchorCfg.anchors?.left || resolvedAnchorCfg.anchors?.right,
+      ].filter((u): u is string => typeof u === 'string' && Boolean(u.trim()));
+
+      for (const refUrl of candidatesToResolve) {
+        try {
+          const resolved = await resolveInlineImageInput(refUrl, activeFetch);
+          referenceImages.push({
+            buffer: Buffer.from(resolved.data, 'base64'),
+            mimeType: resolved.mimeType,
+          });
+        } catch {
+          // Proceed cleanly if an anchor fails to resolve
+        }
       }
     }
-
-    const sceneModels =
-      initImageBytes && body.useFrontAnchorImg2Img === true
-        ? [CF_SDXL_MODEL, CF_FLUX_SCHNELL_MODEL]
-        : candidateModels;
 
     const generated = await runCloudflareImageGeneration({
       accountId,
       apiToken,
       prompt: enforcedPrompt,
-      candidateModels: sceneModels,
+      candidateModels,
       steps,
       seed: visualSeed,
-      initImageBytes,
+      referenceImages: referenceImages.length > 0 ? referenceImages : undefined,
+      nsfwFallbackPrompt,
       signal: ac.signal,
       fetchFn: activeFetch,
     });
@@ -3222,7 +3355,8 @@ app.post('/api/ai/image', aiRateLimit, async (req, res) => {
       modelUsed: generated.modelUsed,
       visualSeed,
       appliedAnchorSpec: lockedSpec,
-      img2imgUsed: generated.img2imgUsed,
+      img2imgUsed: generated.img2imgUsed || generated.multiRefUsed,
+      multiRefUsed: generated.multiRefUsed,
     });
   } catch (err) {
     if (err instanceof AnchorInputError) {
