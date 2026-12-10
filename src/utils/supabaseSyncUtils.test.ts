@@ -34,6 +34,7 @@ import {
   hydrateCloudStateIntoLocal,
   mergeChatMessagePreservingAudio,
   mergeMetadataPatchWithExistingSoulData,
+  normalizeAudioDurationInteger,
   planLocalToCloudMigration,
   sanitizeUserSettingsForCloud,
   serializeCalendarEventRow,
@@ -53,6 +54,7 @@ import {
   type CloudStateSnapshot,
   type JoinedSupabaseSoulRow,
 } from './supabaseSyncUtils';
+import { DirtySyncTracker } from './dirtySyncTracker';
 import { mergeSoulBundleIntoState } from './soulCache';
 import {
   insertMessage,
@@ -870,7 +872,9 @@ test('serializeSoulMetadataPatch excludes avatarUrl, portraitUrl, and mindMap on
     rowWithAudio.audio_url,
     'https://cdn.example.com/soul-assets/voice-notes/soul-alpha/msg-vn-cols.wav'
   );
-  assert.equal(rowWithAudio.audio_duration, 5.2);
+  assert.equal(rowWithAudio.audio_duration, 5);
+  assert.equal((rowWithAudio.voice_note as { durationSec?: number }).durationSec, 5.2);
+  assert.equal(rowWithAudio.data.voiceNote?.durationSec, 5.2);
 });
 
 test('mergeMetadataPatchWithExistingSoulData preserves avatarUrl, portraitUrl, and mindMap', () => {
@@ -1032,7 +1036,7 @@ test('upsertMessagesBatch and insertMessage retry without optional audio columns
   });
   assert.equal(upsertAttempts.length, 4);
   assert.equal('audio_url' in upsertAttempts[3][0], true);
-  assert.equal(upsertAttempts[3][0].audio_duration, 4.8);
+  assert.equal(upsertAttempts[3][0].audio_duration, 5);
 });
 
 test('mergeChatMessagePreservingAudio, mergeSoulBundleIntoState & hydrateCloudStateIntoLocal never wipe local voice note audio', () => {
@@ -1110,3 +1114,221 @@ test('mergeChatMessagePreservingAudio, mergeSoulBundleIntoState & hydrateCloudSt
   assert.equal(cloudHydrated.threads[soul.id][0].audioUrl, 'blob:https://app.test/audio-123');
   assert.equal(cloudHydrated.threads[soul.id][0].voiceNote?.durationSec, 6.2);
 });
+
+test('normalizeAudioDurationInteger and serializeMessageRow avoid 22P02 integer errors for fractional durations', () => {
+  assert.equal(normalizeAudioDurationInteger(11.3), 11);
+  assert.equal(normalizeAudioDurationInteger('11.6'), 12);
+  assert.equal(normalizeAudioDurationInteger(0), null);
+  assert.equal(normalizeAudioDurationInteger(-3.4), null);
+  assert.equal(normalizeAudioDurationInteger(Number.NaN), null);
+
+  const rowFractional = serializeMessageRow('user-vn', 'soul-alpha', {
+    id: 'msg-vn-11-3',
+    role: 'soul',
+    speakerSoulId: 'soul-alpha',
+    variants: ['Fractional duration test'],
+    activeVariantIndex: 0,
+    createdAt: 1700000050000,
+    voiceNote: {
+      audioUrl: 'https://cdn.example.com/soul-assets/voice-notes/soul-alpha/msg-vn-11-3.wav',
+      durationSec: 11.3,
+      transcript: 'Fractional duration test',
+      voiceName: 'Aoede',
+    },
+  });
+  assert.equal(rowFractional.audio_duration, 11);
+  assert.equal((rowFractional.voice_note as { durationSec?: number }).durationSec, 11.3);
+  assert.equal(rowFractional.data.voiceNote?.durationSec, 11.3);
+
+  const rowZeroDuration = serializeMessageRow('user-vn', 'soul-alpha', {
+    id: 'msg-vn-0',
+    role: 'soul',
+    speakerSoulId: 'soul-alpha',
+    variants: ['Zero duration audio'],
+    activeVariantIndex: 0,
+    createdAt: 1700000051000,
+    audioUrl: 'https://cdn.example.com/soul-assets/voice-notes/soul-alpha/msg-vn-0.wav',
+  });
+  assert.equal(rowZeroDuration.audio_duration, null);
+});
+
+test('upsertMessagesBatch retries stripping audio_duration on 22P02 integer error while keeping voice_note JSONB and audio_url', async () => {
+  resetMessagesAudioColumnsCacheForTests();
+  const upsertAttempts: Array<Array<Record<string, unknown>>> = [];
+
+  const mockClient = {
+    from: () => ({
+      upsert: async (rowsOrRow: Array<Record<string, unknown>> | Record<string, unknown>) => {
+        const list = Array.isArray(rowsOrRow) ? rowsOrRow : [rowsOrRow];
+        upsertAttempts.push(list);
+        if (list.some((r) => 'audio_duration' in r)) {
+          return {
+            error: {
+              status: 400,
+              code: '22P02',
+              message: 'invalid input syntax for type integer: "11.3"',
+            },
+          };
+        }
+        return { error: null };
+      },
+    }),
+  } as unknown as Parameters<typeof upsertMessagesBatch>[0];
+
+  await upsertMessagesBatch(mockClient, 'user-123', [
+    {
+      soulId: 'soul-alpha',
+      msg: {
+        id: 'msg-vn-22p02',
+        role: 'soul',
+        speakerSoulId: 'soul-alpha',
+        variants: ['Saved despite 22P02'],
+        activeVariantIndex: 0,
+        createdAt: 1700000055000,
+        voiceNote: {
+          audioUrl: 'https://cdn.example.com/voice-notes/soul-alpha/msg-vn-22p02.wav',
+          durationSec: 11.3,
+          transcript: 'Saved despite 22P02',
+          voiceName: 'Aoede',
+        },
+      },
+    },
+  ]);
+
+  assert.equal(upsertAttempts.length, 2);
+  assert.equal(upsertAttempts[0][0].audio_duration, 11);
+  assert.equal('audio_duration' in upsertAttempts[1][0], false);
+  assert.equal(
+    upsertAttempts[1][0].audio_url,
+    'https://cdn.example.com/voice-notes/soul-alpha/msg-vn-22p02.wav'
+  );
+  assert.equal(
+    (upsertAttempts[1][0].voice_note as { durationSec?: number }).durationSec,
+    11.3
+  );
+  resetMessagesAudioColumnsCacheForTests();
+});
+
+test('unsaved local voice-note messages survive cloud sync reconciliation and remain dirty until confirmed', () => {
+  const soul = makeTestSoul({ id: 'soul-vn-unsaved', name: 'Aria' });
+  const nowMs = 1700000100000;
+  const confirmedTextMsg = {
+    id: 'msg-confirmed-1',
+    role: 'user' as const,
+    variants: ['Send me a voice note'],
+    activeVariantIndex: 0,
+    createdAt: nowMs - 60_000,
+  };
+  const unsavedLocalVn = {
+    id: 'msg-unsaved-vn',
+    role: 'soul' as const,
+    speakerSoulId: soul.id,
+    variants: ['Hey, I just recorded this for you.'],
+    activeVariantIndex: 0,
+    createdAt: nowMs - 5_000,
+    audioUrl: 'blob:https://app.test/unsaved-vn-audio',
+    voiceNote: {
+      audioUrl: 'blob:https://app.test/unsaved-vn-audio',
+      audioDataUrl: 'data:audio/wav;base64,UklGRg==',
+      durationSec: 11.3,
+      transcript: 'Hey, I just recorded this for you.',
+      voiceName: 'Aoede',
+    },
+  };
+
+  const localState: SoulEngineState = {
+    ...INITIAL_SOUL_ENGINE_STATE,
+    souls: [soul],
+    activeSoulId: soul.id,
+    threads: {
+      [soul.id]: [confirmedTextMsg, unsavedLocalVn],
+    },
+  };
+
+  const tracker = new DirtySyncTracker();
+  tracker.markMessageDirty(soul.id, unsavedLocalVn.id);
+  const pendingIds = tracker.getPendingMessageIds(soul.id);
+  assert.equal(pendingIds.has(unsavedLocalVn.id), true);
+
+  // 1. mergeSoulBundleIntoState retains unsaved VN absent from incoming bundle
+  const bundleMerged = mergeSoulBundleIntoState(
+    localState,
+    {
+      version: 1,
+      soulId: soul.id,
+      soul,
+      messages: [confirmedTextMsg],
+      hasOlderMessages: false,
+      memories: [],
+      journals: [],
+      diaries: [],
+      calendarEvents: [],
+      branches: [],
+      cachedAt: nowMs,
+      mutationEpoch: 0,
+    },
+    { pendingMessageIds: pendingIds, nowMs }
+  );
+  assert.equal(bundleMerged.threads[soul.id].length, 2);
+  assert.equal(bundleMerged.threads[soul.id][1].id, unsavedLocalVn.id);
+
+  // 2. hydrateBootCloudStateIntoLocal retains unsaved VN absent from boot cloud snapshot
+  const bootSnapshot: BootCloudSnapshot = {
+    souls: [soul],
+    activeSoulId: soul.id,
+    groups: [],
+    personas: [],
+    shortcuts: [],
+    settingsRow: null,
+  };
+  const bootBundle = {
+    version: 1 as const,
+    soulId: soul.id,
+    soul,
+    messages: [confirmedTextMsg],
+    hasOlderMessages: false,
+    memories: [],
+    journals: [],
+    diaries: [],
+    calendarEvents: [],
+    branches: [],
+    cachedAt: nowMs,
+    mutationEpoch: 0,
+  };
+  const bootHydrated = hydrateBootCloudStateIntoLocal(bootSnapshot, localState, bootBundle, {
+    pendingMessageIds: pendingIds,
+    nowMs,
+  });
+  assert.equal(bootHydrated.threads[soul.id].length, 2);
+  assert.equal(bootHydrated.threads[soul.id][1].id, unsavedLocalVn.id);
+
+  // Also verify recent local VN survives boot hydration even without pendingMessageIds
+  const bootHydratedWithoutPending = hydrateBootCloudStateIntoLocal(bootSnapshot, localState, bootBundle, {
+    nowMs,
+  });
+  assert.equal(bootHydratedWithoutPending.threads[soul.id].length, 2);
+  assert.equal(bootHydratedWithoutPending.threads[soul.id][1].id, unsavedLocalVn.id);
+
+  // 3. hydrateCloudStateIntoLocal retains unsaved VN absent from full cloud snapshot
+  const cloudSnapshot: CloudStateSnapshot = {
+    souls: [soul],
+    threads: { [soul.id]: [confirmedTextMsg] },
+    groups: [],
+    mindMaps: {},
+    settingsRow: null,
+  };
+  const cloudHydrated = hydrateCloudStateIntoLocal(cloudSnapshot, localState, {
+    pendingMessageIds: pendingIds,
+    nowMs,
+  });
+  assert.equal(cloudHydrated.threads[soul.id].length, 2);
+  assert.equal(cloudHydrated.threads[soul.id][1].id, unsavedLocalVn.id);
+
+  // 4. Seeding tracker with skipMessageIds keeps the unsaved VN queued for upload
+  tracker.seedFromState(cloudHydrated, { skipMessageIds: pendingIds });
+  tracker.markMessageDirty(soul.id, unsavedLocalVn.id);
+  const batch = tracker.extractSyncBatch(cloudHydrated);
+  assert.equal(batch.messages.some((item) => item.msg.id === unsavedLocalVn.id), true);
+  assert.equal(tracker.getPendingMessageIds(soul.id).has(unsavedLocalVn.id), true);
+});
+

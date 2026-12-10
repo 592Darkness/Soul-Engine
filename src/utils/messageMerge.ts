@@ -117,13 +117,26 @@ export function mergeChatMessagePreservingAudio(
   return merged;
 }
 
+export const DEFAULT_RECENT_TEXT_RETENTION_MS = 15 * 60_000;
+export const DEFAULT_RECENT_VOICE_NOTE_RETENTION_MS = 24 * 60 * 60_000;
+
+export interface MergeMessageListOptions {
+  pendingMessageIds?: ReadonlySet<string>;
+  retainRecentUnsaved?: boolean;
+  nowMs?: number;
+  recentTextWindowMs?: number;
+  recentVoiceNoteWindowMs?: number;
+}
+
 /**
  * Reconciles a cloud/bundle message list against an existing local thread by
- * preserving local voice-note audio fields on any matching message IDs.
+ * preserving local voice-note audio fields on matching message IDs and retaining
+ * unsaved local messages (especially voice notes) not yet confirmed in the cloud snapshot.
  */
 export function mergeMessageListPreservingAudio(
   existingList: ChatMessage[] = [],
-  incomingList: ChatMessage[] = []
+  incomingList: ChatMessage[] = [],
+  options?: MergeMessageListOptions
 ): ChatMessage[] {
   if (existingList.length === 0) {
     return [...incomingList].sort((a, b) => a.createdAt - b.createdAt);
@@ -134,7 +147,39 @@ export function mergeMessageListPreservingAudio(
       existingById.set(msg.id, msg);
     }
   }
-  return incomingList
-    .map((msg) => mergeChatMessagePreservingAudio(existingById.get(msg.id), msg))
-    .sort((a, b) => a.createdAt - b.createdAt);
+
+  const incomingIds = new Set<string>();
+  let newestIncomingTs = Number.NEGATIVE_INFINITY;
+  const merged = incomingList.map((msg) => {
+    if (msg?.id) incomingIds.add(msg.id);
+    if (typeof msg?.createdAt === 'number' && Number.isFinite(msg.createdAt)) {
+      newestIncomingTs = Math.max(newestIncomingTs, msg.createdAt);
+    }
+    return mergeChatMessagePreservingAudio(existingById.get(msg.id), msg);
+  });
+
+  const retainRecentUnsaved = options?.retainRecentUnsaved ?? true;
+  if (retainRecentUnsaved) {
+    const nowMs = options?.nowMs ?? Date.now();
+    const recentTextWindowMs = options?.recentTextWindowMs ?? DEFAULT_RECENT_TEXT_RETENTION_MS;
+    const recentVoiceNoteWindowMs =
+      options?.recentVoiceNoteWindowMs ?? DEFAULT_RECENT_VOICE_NOTE_RETENTION_MS;
+
+    for (const localMsg of existingList) {
+      if (!localMsg?.id || incomingIds.has(localMsg.id)) continue;
+      const isPending = Boolean(options?.pendingMessageIds?.has(localMsg.id));
+      const hasAudio = Boolean(localMsg.voiceNote || localMsg.audioUrl);
+      const isNewerThanCloudSnapshot =
+        incomingList.length > 0 && localMsg.createdAt > newestIncomingTs;
+      const ageMs = nowMs - localMsg.createdAt;
+      const windowMs = hasAudio ? recentVoiceNoteWindowMs : recentTextWindowMs;
+      const isRecent = Number.isFinite(ageMs) && ageMs >= -60_000 && ageMs <= windowMs;
+
+      if (isPending || isNewerThanCloudSnapshot || isRecent) {
+        merged.push(localMsg);
+      }
+    }
+  }
+
+  return merged.sort((a, b) => a.createdAt - b.createdAt);
 }

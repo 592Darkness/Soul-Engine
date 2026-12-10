@@ -233,15 +233,19 @@ export function resolveServerUserChatModel(
   return ALLOWED_CHAT_MODEL_IDS.has(candidate) ? candidate : DEFAULT_TEXT_MODEL;
 }
 
-function isMissingColumnError(err: { code?: string; message?: string } | null | undefined): boolean {
+function isMissingColumnError(err: { code?: string; status?: number; message?: string } | null | undefined): boolean {
   if (!err) return false;
-  const code = String(err.code || '');
+  const code = String(err.code || '').toUpperCase();
+  const status = Number(err.status || 0);
   const msg = String(err.message || '').toLowerCase();
   return (
     code === 'PGRST204' ||
     code === '42703' ||
+    code === '22P02' ||
+    status === 400 ||
     msg.includes('could not find the') ||
-    msg.includes('column')
+    msg.includes('column') ||
+    msg.includes('invalid input syntax')
   );
 }
 
@@ -742,11 +746,16 @@ export async function runAutonomousHeartbeatCycle(
             created_at: now.toISOString(),
           };
 
+          const normalizedAudioDuration =
+            Number.isFinite(Number(audioDuration)) && Number(audioDuration) > 0
+              ? Math.round(Number(audioDuration))
+              : null;
+
           const extendedInsertPayload = audioUrl
             ? {
                 ...baseInsertPayload,
                 audio_url: audioUrl,
-                audio_duration: audioDuration,
+                audio_duration: normalizedAudioDuration,
               }
             : baseInsertPayload;
 

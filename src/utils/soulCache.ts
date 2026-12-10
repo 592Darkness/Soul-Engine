@@ -308,6 +308,9 @@ export function mergeSoulBundleIntoState(
   bundle: HydratedSoulBundle,
   options?: {
     preserveAlreadyLoadedOlderMessages?: boolean;
+    pendingMessageIds?: ReadonlySet<string>;
+    retainRecentUnsaved?: boolean;
+    nowMs?: number;
   }
 ): SoulEngineState {
   const soulExists = prevState.souls.some((s) => s.id === bundle.soulId);
@@ -316,13 +319,17 @@ export function mergeSoulBundleIntoState(
     : [bundle.soul, ...prevState.souls];
 
   const existingThread = prevState.threads[bundle.soulId] || [];
-  let mergedMessages = mergeMessageListPreservingAudio(existingThread, bundle.messages);
+  let mergedMessages = mergeMessageListPreservingAudio(existingThread, bundle.messages, {
+    pendingMessageIds: options?.pendingMessageIds,
+    retainRecentUnsaved: options?.retainRecentUnsaved,
+    nowMs: options?.nowMs,
+  });
 
-  if (options?.preserveAlreadyLoadedOlderMessages && existingThread.length > mergedMessages.length) {
-    const oldestFreshTs = mergedMessages[0]?.createdAt ?? Number.POSITIVE_INFINITY;
-    const freshIds = new Set(mergedMessages.map((m) => m.id));
+  if (options?.preserveAlreadyLoadedOlderMessages) {
+    const oldestFreshTs = bundle.messages[0]?.createdAt ?? Number.POSITIVE_INFINITY;
+    const mergedIds = new Set(mergedMessages.map((m) => m.id));
     const olderLoaded = existingThread.filter(
-      (m) => m.createdAt < oldestFreshTs && !freshIds.has(m.id)
+      (m) => m.createdAt < oldestFreshTs && !mergedIds.has(m.id)
     );
     if (olderLoaded.length > 0) {
       mergedMessages = [...olderLoaded, ...mergedMessages].sort(

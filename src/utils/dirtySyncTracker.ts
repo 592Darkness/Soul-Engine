@@ -174,6 +174,7 @@ export class DirtySyncTracker {
   private dirtyPortraitSouls = new Set<string>();
   private dirtyMindMaps = new Set<string>();
   private dirtyMessages = new Map<string, string>(); // messageId -> soulId
+  private inFlightMessages = new Map<string, string>(); // messageId -> soulId
   private dirtyGroups = new Set<string>();
   private dirtyGroupMessages = new Map<string, string>(); // messageId -> groupId
   private dirtyMemories = new Set<string>();
@@ -187,6 +188,7 @@ export class DirtySyncTracker {
 
   public resetAll(): void {
     this.lastHashes.clear();
+    this.inFlightMessages.clear();
     this.clearDirtyQueues();
   }
 
@@ -226,10 +228,24 @@ export class DirtySyncTracker {
     );
   }
 
+  public getPendingMessageIds(soulId?: string): Set<string> {
+    const pending = new Set<string>();
+    for (const [msgId, sid] of this.dirtyMessages.entries()) {
+      if (!soulId || sid === soulId) pending.add(msgId);
+    }
+    for (const [msgId, sid] of this.inFlightMessages.entries()) {
+      if (!soulId || sid === soulId) pending.add(msgId);
+    }
+    return pending;
+  }
+
   /**
    * Seeds hashes from hydrated cloud state so unchanged records are never re-upserted.
    */
-  public seedFromState(state: SoulEngineState): void {
+  public seedFromState(
+    state: SoulEngineState,
+    options?: { skipMessageIds?: ReadonlySet<string> }
+  ): void {
     for (const soul of state.souls) {
       this.lastHashes.set(`soul_meta:${soul.id}`, hashSoulMetadata(soul));
       this.lastHashes.set(`soul_portrait:${soul.id}`, hashSoulPortrait(soul));
@@ -237,6 +253,13 @@ export class DirtySyncTracker {
     }
     for (const [soulId, msgs] of Object.entries(state.threads)) {
       for (const msg of msgs) {
+        if (
+          options?.skipMessageIds?.has(msg.id) ||
+          this.dirtyMessages.has(msg.id) ||
+          this.inFlightMessages.has(msg.id)
+        ) {
+          continue;
+        }
         this.lastHashes.set(`msg:${soulId}:${msg.id}`, hashMessage(msg));
       }
     }
@@ -469,6 +492,7 @@ export class DirtySyncTracker {
       const h = hashMessage(msg);
       if (this.lastHashes.get(key) !== h) {
         messages.push({ soulId, msg });
+        this.inFlightMessages.set(msgId, soulId);
         pendingHashes.push([key, h]);
       }
     }
@@ -641,6 +665,12 @@ export class DirtySyncTracker {
   public commitHashes(pendingHashes: Array<[string, string]>): void {
     for (const [key, hash] of pendingHashes) {
       this.lastHashes.set(key, hash);
+      if (key.startsWith('msg:')) {
+        const secondColon = key.indexOf(':', 4);
+        if (secondColon > 0) {
+          this.inFlightMessages.delete(key.slice(secondColon + 1));
+        }
+      }
     }
   }
 
@@ -649,6 +679,7 @@ export class DirtySyncTracker {
     for (const id of backup.portraitSoulIds) this.dirtyPortraitSouls.add(id);
     for (const id of backup.mindMapSoulIds) this.dirtyMindMaps.add(id);
     for (const [msgId, soulId] of backup.messageEntries) {
+      this.inFlightMessages.delete(msgId);
       if (!this.dirtyMessages.has(msgId)) this.dirtyMessages.set(msgId, soulId);
     }
     for (const id of backup.groupIds) this.dirtyGroups.add(id);

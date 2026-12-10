@@ -101,7 +101,6 @@ import {
   invalidateCachedSoulBundle,
   mergeSoulBundleIntoState,
   readCachedSoulBundle,
-  writeCachedSoulBundle,
   writeThroughSoulCacheFromState,
 } from '../utils/soulCache';
 import {
@@ -479,11 +478,11 @@ export function useSoulEngineStore(
     void cleanupLegacyIndexedDbStores();
   }, []);
 
-  // Flush pending coalesced updates if the tab/app goes to background
+  // Flush pending coalesced updates if the tab/app goes to background or resumes focus
   useEffect(() => {
     if (typeof document === 'undefined' || typeof window === 'undefined') return;
     const onVisibilityOrHide = () => {
-      if (document.visibilityState === 'hidden' && dirtyTrackerRef.current.hasPendingDirty()) {
+      if (dirtyTrackerRef.current.hasPendingDirty()) {
         flushDirtyCloudSync();
       }
     };
@@ -583,10 +582,27 @@ export function useSoulEngineStore(
         );
         if (syncRunIdRef.current !== runId || userIdRef.current !== uidValue) return;
 
-        const hydrated = hydrateCloudStateIntoLocal(migrationRes.snapshot, stateRef.current);
+        const pendingMsgIds = dirtyTrackerRef.current.getPendingMessageIds();
+        const hydrated = hydrateCloudStateIntoLocal(migrationRes.snapshot, stateRef.current, {
+          pendingMessageIds: pendingMsgIds,
+        });
         stateRef.current = hydrated;
         setState(hydrated);
-        dirtyTrackerRef.current.seedFromState(hydrated);
+
+        const unconfirmedIds = new Set<string>(pendingMsgIds);
+        for (const [sid, msgs] of Object.entries(hydrated.threads)) {
+          const remoteIds = new Set((migrationRes.snapshot.threads[sid] || []).map((m) => m.id));
+          for (const m of msgs) {
+            if (!remoteIds.has(m.id)) {
+              unconfirmedIds.add(m.id);
+              dirtyTrackerRef.current.markMessageDirty(sid, m.id);
+            }
+          }
+        }
+        dirtyTrackerRef.current.seedFromState(hydrated, { skipMessageIds: unconfirmedIds });
+        if (dirtyTrackerRef.current.hasPendingDirty()) {
+          scheduleDebouncedCloudSync();
+        }
 
         if (hydrated.activeSoulId) {
           setSoulHasOlder(hydrated.activeSoulId, false);
@@ -634,14 +650,38 @@ export function useSoulEngineStore(
         ? { ...boot, activeSoulId: stateRef.current.activeSoulId }
         : boot;
 
-      const hydrated = hydrateBootCloudStateIntoLocal(bootAdjusted, stateRef.current, safeBundle);
+      const pendingMsgIds = dirtyTrackerRef.current.getPendingMessageIds();
+      const hydrated = hydrateBootCloudStateIntoLocal(
+        bootAdjusted,
+        stateRef.current,
+        safeBundle,
+        { pendingMessageIds: pendingMsgIds }
+      );
       stateRef.current = hydrated;
       setState(hydrated);
-      dirtyTrackerRef.current.seedFromState(hydrated);
+
+      const unconfirmedIds = new Set<string>(pendingMsgIds);
+      if (safeBundle) {
+        const bundleMsgIds = new Set(safeBundle.messages.map((m) => m.id));
+        const oldestBundleTs = safeBundle.messages[0]?.createdAt ?? Number.POSITIVE_INFINITY;
+        for (const m of hydrated.threads[safeBundle.soulId] || []) {
+          if (!bundleMsgIds.has(m.id) && (m.createdAt >= oldestBundleTs || unconfirmedIds.has(m.id))) {
+            unconfirmedIds.add(m.id);
+            dirtyTrackerRef.current.markMessageDirty(safeBundle.soulId, m.id);
+          }
+        }
+      }
+      dirtyTrackerRef.current.seedFromState(hydrated, { skipMessageIds: unconfirmedIds });
+      if (dirtyTrackerRef.current.hasPendingDirty()) {
+        scheduleDebouncedCloudSync();
+      }
 
       if (safeBundle) {
         setSoulHasOlder(safeBundle.soulId, safeBundle.hasOlderMessages);
-        writeCachedSoulBundle(scope, safeBundle);
+        writeThroughSoulCacheFromState(scope, hydrated, safeBundle.soulId, {
+          bumpEpoch: false,
+          hasOlderMessages: safeBundle.hasOlderMessages,
+        });
       }
 
       purgeExpiredLocalEventsInternal(hydrated);
@@ -795,25 +835,46 @@ export function useSoulEngineStore(
           if (!fresh || userIdRef.current !== uidValue) return;
           if (getSoulMutationEpoch(scope, soulId) !== startEpoch) return;
 
-          writeCachedSoulBundle(scope, {
-            ...fresh,
-            mutationEpoch: startEpoch,
-          });
           setSoulHasOlder(soulId, fresh.hasOlderMessages);
 
           if (
             soulSwitchSeqRef.current === switchSeq ||
             stateRef.current.activeSoulId === soulId
           ) {
+            const pendingForSoul = dirtyTrackerRef.current.getPendingMessageIds(soulId);
             const mergedState = commitState((prev) =>
               mergeSoulBundleIntoState(prev, fresh, {
                 preserveAlreadyLoadedOlderMessages: true,
+                pendingMessageIds: pendingForSoul,
               })
             );
-            dirtyTrackerRef.current.seedFromState(mergedState);
+            const freshIds = new Set(fresh.messages.map((m) => m.id));
+            const oldestFreshTs = fresh.messages[0]?.createdAt ?? Number.POSITIVE_INFINITY;
+            const unconfirmedForSoul = new Set<string>(pendingForSoul);
+            for (const m of mergedState.threads[soulId] || []) {
+              if (!freshIds.has(m.id) && (m.createdAt >= oldestFreshTs || unconfirmedForSoul.has(m.id))) {
+                unconfirmedForSoul.add(m.id);
+                dirtyTrackerRef.current.markMessageDirty(soulId, m.id);
+              }
+            }
+            dirtyTrackerRef.current.seedFromState(mergedState, {
+              skipMessageIds: unconfirmedForSoul,
+            });
+            if (dirtyTrackerRef.current.hasPendingDirty()) {
+              scheduleDebouncedCloudSync();
+            }
+            writeThroughSoulCacheFromState(scope, mergedState, soulId, {
+              bumpEpoch: false,
+              hasOlderMessages: fresh.hasOlderMessages,
+            });
             if (hasLegacyBase64Portrait(fresh.soul)) {
               scheduleLegacyPortraitScrubSweep([fresh.soul]);
             }
+          } else {
+            writeThroughSoulCacheFromState(scope, stateRef.current, soulId, {
+              bumpEpoch: false,
+              hasOlderMessages: fresh.hasOlderMessages,
+            });
           }
         } catch {
           // Preserve cached / local state if background SWR refresh fails

@@ -557,6 +557,13 @@ export function mergeMetadataPatchWithExistingSoulData(
   };
 }
 
+export function normalizeAudioDurationInteger(duration: unknown): number | null {
+  if (duration === null || duration === undefined || duration === '') return null;
+  const num = Number(duration);
+  if (!Number.isFinite(num) || num <= 0) return null;
+  return Math.round(num);
+}
+
 export function serializeMessageRow(
   userId: string,
   soulId: string,
@@ -567,7 +574,8 @@ export function serializeMessageRow(
   const resolvedAudioUrl =
     normalizedVoiceNote?.audioUrl ||
     (typeof msg.audioUrl === 'string' && msg.audioUrl.trim() ? msg.audioUrl.trim() : '');
-  const resolvedDuration = normalizedVoiceNote?.durationSec;
+  const resolvedDuration = normalizeAudioDurationInteger(normalizedVoiceNote?.durationSec);
+  const includeOptionalAudio = Boolean(resolvedAudioUrl) || resolvedDuration !== null;
   return {
     id: msg.id,
     user_id: userId,
@@ -576,9 +584,7 @@ export function serializeMessageRow(
     content: getActiveMessageText(msg),
     voice_note: normalizedVoiceNote ?? null,
     ...(resolvedAudioUrl ? { audio_url: resolvedAudioUrl } : {}),
-    ...(typeof resolvedDuration === 'number' && resolvedDuration > 0
-      ? { audio_duration: resolvedDuration }
-      : {}),
+    ...(includeOptionalAudio ? { audio_duration: resolvedDuration } : {}),
     data: {
       ...restMsg,
       ...(normalizedVoiceNote ? { voiceNote: normalizedVoiceNote } : {}),
@@ -1047,7 +1053,11 @@ function mergeById<T extends { id: string }>(remote: T[] = [], secondary: T[] = 
  */
 export function hydrateCloudStateIntoLocal(
   remote: CloudStateSnapshot,
-  localState: SoulEngineState
+  localState: SoulEngineState,
+  options?: {
+    pendingMessageIds?: ReadonlySet<string>;
+    nowMs?: number;
+  }
 ): SoulEngineState {
   const remoteSettings = remote.settingsRow;
 
@@ -1147,11 +1157,21 @@ export function hydrateCloudStateIntoLocal(
       : (remoteSettings?.branches ?? localState.branches);
 
   const mergedThreads: Record<string, ChatMessage[]> = {};
-  for (const [soulId, remoteMsgs] of Object.entries(remote.threads || {})) {
-    mergedThreads[soulId] = mergeMessageListPreservingAudio(
-      localState.threads[soulId] || [],
-      remoteMsgs
-    );
+  const remoteSoulIds = new Set(souls.map((s) => s.id));
+  const threadSoulIds = new Set([
+    ...Object.keys(remote.threads || {}),
+    ...Object.keys(localState.threads || {}).filter((sid) => remoteSoulIds.has(sid)),
+  ]);
+  for (const soulId of threadSoulIds) {
+    const remoteMsgs = remote.threads?.[soulId] || [];
+    const localMsgs = localState.threads?.[soulId] || [];
+    const mergedList = mergeMessageListPreservingAudio(localMsgs, remoteMsgs, {
+      pendingMessageIds: options?.pendingMessageIds,
+      nowMs: options?.nowMs,
+    });
+    if (mergedList.length > 0 || (remote.threads && soulId in remote.threads)) {
+      mergedThreads[soulId] = mergedList;
+    }
   }
 
   return {
@@ -1187,7 +1207,11 @@ export function hydrateCloudStateIntoLocal(
 export function hydrateBootCloudStateIntoLocal(
   boot: BootCloudSnapshot,
   localState: SoulEngineState,
-  activeBundle?: HydratedSoulBundle | null
+  activeBundle?: HydratedSoulBundle | null,
+  options?: {
+    pendingMessageIds?: ReadonlySet<string>;
+    nowMs?: number;
+  }
 ): SoulEngineState {
   const remoteSettings = boot.settingsRow;
   const remoteSoulIds = new Set(boot.souls.map((s) => s.id));
@@ -1295,6 +1319,8 @@ export function hydrateBootCloudStateIntoLocal(
   if (activeBundle) {
     nextState = mergeSoulBundleIntoState(nextState, activeBundle, {
       preserveAlreadyLoadedOlderMessages: true,
+      pendingMessageIds: options?.pendingMessageIds,
+      nowMs: options?.nowMs,
     });
     const perms = remoteSettings?.perSoulPermissions?.[activeBundle.soulId];
     if (perms) {

@@ -1027,7 +1027,13 @@ function areMessagesAudioColumnsSupported(): boolean {
 export function isMessagesAudioColumnMismatchError(err: unknown): boolean {
   if (!err || typeof err !== 'object') {
     const raw = String(err || '').toLowerCase();
-    return raw.includes('audio_url') || raw.includes('audio_duration') || raw.includes('pgrst204');
+    return (
+      raw.includes('audio_url') ||
+      raw.includes('audio_duration') ||
+      raw.includes('pgrst204') ||
+      raw.includes('22p02') ||
+      raw.includes('invalid input syntax for type integer')
+    );
   }
   const e = err as {
     code?: unknown;
@@ -1043,11 +1049,35 @@ export function isMessagesAudioColumnMismatchError(err: unknown): boolean {
   return (
     code === 'PGRST204' ||
     code === '42703' ||
+    code === '22P02' ||
     status === 400 ||
     msg.includes('audio_url') ||
     msg.includes('audio_duration') ||
-    msg.includes('pgrst204')
+    msg.includes('pgrst204') ||
+    msg.includes('22p02') ||
+    msg.includes('invalid input syntax')
   );
+}
+
+function isAudioDurationIntegerSyntaxError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    const raw = String(err || '').toLowerCase();
+    return raw.includes('22p02') || raw.includes('invalid input syntax');
+  }
+  const e = err as { code?: unknown; message?: unknown; details?: unknown; hint?: unknown };
+  const code = String(e.code || '').toUpperCase();
+  const msg = `${String(e.message || '')} ${String(e.details || '')} ${String(e.hint || '')}`.toLowerCase();
+  return (
+    code === '22P02' ||
+    msg.includes('invalid input syntax for type integer') ||
+    (msg.includes('audio_duration') && msg.includes('invalid input syntax'))
+  );
+}
+
+function stripAudioDurationColumnFromMessageRows(
+  rows: SupabaseMessageRow[]
+): Array<Omit<SupabaseMessageRow, 'audio_duration'>> {
+  return rows.map(({ audio_duration: _d, ...rest }) => rest);
 }
 
 function stripOptionalAudioColumnsFromMessageRows(
@@ -1071,12 +1101,37 @@ async function upsertMessagesWithAudioFallback(
     return;
   }
 
+  const hasAudioDuration = rows.some((row) => row.audio_duration !== undefined);
   const hasAudioCols = rows.some(
     (row) => row.audio_url !== undefined || row.audio_duration !== undefined
   );
   try {
     await upsertInChunks(client, 'messages', rows, 'user_id,id');
   } catch (err) {
+    if (hasAudioDuration && isAudioDurationIntegerSyntaxError(err)) {
+      try {
+        await upsertInChunks(
+          client,
+          'messages',
+          stripAudioDurationColumnFromMessageRows(rows),
+          'user_id,id'
+        );
+        return;
+      } catch (durationRetryErr) {
+        if (hasAudioCols && isMessagesAudioColumnMismatchError(durationRetryErr)) {
+          await upsertInChunks(
+            client,
+            'messages',
+            stripOptionalAudioColumnsFromMessageRows(rows),
+            'user_id,id'
+          );
+          markMessagesAudioColumnsUnsupported();
+          return;
+        }
+        throw durationRetryErr;
+      }
+    }
+
     if (hasAudioCols && isMessagesAudioColumnMismatchError(err)) {
       await upsertInChunks(
         client,
