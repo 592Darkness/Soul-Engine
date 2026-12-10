@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { WebSocket, WebSocketServer } from 'ws';
 import {
   CF_IMAGE_MODEL_CASCADE,
   createSoulEngineApp,
@@ -9,6 +10,9 @@ import {
   sanitizeStudioImagePrompt,
   buildCleanStudioAttireFallbackPrompt,
   clearCachedWorkingGeminiModelForTests,
+  attachLiveCallHandlers,
+  buildLiveCallCandidateChain,
+  buildLiveCallSessionConfig,
 } from '../../server';
 import {
   PROACTIVE_PUSH_INTERVAL_MS,
@@ -2853,6 +2857,228 @@ test('Proactive 15-minute Web Push outreach inspects subscriptions, upcoming cal
   });
   assert.equal(thirdRun.dispatched, 0);
   assert.equal(sentPushes.length, 2);
+});
+
+test('/ws/live-call WebSocket session setup injects [VOCAL DELIVERY & ACTING DIRECTION], preserves voiceName (with Aoede fallback), and fetches latest Soul Studio updates', async () => {
+  assert.deepEqual(buildLiveCallCandidateChain('gemini-4-live'), [
+    'gemini-4-live',
+    'gemini-3.8-live',
+  ]);
+
+  // Direct helper check: unset voiceName falls back to Aoede and merges vocalStyle + cadence
+  const fallbackConfig = buildLiveCallSessionConfig({
+    voiceName: '',
+    systemInstruction: 'You are Nyx.',
+    vocalStyle: 'Low, smoky midnight whisper with deliberate pauses',
+    cadenceNotes: 'Punctuation: Uses dashes and ellipses for trailing thoughts',
+  });
+  assert.equal(fallbackConfig.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName, 'Aoede');
+  assert.ok(fallbackConfig.systemInstruction.includes('[VOCAL DELIVERY & ACTING DIRECTION]'));
+  assert.ok(
+    fallbackConfig.systemInstruction.includes(
+      'Low, smoky midnight whisper with deliberate pauses'
+    )
+  );
+  assert.ok(
+    fallbackConfig.systemInstruction.includes(
+      'Uses dashes and ellipses for trailing thoughts'
+    )
+  );
+  assert.ok(fallbackConfig.systemInstruction.includes('customer-service cadence'));
+
+  // Full WebSocket /ws/live-call handshake check
+  const liveConnectCalls: Array<{
+    model: string;
+    config: {
+      speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: string } } };
+      systemInstruction: string;
+    };
+  }> = [];
+
+  const wss = new WebSocketServer({ noServer: true });
+  attachLiveCallHandlers(wss, {
+    liveAiClient: {
+      live: {
+        connect: (async (params: {
+          model: string;
+          config?: {
+            speechConfig?: { voiceConfig?: { prebuiltVoiceConfig?: { voiceName?: string } } };
+            systemInstruction?: unknown;
+          };
+          callbacks?: { onopen?: (() => void) | null };
+        }) => {
+          liveConnectCalls.push({
+            model: params.model,
+            config: {
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: {
+                    voiceName: String(
+                      params.config?.speechConfig?.voiceConfig?.prebuiltVoiceConfig?.voiceName || ''
+                    ),
+                  },
+                },
+              },
+              systemInstruction: String(params.config?.systemInstruction || ''),
+            },
+          });
+          params.callbacks?.onopen?.();
+          return {
+            sendRealtimeInput: () => {},
+            sendClientContent: () => {},
+            sendContextUpdate: () => {},
+            close: () => {},
+          };
+        }) as unknown as NonNullable<
+          NonNullable<Parameters<typeof attachLiveCallHandlers>[1]>['liveAiClient']
+        >['live']['connect'],
+      },
+    },
+    verifyJwt: async (jwt: string) =>
+      jwt === 'valid-live-jwt' ? { userId: 'user-live-1', email: 'live@example.com' } : null,
+    fetchSoulById: async (userId: string, soulId: string) => {
+      if (userId === 'user-live-1' && soulId === 'soul-studio-updated') {
+        return {
+          name: 'Nyx',
+          data: {
+            voiceName: 'Fenrir',
+            vocalDelivery: 'Gravelly, unhurried baritone with dry deadpan pauses',
+            cadence: {
+              capitalization: 'lowercase',
+              punctuation: 'ellipses_dashes',
+              slangLevel: 'subtle',
+              messageLength: 'short_bursts',
+              emojiRestraint: 'never',
+              humorStyle: 'Dry deadpan',
+              emotionalReactivity: 'Measured composure',
+              signatureMannerisms: 'Trails off mid-thought',
+            },
+          },
+        };
+      }
+      return null;
+    },
+  });
+
+  const httpServer = http.createServer();
+  httpServer.on('upgrade', (request, socket, head) => {
+    if ((request.url || '').startsWith('/ws/live-call')) {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request);
+      });
+    } else {
+      socket.destroy();
+    }
+  });
+
+  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  const port = (httpServer.address() as AddressInfo).port;
+
+  const openAndInit = (query: string, initPayload: Record<string, unknown>) =>
+    new Promise<Record<string, unknown>>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/live-call?${query}`);
+      const timer = setTimeout(() => {
+        ws.close();
+        reject(new Error('Timed out waiting for ready message'));
+      }, 4000);
+      ws.on('open', () => {
+        ws.send(JSON.stringify({ type: 'init', ...initPayload }));
+      });
+      ws.on('message', (data) => {
+        const parsed = JSON.parse(data.toString()) as Record<string, unknown>;
+        if (parsed.ready) {
+          clearTimeout(timer);
+          ws.close();
+          resolve(parsed);
+        } else if (parsed.error) {
+          clearTimeout(timer);
+          ws.close();
+          reject(new Error(String(parsed.error)));
+        }
+      });
+      ws.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+  try {
+    // 1. Handshake sends vocalStyle, cadenceNotes, and Charon voiceName without Supabase token
+    const ready1 = await openAndInit(
+      'soulId=soul-local&soulName=Soren&voiceName=Charon&model=gemini-4-live',
+      {
+        soulId: 'soul-local',
+        soulName: 'Soren',
+        voiceName: 'Charon',
+        language: 'en-US',
+        vocalStyle: 'Close-mic velvet rasp, measured tempo, subtle breath between clauses',
+        cadenceNotes: 'Humor & Banter: Dry understated wit',
+        systemInstruction: 'You are Soren, late-night confidant.',
+      }
+    );
+    assert.equal(ready1.ready, true);
+    assert.equal(ready1.voiceName, 'Charon');
+    assert.equal(liveConnectCalls.length, 1);
+    assert.equal(liveConnectCalls[0].model, 'gemini-4-live');
+    assert.equal(
+      liveConnectCalls[0].config.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName,
+      'Charon'
+    );
+    assert.ok(
+      liveConnectCalls[0].config.systemInstruction.includes('[VOCAL DELIVERY & ACTING DIRECTION]')
+    );
+    assert.ok(
+      liveConnectCalls[0].config.systemInstruction.includes(
+        'Close-mic velvet rasp, measured tempo, subtle breath between clauses'
+      )
+    );
+    assert.ok(
+      liveConnectCalls[0].config.systemInstruction.includes('Dry understated wit')
+    );
+
+    // 2. Authenticated handshake fetches latest Soul Studio row from Supabase and overrides stale handshake values
+    const ready2 = await openAndInit('soulId=soul-studio-updated&model=gemini-4-live', {
+      authToken: 'valid-live-jwt',
+      soulId: 'soul-studio-updated',
+      soulName: 'Nyx',
+      voiceName: 'Kore',
+      vocalStyle: 'Old stale vocal style',
+      systemInstruction: 'You are Nyx.',
+    });
+    assert.equal(ready2.ready, true);
+    assert.equal(ready2.voiceName, 'Fenrir');
+    assert.equal(liveConnectCalls.length, 2);
+    assert.equal(
+      liveConnectCalls[1].config.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName,
+      'Fenrir'
+    );
+    assert.ok(
+      liveConnectCalls[1].config.systemInstruction.includes(
+        'Gravelly, unhurried baritone with dry deadpan pauses'
+      )
+    );
+    assert.ok(
+      liveConnectCalls[1].config.systemInstruction.includes('Dry deadpan')
+    );
+
+    // 3. Unset voiceName defaults cleanly to Aoede
+    const ready3 = await openAndInit('soulId=soul-unset&soulName=Aria', {
+      soulId: 'soul-unset',
+      soulName: 'Aria',
+      voiceName: '',
+      vocalStyle: 'Soft melodic cadence',
+      systemInstruction: 'You are Aria.',
+    });
+    assert.equal(ready3.ready, true);
+    assert.equal(ready3.voiceName, 'Aoede');
+    assert.equal(
+      liveConnectCalls[2].config.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName,
+      'Aoede'
+    );
+  } finally {
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+    await new Promise<void>((resolve) => httpServer.close(() => resolve()));
+  }
 });
 
 

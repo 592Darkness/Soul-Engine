@@ -433,6 +433,9 @@ export const VoiceAuditionSelector: React.FC<VoiceAuditionSelectorProps> = ({
             placeholder="e.g. Soft, late-night raspy whisper, deliberate pauses between sentences, dry intellectual humor..."
             className="w-full min-h-[42px] rounded-xl border border-[#D9E0EC] bg-white px-3.5 text-xs text-[#111318] placeholder-[#5F677A] dark:border-[#27272F] dark:bg-[#09090B] dark:text-[#F4F4F5] dark:placeholder-[#71717A] focus:border-[#D94A56] focus:outline-none"
           />
+          <p className="mt-1.5 text-[11px] text-[#5F677A] dark:text-[#A1A1AA] leading-relaxed">
+            Guides <span className="font-semibold text-[#111318] dark:text-[#E4E4EC]">both</span> Voice Notes (<code className="font-mono text-[10px]">/api/ai/tts</code>) and Live Voice Calls (<code className="font-mono text-[10px]">/ws/live-call</code>). Custom uploaded voice samples apply to Voice Notes only—Live Calls use your selected Gemini Live voice paired with this Vocal Delivery Direction.
+          </p>
         </div>
 
         {/* Optional Custom Test Phrase Audition Bar */}

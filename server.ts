@@ -30,11 +30,13 @@ import {
 import {
   ALL_VOICE_IDS,
   CORE_LIVE_VOICES,
+  type CoreLiveVoice,
   getLiveFallbackVoice,
   getVoiceMeta,
   isValidVoiceId,
   normalizeCoreVoice,
 } from './src/constants/geminiVoices.ts';
+import { describeCadenceRules } from './src/utils/cadenceRules.ts';
 import {
   CHAT_FALLBACK_CANDIDATES,
   DEFAULT_EMBEDDING_MODEL,
@@ -128,6 +130,7 @@ import type {
   MemoryCategory,
   MemoryItem,
   Soul,
+  SoulCadenceProfile,
   SoulVisualAnchors,
 } from './src/types/soul.ts';
 import {
@@ -336,20 +339,91 @@ export function buildLiveCallCandidateChain(requestedModel?: unknown): string[] 
   return chain;
 }
 
+export function resolveLiveVoiceName(voiceName?: unknown): CoreLiveVoice {
+  if (typeof voiceName === 'string' && voiceName.trim()) {
+    return normalizeCoreVoice(voiceName);
+  }
+  return 'Aoede';
+}
+
+export function formatLiveCadenceSummary(cadence?: unknown, cadenceNotes?: unknown): string {
+  if (typeof cadenceNotes === 'string' && cadenceNotes.trim()) {
+    return cadenceNotes.trim();
+  }
+  if (typeof cadence === 'string' && cadence.trim()) {
+    return cadence.trim();
+  }
+  if (cadence && typeof cadence === 'object') {
+    return describeCadenceRules(cadence as SoulCadenceProfile).trim();
+  }
+  return '';
+}
+
+export function appendVocalDeliveryDirectionBlock(
+  baseInstruction: string,
+  vocalStyle?: string,
+  cadenceSummary?: string
+): string {
+  const trimmedBase = (baseInstruction || '').trim();
+  const trimmedVocalStyle = (vocalStyle || '').trim();
+  const trimmedCadence = (cadenceSummary || '').trim();
+
+  if (!trimmedVocalStyle && !trimmedCadence) {
+    return trimmedBase;
+  }
+
+  if (trimmedBase.includes('[VOCAL DELIVERY & ACTING DIRECTION]')) {
+    return trimmedBase;
+  }
+
+  const lines: string[] = [];
+  if (trimmedVocalStyle) {
+    lines.push('[VOCAL DELIVERY & ACTING DIRECTION]');
+    lines.push(`Target Vocal Delivery: ${trimmedVocalStyle}`);
+    if (trimmedCadence) {
+      lines.push(`Speech Rhythm & Cadence Notes:\n${trimmedCadence}`);
+    }
+    lines.push(
+      'CRITICAL ACTING REQUIREMENT: Maintain the exact vocal timbre, pacing, breathiness, inflection, pause timing, and emotional temperature specified above across every spoken turn. Never drift into a bright, generic customer-service cadence.'
+    );
+  } else if (trimmedCadence) {
+    lines.push('[SPEECH RHYTHM & CADENCE]');
+    lines.push(trimmedCadence);
+  }
+
+  return [trimmedBase, lines.join('\n')].filter(Boolean).join('\n\n');
+}
+
 export function buildLiveCallSessionConfig(params: {
-  voiceName: string;
+  voiceName?: string;
   systemInstruction: string;
+  vocalStyle?: string;
+  vocalDelivery?: string;
+  cadence?: unknown;
+  cadenceNotes?: string;
 }) {
+  const resolvedVoice = resolveLiveVoiceName(params.voiceName);
+  const effectiveVocalStyle = (params.vocalStyle || params.vocalDelivery || '').trim();
+  const cadenceSummary = formatLiveCadenceSummary(params.cadence, params.cadenceNotes);
+  const finalSystemInstruction =
+    effectiveVocalStyle || cadenceSummary
+      ? appendVocalDeliveryDirectionBlock(
+          params.systemInstruction,
+          effectiveVocalStyle,
+          cadenceSummary
+        )
+      : params.systemInstruction;
+
   return {
     responseModalities: [Modality.AUDIO],
     inputAudioTranscription: {},
     outputAudioTranscription: {},
     speechConfig: {
       voiceConfig: {
-        prebuiltVoiceConfig: { voiceName: params.voiceName },
+        prebuiltVoiceConfig: { voiceName: resolvedVoice },
       },
     },
-    systemInstruction: params.systemInstruction,
+    systemInstruction: finalSystemInstruction,
   };
 }
 
@@ -4966,287 +5040,430 @@ return app;
 const liveCallWss = new WebSocketServer({ noServer: true });
 const roomWss = new WebSocketServer({ noServer: true });
 
-liveCallWss.on('connection', (clientWs, req) => {
-  const url = new URL(req.url || '/ws/live-call', `http://${req.headers.host || 'localhost'}`);
-  const initialSoulName = url.searchParams.get('soulName') || 'Companion';
-  const voiceParam = url.searchParams.get('voiceName') || 'Kore';
-  const initialVoice = VALID_VOICES.has(voiceParam) ? voiceParam : 'Kore';
-  const initialLang = url.searchParams.get('language') || 'en-US';
-  const initialUserName = url.searchParams.get('userName') || 'You';
-  const initialBackstory = url.searchParams.get('backstory') || '';
-  const initialLiveModel = normalizeLiveModel(url.searchParams.get('model'));
-  const liveCandidateModels = buildLiveCallCandidateChain(initialLiveModel);
-
-  if (!process.env.GEMINI_API_KEY) {
-    if (clientWs.readyState === WebSocket.OPEN) {
-      clientWs.send(
-        JSON.stringify({
-          error: 'GEMINI_API_KEY is missing. Please add your Gemini API key in Settings > Secrets.',
-        })
-      );
-    }
-    clientWs.close(1008, 'Missing API key');
-    return;
-  }
-
-  let session: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
-  let closed = false;
-  let startedUpstream = false;
-
-  const pendingPayloads: Array<{
-    audio?: string;
-    language?: string;
-    textPrompt?: string;
-  }> = [];
-
-  let activeSoulName = initialSoulName;
-  let activeUserName = initialUserName;
-  let activeVoiceName = initialVoice;
-  let activeLanguage = initialLang;
-  let activeSystemInstruction = '';
-
-  const buildLiveInstruction = (lang: string) => {
-    const custom = activeSystemInstruction.trim();
-    return [
-      custom ||
-        `You are ${activeSoulName}, on a real-time live voice call with ${activeUserName}. Context: ${initialBackstory.slice(0, 600)}`,
-      `LIVE CALL RULES: Speak naturally like a real person on a voice call—warm, spontaneous, expressive, concise spoken turns, and respond smoothly when interrupted.`,
-      `Primary spoken language right now: ${lang}. Switch seamlessly if asked.`,
-    ].join('\n');
+export interface LiveCallHandlerDeps {
+  liveAiClient?: {
+    live: {
+      connect: typeof liveAi.live.connect;
+    };
   };
+  verifyJwt?: (jwt: string) => Promise<{ userId: string; email?: string } | null>;
+  fetchSoulById?: (
+    userId: string,
+    soulId: string
+  ) => Promise<{ name?: string; data?: Record<string, unknown> } | null>;
+}
 
-  const forwardPayloadToSession = (msg: {
-    audio?: string;
-    language?: string;
-    textPrompt?: string;
-  }) => {
-    if (!session || closed) return;
-    if (msg.audio) {
-      session.sendRealtimeInput({
-        audio: { data: msg.audio, mimeType: 'audio/pcm;rate=16000' },
-      });
-    }
-    if (msg.language) {
-      activeLanguage = msg.language;
-      try {
-        session.sendContextUpdate({
-          systemInstruction: buildLiveInstruction(activeLanguage),
-        });
-      } catch {
-        session.sendClientContent({
-          turns: `Please switch our spoken language to ${activeLanguage}.`,
-          turnComplete: false,
-        });
+export function attachLiveCallHandlers(
+  wss: WebSocketServer,
+  deps?: LiveCallHandlerDeps
+) {
+  const activeLiveAi = deps?.liveAiClient || liveAi;
+  const hasInjectedLiveAi = Boolean(deps?.liveAiClient);
+
+  const verifyJwtFn =
+    deps?.verifyJwt ||
+    (async (jwt: string) => {
+      const supabaseAdmin = getSupabaseAdminClient();
+      if (!supabaseAdmin) return null;
+      return verifySupabaseUserJwt(supabaseAdmin, jwt);
+    });
+
+  const fetchSoulByIdFn =
+    deps?.fetchSoulById ||
+    (async (userId: string, soulId: string) => {
+      const supabaseAdmin = getSupabaseAdminClient();
+      if (!supabaseAdmin) return null;
+      const { data, error } = await supabaseAdmin
+        .from('souls')
+        .select('id, name, data')
+        .eq('user_id', userId)
+        .eq('id', soulId)
+        .maybeSingle();
+      if (error || !data) return null;
+      return {
+        name: typeof data.name === 'string' ? data.name : undefined,
+        data:
+          data.data && typeof data.data === 'object'
+            ? (data.data as Record<string, unknown>)
+            : undefined,
+      };
+    });
+
+  wss.on('connection', (clientWs, req) => {
+    const url = new URL(req.url || '/ws/live-call', `http://${req.headers.host || 'localhost'}`);
+    const initialSoulId = (url.searchParams.get('soulId') || '').trim();
+    const initialSoulName = url.searchParams.get('soulName') || 'Companion';
+    const voiceParam = url.searchParams.get('voiceName') || '';
+    const initialVoice = resolveLiveVoiceName(voiceParam);
+    const initialLang = url.searchParams.get('language') || 'en-US';
+    const initialUserName = url.searchParams.get('userName') || 'You';
+    const initialBackstory = url.searchParams.get('backstory') || '';
+    const initialVocalStyle = (
+      url.searchParams.get('vocalStyle') ||
+      url.searchParams.get('vocalDelivery') ||
+      url.searchParams.get('voiceStyle') ||
+      ''
+    ).trim();
+    const initialLiveModel = normalizeLiveModel(url.searchParams.get('model'));
+    const liveCandidateModels = buildLiveCallCandidateChain(initialLiveModel);
+
+    if (!process.env.GEMINI_API_KEY && !hasInjectedLiveAi) {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(
+          JSON.stringify({
+            error: 'GEMINI_API_KEY is missing. Please add your Gemini API key in Settings > Secrets.',
+          })
+        );
       }
+      clientWs.close(1008, 'Missing API key');
+      return;
     }
-    if (msg.textPrompt) {
-      session.sendRealtimeInput({ text: msg.textPrompt });
-    }
-  };
 
-  const startUpstreamLiveSession = async () => {
-    if (startedUpstream || closed) return;
-    startedUpstream = true;
+    let session: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
+    let closed = false;
+    let startedUpstream = false;
 
-    const connectWithModelAndVoice = async (
-      liveModel: string,
-      voiceToUse: string,
-      allowFallbackOnConnectFailure: boolean
-    ) => {
-      const handshakeTimeoutMs = 10000;
-      let handshakeOpen = false;
-      return Promise.race([
-        liveAi.live.connect({
-          model: liveModel,
-          config: buildLiveCallSessionConfig({
-            voiceName: voiceToUse,
-            systemInstruction: buildLiveInstruction(activeLanguage),
-          }),
-          callbacks: {
-            onopen: () => {
-              handshakeOpen = true;
-              if (!closed && clientWs.readyState === WebSocket.OPEN) {
-                clientWs.send(JSON.stringify({ ready: true, model: liveModel, voiceName: voiceToUse }));
-              }
-            },
-            onmessage: (message: LiveServerMessage) => {
-              if (closed || clientWs.readyState !== WebSocket.OPEN) return;
-              const content = message.serverContent;
-              // Dispatch audio chunks first for lowest-latency 24kHz playback
-              for (const part of content?.modelTurn?.parts ?? []) {
-                if (part.inlineData?.data) {
-                  clientWs.send(JSON.stringify({ audio: part.inlineData.data }));
-                }
-              }
-              if (content?.interrupted) {
-                clientWs.send(JSON.stringify({ interrupted: true }));
-              }
-              if (content?.inputTranscription?.text) {
-                clientWs.send(JSON.stringify({ inputTranscript: content.inputTranscription.text }));
-              }
-              if (content?.outputTranscription?.text) {
-                clientWs.send(JSON.stringify({ outputTranscript: content.outputTranscription.text }));
-              }
-              if (content?.turnComplete) {
-                clientWs.send(JSON.stringify({ turnComplete: true }));
-              }
-            },
-            onerror: (err: unknown) => {
-              if (!handshakeOpen && allowFallbackOnConnectFailure) {
-                return;
-              }
-              if (!closed && clientWs.readyState === WebSocket.OPEN) {
-                const formatted = formatApiError(err);
-                const fatal =
-                  !process.env.GEMINI_API_KEY ||
-                  formatted.status === 400 ||
-                  formatted.status === 401 ||
-                  formatted.status === 403 ||
-                  formatted.status === 404;
-                clientWs.send(JSON.stringify({ error: formatted.message, fatal }));
-              }
-            },
-            onclose: (ev: { reason?: string; code?: number }) => {
-              if (!handshakeOpen && allowFallbackOnConnectFailure) {
-                return;
-              }
-              if (closed) return;
-              closed = true;
-              if (clientWs.readyState === WebSocket.OPEN) {
-                if (ev?.reason) {
-                  clientWs.send(JSON.stringify({ error: `Live session closed: ${ev.reason}` }));
-                }
-                clientWs.close(
-                  ev?.code === 1000 ? 1000 : 1011,
-                  ev?.reason || 'Upstream closed'
-                );
-              }
-            },
-          },
-        }),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('Gemini Live handshake timed out after 10s.')), handshakeTimeoutMs)
-        ),
-      ]);
+    const pendingPayloads: Array<{
+      audio?: string;
+      language?: string;
+      textPrompt?: string;
+    }> = [];
+
+    let activeSoulId = initialSoulId;
+    let activeAuthToken = extractBearerJwt(req.headers.authorization) || '';
+    let activeSoulName = initialSoulName;
+    let activeUserName = initialUserName;
+    let activeVoiceName: CoreLiveVoice = initialVoice;
+    let activeLanguage = initialLang;
+    let activeVocalStyle = initialVocalStyle;
+    let activeCadence: unknown = undefined;
+    let activeCadenceNotes = '';
+    let activeSystemInstruction = '';
+
+    const buildBaseLiveInstruction = (lang: string) => {
+      const custom = activeSystemInstruction.trim();
+      return [
+        custom ||
+          `You are ${activeSoulName}, on a real-time live voice call with ${activeUserName}. Context: ${initialBackstory.slice(0, 600)}`,
+        `LIVE CALL RULES: Speak naturally like a real person on a voice call—warm, spontaneous, expressive, concise spoken turns, and respond smoothly when interrupted.`,
+        `Primary spoken language right now: ${lang}. Switch seamlessly if asked.`,
+      ].join('\n');
     };
 
-    const targetVoice = normalizeCoreVoice(activeVoiceName);
-    activeVoiceName = targetVoice;
+    const buildConfiguredLiveSystemInstruction = (lang: string, voiceToUse: CoreLiveVoice) =>
+      buildLiveCallSessionConfig({
+        voiceName: voiceToUse,
+        systemInstruction: buildBaseLiveInstruction(lang),
+        vocalStyle: activeVocalStyle,
+        cadence: activeCadence,
+        cadenceNotes: activeCadenceNotes,
+      }).systemInstruction;
 
-    try {
-      let lastLiveErr: unknown;
-      for (let idx = 0; idx < liveCandidateModels.length; idx += 1) {
-        if (closed) return;
-        const candidateLiveModel = liveCandidateModels[idx];
-        const hasFallbackRemaining = idx < liveCandidateModels.length - 1;
-        try {
-          session = await connectWithModelAndVoice(
-            candidateLiveModel,
-            targetVoice,
-            hasFallbackRemaining
-          );
-          break;
-        } catch (candidateErr) {
-          lastLiveErr = candidateErr;
-          if (!hasFallbackRemaining || isAuthError(candidateErr)) {
-            throw candidateErr;
-          }
-          console.warn(
-            `[LiveCall] Primary model ${candidateLiveModel} unavailable, falling back to ${liveCandidateModels[idx + 1]}`
-          );
-        }
+    const forwardPayloadToSession = (msg: {
+      audio?: string;
+      language?: string;
+      textPrompt?: string;
+    }) => {
+      if (!session || closed) return;
+      if (msg.audio) {
+        session.sendRealtimeInput({
+          audio: { data: msg.audio, mimeType: 'audio/pcm;rate=16000' },
+        });
       }
-
-      if (!session) {
-        throw lastLiveErr || new Error('Gemini Live connection failed.');
-      }
-
-      if (closed) {
+      if (msg.language) {
+        activeLanguage = msg.language;
         try {
-          session?.close();
+          session.sendContextUpdate({
+            systemInstruction: buildConfiguredLiveSystemInstruction(activeLanguage, activeVoiceName),
+          });
         } catch {
-          // ignore
+          session.sendClientContent({
+            turns: `Please switch our spoken language to ${activeLanguage}.`,
+            turnComplete: false,
+          });
         }
-        return;
+      }
+      if (msg.textPrompt) {
+        session.sendRealtimeInput({ text: msg.textPrompt });
+      }
+    };
+
+    const startUpstreamLiveSession = async () => {
+      if (startedUpstream || closed) return;
+      startedUpstream = true;
+
+      if (activeSoulId && activeAuthToken) {
+        try {
+          const verifiedUser = await Promise.race([
+            verifyJwtFn(activeAuthToken),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+          ]);
+          if (verifiedUser?.userId && !closed) {
+            const latestSoulRow = await Promise.race([
+              fetchSoulByIdFn(verifiedUser.userId, activeSoulId),
+              new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+            ]);
+            if (latestSoulRow && !closed) {
+              const rowData =
+                latestSoulRow.data && typeof latestSoulRow.data === 'object'
+                  ? latestSoulRow.data
+                  : {};
+              const dbName = String(latestSoulRow.name || rowData.name || '').trim();
+              if (dbName) activeSoulName = dbName;
+              const dbVoice = typeof rowData.voiceName === 'string' ? rowData.voiceName.trim() : '';
+              if (dbVoice) activeVoiceName = resolveLiveVoiceName(dbVoice);
+              const dbVocalStyle = String(
+                rowData.vocalDelivery || rowData.voiceStyle || ''
+              ).trim();
+              if (dbVocalStyle) activeVocalStyle = dbVocalStyle;
+              if (rowData.cadence && typeof rowData.cadence === 'object') {
+                activeCadence = rowData.cadence;
+                activeCadenceNotes = '';
+              }
+            }
+          }
+        } catch {
+          // Non-fatal: continue with handshake values if Supabase lookup fails
+        }
       }
 
-      while (pendingPayloads.length > 0) {
-        const next = pendingPayloads.shift();
-        if (next) forwardPayloadToSession(next);
-      }
+      if (closed) return;
 
-      if (clientWs.readyState === WebSocket.OPEN) {
-        clientWs.send(JSON.stringify({ ready: true }));
-      }
-    } catch (err) {
-      const formatted = formatApiError(err);
-      const fatal =
-        !process.env.GEMINI_API_KEY ||
-        formatted.status === 400 ||
-        formatted.status === 401 ||
-        formatted.status === 403 ||
-        formatted.status === 404;
-      if (clientWs.readyState === WebSocket.OPEN) {
-        clientWs.send(JSON.stringify({ error: formatted.message, fatal }));
-      }
-      closed = true;
-      clientWs.close(1011, 'Upstream connect failed');
-    }
-  };
-
-  // Fallback timer: if client opens WS without sending explicit `init` frame within 450ms, start immediately
-  const initFallbackTimer = setTimeout(() => {
-    void startUpstreamLiveSession();
-  }, 450);
-
-  clientWs.on('message', (raw) => {
-    if (closed) return;
-    try {
-      const msg = JSON.parse(raw.toString()) as {
-        type?: string;
-        soulName?: string;
-        userName?: string;
-        voiceName?: string;
-        language?: string;
-        systemInstruction?: string;
-        audio?: string;
-        video?: string;
-        textPrompt?: string;
+      const connectWithModelAndVoice = async (
+        liveModel: string,
+        voiceToUse: CoreLiveVoice,
+        allowFallbackOnConnectFailure: boolean
+      ) => {
+        const handshakeTimeoutMs = 10000;
+        let handshakeOpen = false;
+        return Promise.race([
+          activeLiveAi.live.connect({
+            model: liveModel,
+            config: buildLiveCallSessionConfig({
+              voiceName: voiceToUse,
+              systemInstruction: buildBaseLiveInstruction(activeLanguage),
+              vocalStyle: activeVocalStyle,
+              cadence: activeCadence,
+              cadenceNotes: activeCadenceNotes,
+            }),
+            callbacks: {
+              onopen: () => {
+                handshakeOpen = true;
+                if (!closed && clientWs.readyState === WebSocket.OPEN) {
+                  clientWs.send(JSON.stringify({ ready: true, model: liveModel, voiceName: voiceToUse }));
+                }
+              },
+              onmessage: (message: LiveServerMessage) => {
+                if (closed || clientWs.readyState !== WebSocket.OPEN) return;
+                const content = message.serverContent;
+                // Dispatch audio chunks first for lowest-latency 24kHz playback
+                for (const part of content?.modelTurn?.parts ?? []) {
+                  if (part.inlineData?.data) {
+                    clientWs.send(JSON.stringify({ audio: part.inlineData.data }));
+                  }
+                }
+                if (content?.interrupted) {
+                  clientWs.send(JSON.stringify({ interrupted: true }));
+                }
+                if (content?.inputTranscription?.text) {
+                  clientWs.send(JSON.stringify({ inputTranscript: content.inputTranscription.text }));
+                }
+                if (content?.outputTranscription?.text) {
+                  clientWs.send(JSON.stringify({ outputTranscript: content.outputTranscription.text }));
+                }
+                if (content?.turnComplete) {
+                  clientWs.send(JSON.stringify({ turnComplete: true }));
+                }
+              },
+              onerror: (err: unknown) => {
+                if (!handshakeOpen && allowFallbackOnConnectFailure) {
+                  return;
+                }
+                if (!closed && clientWs.readyState === WebSocket.OPEN) {
+                  const formatted = formatApiError(err, Boolean(process.env.GEMINI_API_KEY) || hasInjectedLiveAi);
+                  const fatal =
+                    (!process.env.GEMINI_API_KEY && !hasInjectedLiveAi) ||
+                    formatted.status === 400 ||
+                    formatted.status === 401 ||
+                    formatted.status === 403 ||
+                    formatted.status === 404;
+                  clientWs.send(JSON.stringify({ error: formatted.message, fatal }));
+                }
+              },
+              onclose: (ev: { reason?: string; code?: number }) => {
+                if (!handshakeOpen && allowFallbackOnConnectFailure) {
+                  return;
+                }
+                if (closed) return;
+                closed = true;
+                if (clientWs.readyState === WebSocket.OPEN) {
+                  if (ev?.reason) {
+                    clientWs.send(JSON.stringify({ error: `Live session closed: ${ev.reason}` }));
+                  }
+                  clientWs.close(
+                    ev?.code === 1000 ? 1000 : 1011,
+                    ev?.reason || 'Upstream closed'
+                  );
+                }
+              },
+            },
+          }),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error('Gemini Live handshake timed out after 10s.')), handshakeTimeoutMs)
+          ),
+        ]);
       };
 
-      if (msg.type === 'init' && !startedUpstream) {
-        clearTimeout(initFallbackTimer);
-        if (msg.soulName) activeSoulName = msg.soulName;
-        if (msg.userName) activeUserName = msg.userName;
-        if (msg.voiceName) activeVoiceName = normalizeCoreVoice(msg.voiceName);
-        if (msg.language) activeLanguage = msg.language;
-        if (msg.systemInstruction) activeSystemInstruction = msg.systemInstruction;
-        void startUpstreamLiveSession();
-        return;
-      }
+      const targetVoice = resolveLiveVoiceName(activeVoiceName);
+      activeVoiceName = targetVoice;
 
-      if (!session) {
-        if (pendingPayloads.length < 40) {
-          pendingPayloads.push(msg);
+      try {
+        let lastLiveErr: unknown;
+        for (let idx = 0; idx < liveCandidateModels.length; idx += 1) {
+          if (closed) return;
+          const candidateLiveModel = liveCandidateModels[idx];
+          const hasFallbackRemaining = idx < liveCandidateModels.length - 1;
+          try {
+            session = await connectWithModelAndVoice(
+              candidateLiveModel,
+              targetVoice,
+              hasFallbackRemaining
+            );
+            break;
+          } catch (candidateErr) {
+            lastLiveErr = candidateErr;
+            if (!hasFallbackRemaining || isAuthError(candidateErr)) {
+              throw candidateErr;
+            }
+            console.warn(
+              `[LiveCall] Primary model ${candidateLiveModel} unavailable, falling back to ${liveCandidateModels[idx + 1]}`
+            );
+          }
         }
-        return;
-      }
-      forwardPayloadToSession(msg);
-    } catch {
-      // ignore malformed frames
-    }
-  });
 
-  clientWs.on('close', () => {
-    clearTimeout(initFallbackTimer);
-    closed = true;
-    try {
-      session?.close();
-    } catch {
-      // ignore close error
-    }
+        if (!session) {
+          throw lastLiveErr || new Error('Gemini Live connection failed.');
+        }
+
+        if (closed) {
+          try {
+            session?.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+
+        while (pendingPayloads.length > 0) {
+          const next = pendingPayloads.shift();
+          if (next) forwardPayloadToSession(next);
+        }
+
+        if (clientWs.readyState === WebSocket.OPEN) {
+          clientWs.send(JSON.stringify({ ready: true }));
+        }
+      } catch (err) {
+        const formatted = formatApiError(err, Boolean(process.env.GEMINI_API_KEY) || hasInjectedLiveAi);
+        const fatal =
+          (!process.env.GEMINI_API_KEY && !hasInjectedLiveAi) ||
+          formatted.status === 400 ||
+          formatted.status === 401 ||
+          formatted.status === 403 ||
+          formatted.status === 404;
+        if (clientWs.readyState === WebSocket.OPEN) {
+          clientWs.send(JSON.stringify({ error: formatted.message, fatal }));
+        }
+        closed = true;
+        clientWs.close(1011, 'Upstream connect failed');
+      }
+    };
+
+    // Fallback timer: if client opens WS without sending explicit `init` frame within 450ms, start immediately
+    const initFallbackTimer = setTimeout(() => {
+      void startUpstreamLiveSession();
+    }, 450);
+
+    clientWs.on('message', (raw) => {
+      if (closed) return;
+      try {
+        const msg = JSON.parse(raw.toString()) as {
+          type?: string;
+          authToken?: string;
+          soulId?: string;
+          soulName?: string;
+          userName?: string;
+          voiceName?: string;
+          language?: string;
+          vocalStyle?: string;
+          vocalDelivery?: string;
+          voiceStyle?: string;
+          cadence?: unknown;
+          cadenceNotes?: string;
+          systemInstruction?: string;
+          audio?: string;
+          video?: string;
+          textPrompt?: string;
+        };
+
+        if (msg.type === 'init' && !startedUpstream) {
+          clearTimeout(initFallbackTimer);
+          if (typeof msg.authToken === 'string' && msg.authToken.trim()) {
+            activeAuthToken = msg.authToken.trim();
+          }
+          if (typeof msg.soulId === 'string' && msg.soulId.trim()) {
+            activeSoulId = msg.soulId.trim();
+          }
+          if (msg.soulName) activeSoulName = msg.soulName;
+          if (msg.userName) activeUserName = msg.userName;
+          if (typeof msg.voiceName === 'string' && msg.voiceName.trim()) {
+            activeVoiceName = resolveLiveVoiceName(msg.voiceName);
+          }
+          if (msg.language) activeLanguage = msg.language;
+          const incomingVocalStyle = (
+            msg.vocalStyle ||
+            msg.vocalDelivery ||
+            msg.voiceStyle ||
+            ''
+          ).trim();
+          if (incomingVocalStyle) {
+            activeVocalStyle = incomingVocalStyle;
+          }
+          if (msg.cadence !== undefined) {
+            activeCadence = msg.cadence;
+          }
+          if (typeof msg.cadenceNotes === 'string' && msg.cadenceNotes.trim()) {
+            activeCadenceNotes = msg.cadenceNotes.trim();
+          }
+          if (msg.systemInstruction) activeSystemInstruction = msg.systemInstruction;
+          void startUpstreamLiveSession();
+          return;
+        }
+
+        if (!session) {
+          if (pendingPayloads.length < 40) {
+            pendingPayloads.push(msg);
+          }
+          return;
+        }
+        forwardPayloadToSession(msg);
+      } catch {
+        // ignore malformed frames
+      }
+    });
+
+    clientWs.on('close', () => {
+      clearTimeout(initFallbackTimer);
+      closed = true;
+      try {
+        session?.close();
+      } catch {
+        // ignore close error
+      }
+    });
   });
-});
+}
+
+attachLiveCallHandlers(liveCallWss);
 
 roomWss.on('connection', (clientWs) => {
   let joinedRoomCode: string | null = null;

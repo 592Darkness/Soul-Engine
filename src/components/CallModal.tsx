@@ -21,6 +21,7 @@ import {
   type LiveCallSessionSummary,
 } from '../utils/liveCallTranscript';
 import { formatMindMapPromptBlock } from '../utils/mindMapEngine';
+import { describeCadenceRules } from '../utils/cadenceRules';
 import { classifyGeminiError, computeRetryDelayMs } from '../utils/retryEngine';
 import { voiceNoteAudio } from '../utils/voiceNoteAudio';
 import { resolveSoulPortraitStage } from '../data/starterPortraits';
@@ -180,15 +181,16 @@ export function CallModal({
 
     const lockedTraits = soul.traits.filter((t) => t.locked).map((t) => t.label);
     const mindMapBlock = formatMindMapPromptBlock(soul.mindMap);
+    const vocalStyle = (soul.vocalDelivery || soul.voiceStyle || '').trim();
+    const cadenceNotes = describeCadenceRules(soul.cadence);
+    const selectedVoiceName = (soul.voiceName || '').trim() || 'Aoede';
     const systemInstruction = [
       `You are ${soul.name} (${soul.pronouns || 'they/them'}), ${soul.tagline || 'a close companion'}.`,
       `Speaking live with ${userName || 'You'} (${soul.relationship || 'Close friend'}).`,
       soul.backstory ? `Backstory: ${soul.backstory.slice(0, 600)}` : '',
       lockedTraits.length ? `Immutable Traits: ${lockedTraits.join(', ')}` : '',
       soul.keyMemories ? `Key Memories: ${soul.keyMemories.slice(0, 400)}` : '',
-      (soul.vocalDelivery || soul.voiceStyle)
-        ? `Vocal Delivery & Pacing Direction: ${soul.vocalDelivery || soul.voiceStyle}`
-        : '',
+      vocalStyle ? `Vocal Delivery & Pacing Direction: ${vocalStyle}` : '',
       soul.clonedVoiceProfile ? `Vocal timbre guide: ${soul.clonedVoiceProfile}` : '',
       mindMapBlock,
     ]
@@ -205,11 +207,13 @@ export function CallModal({
 
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const params = new URLSearchParams({
+        soulId: soul.id,
         soulName: soul.name,
-        voiceName: soul.voiceName,
+        voiceName: selectedVoiceName,
         language: languageRef.current,
         userName,
         model: model || 'gemini-4-live',
+        ...(vocalStyle ? { vocalStyle } : {}),
       });
       const ws = new WebSocket(`${protocol}//${window.location.host}/ws/live-call?${params.toString()}`);
       wsRef.current = ws;
@@ -264,10 +268,15 @@ export function CallModal({
           JSON.stringify({
             type: 'init',
             ...(authToken ? { authToken } : {}),
+            soulId: soul.id,
             soulName: soul.name,
             userName,
-            voiceName: soul.voiceName,
+            voiceName: selectedVoiceName,
             language: languageRef.current,
+            vocalStyle,
+            vocalDelivery: vocalStyle,
+            ...(soul.cadence ? { cadence: soul.cadence } : {}),
+            ...(cadenceNotes ? { cadenceNotes } : {}),
             systemInstruction,
           })
         );
