@@ -21,6 +21,7 @@ import {
   escapeUntrustedDelimiters,
   wrapUntrustedExternalData,
 } from './promptSanitizer';
+import { clearCachedWorkingTtsModelForTests } from './ttsModelFallback';
 
 // Helper to launch ephemeral HTTP server from Express app
 function startEphemeralServer(app: ReturnType<typeof createSoulEngineApp>) {
@@ -881,6 +882,160 @@ test('Universal Turn & Part Coercion: supports role assistant/soul/system, extra
     await close();
   }
 });
+
+test('POST /api/ai/tts uses gemini-2.5-flash-preview-tts (never gemini-2.5-flash-tts), falls back on 404 NOT_FOUND, caches working model, and returns 502 if all models fail', async () => {
+  clearCachedWorkingTtsModelForTests();
+  const attemptedCalls: Array<{
+    model: string;
+    responseModalities?: string[];
+    voiceName?: string;
+  }> = [];
+
+  // Create minimal valid 4-byte PCM base64 payload
+  const samplePcmB64 = Buffer.from([0, 0, 1, 0]).toString('base64');
+  let mode: 'fallback-after-404' | 'all-fail-404' = 'fallback-after-404';
+
+  const fakeTtsModels = {
+    generateContent: async (args: {
+      model: string;
+      config?: {
+        responseModalities?: string[];
+        speechConfig?: { voiceConfig?: { prebuiltVoiceConfig?: { voiceName?: string } } };
+      };
+    }) => {
+      attemptedCalls.push({
+        model: args.model,
+        responseModalities: args.config?.responseModalities,
+        voiceName: args.config?.speechConfig?.voiceConfig?.prebuiltVoiceConfig?.voiceName,
+      });
+
+      if (mode === 'all-fail-404') {
+        const err = new Error(`models/${args.model} is not found for API version v1beta`);
+        (err as { status?: number }).status = 404;
+        throw err;
+      }
+
+      if (args.model === 'gemini-2.5-flash-preview-tts') {
+        const err = new Error(
+          'models/gemini-2.5-flash-preview-tts is not found for API version v1beta'
+        );
+        (err as { status?: number }).status = 404;
+        throw err;
+      }
+
+      return {
+        candidates: [
+          {
+            finishReason: 'STOP',
+            content: {
+              parts: [{ inlineData: { mimeType: 'audio/l16', data: samplePcmB64 } }],
+            },
+          },
+        ],
+      };
+    },
+  };
+
+  const app = createSoulEngineApp({
+    verifyJwt: async (jwt: string) =>
+      jwt === 'valid-tts-jwt' ? { userId: 'user-tts-1', email: 'tts@example.com' } : null,
+    verifySoulOwnership: async () => true,
+    ttsAiClient: {
+      models: fakeTtsModels as unknown as NonNullable<
+        Parameters<typeof createSoulEngineApp>[0]
+      >['ttsAiClient'] extends { models: infer M }
+        ? M
+        : never,
+    },
+  });
+
+  const { baseUrl, close } = await startEphemeralServer(app);
+
+  try {
+    // 1. Primary model 404 NOT_FOUND -> falls back cleanly to gemini-2.5-pro-preview-tts; legacy gemini-2.5-flash-tts is normalized away
+    const firstResp = await fetch(`${baseUrl}/api/ai/tts`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-tts-jwt',
+      },
+      body: JSON.stringify({
+        text: 'Hey, I left you a voice note.',
+        voiceName: 'Aoede',
+        model: 'gemini-2.5-flash-tts',
+      }),
+    });
+
+    assert.equal(firstResp.status, 200);
+    const firstJson = (await firstResp.json()) as {
+      modelUsed?: string;
+      voiceName?: string;
+      audioBase64?: string;
+      mimeType?: string;
+    };
+    assert.equal(firstJson.modelUsed, 'gemini-2.5-pro-preview-tts');
+    assert.equal(firstJson.voiceName, 'Aoede');
+    assert.equal(firstJson.mimeType, 'audio/wav');
+    assert.ok(firstJson.audioBase64 && firstJson.audioBase64.length > 0);
+    assert.deepEqual(
+      attemptedCalls.map((c) => c.model),
+      ['gemini-2.5-flash-preview-tts', 'gemini-2.5-pro-preview-tts']
+    );
+    assert.equal(attemptedCalls.some((c) => c.model === 'gemini-2.5-flash-tts'), false);
+    assert.deepEqual(attemptedCalls[0].responseModalities, ['AUDIO']);
+    assert.equal(attemptedCalls[0].voiceName, 'Aoede');
+    assert.equal(attemptedCalls[1].voiceName, 'Aoede');
+
+    // 2. Subsequent call reuses cached working model (gemini-2.5-pro-preview-tts) immediately without retrying failing primary
+    attemptedCalls.length = 0;
+    const secondResp = await fetch(`${baseUrl}/api/ai/tts`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-tts-jwt',
+      },
+      body: JSON.stringify({
+        text: 'Second voice note.',
+        voiceName: 'Kore',
+      }),
+    });
+    assert.equal(secondResp.status, 200);
+    const secondJson = (await secondResp.json()) as { modelUsed?: string; voiceName?: string };
+    assert.equal(secondJson.modelUsed, 'gemini-2.5-pro-preview-tts');
+    assert.equal(secondJson.voiceName, 'Kore');
+    assert.deepEqual(
+      attemptedCalls.map((c) => c.model),
+      ['gemini-2.5-pro-preview-tts']
+    );
+
+    // 3. When all upstream TTS models fail with 404 NOT_FOUND, return 502 Bad Gateway (never raw 404)
+    clearCachedWorkingTtsModelForTests();
+    attemptedCalls.length = 0;
+    mode = 'all-fail-404';
+    const failResp = await fetch(`${baseUrl}/api/ai/tts`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-tts-jwt',
+      },
+      body: JSON.stringify({
+        text: 'Should return 502 when all models 404.',
+        voiceName: 'Aoede',
+      }),
+    });
+    assert.equal(failResp.status, 502);
+    const failJson = (await failResp.json()) as { error?: string };
+    assert.ok(failJson.error && failJson.error.length > 0);
+    assert.deepEqual(
+      attemptedCalls.map((c) => c.model),
+      ['gemini-2.5-flash-preview-tts', 'gemini-2.5-pro-preview-tts', 'gemini-2.5-flash']
+    );
+  } finally {
+    clearCachedWorkingTtsModelForTests();
+    await close();
+  }
+});
+
 
 
 

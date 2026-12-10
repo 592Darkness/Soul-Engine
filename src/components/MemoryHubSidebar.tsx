@@ -1,5 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  BookOpen,
   Brain,
   Camera,
   ImagePlus,
@@ -47,6 +48,7 @@ interface MemoryHubSidebarProps {
   onAddMemory: (item: Omit<MemoryItem, 'id' | 'createdAt'>) => void;
   onToggleMemoryPin: (id: string) => void;
   onDeleteMemory: (id: string) => void;
+  onGraduateMemories?: (soulId: string, memoryIds?: string[]) => void;
   onUpdateSoulPatch: (soulId: string, patch: Partial<Soul>) => void;
   onUpdateSoulPermissions?: (soulId: string, patch: Partial<SoulServicePermissions>) => void;
   onInspectRawContext?: (soul: Soul) => void;
@@ -70,6 +72,7 @@ export const MemoryHubSidebar: React.FC<MemoryHubSidebarProps> = ({
   onAddMemory,
   onToggleMemoryPin,
   onDeleteMemory,
+  onGraduateMemories,
   onUpdateSoulPatch,
   onUpdateSoulPermissions,
   onInspectRawContext,
@@ -114,9 +117,29 @@ export const MemoryHubSidebar: React.FC<MemoryHubSidebarProps> = ({
     }
   };
 
+  const activeCount = useMemo(() => {
+    if (!soul) return 0;
+    return memories.filter((m) => m.soulId === soul.id && m.tier !== 'archived_lorebook').length;
+  }, [memories, soul]);
+
+  const settledGraduationCount = useMemo(() => {
+    if (!soul) return 0;
+    const now = Date.now();
+    const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+    return memories.filter(
+      (m) =>
+        m.soulId === soul.id &&
+        !m.pinned &&
+        (m.tier === 'long' || m.tier === 'cascaded') &&
+        now - m.createdAt >= SEVEN_DAYS_MS
+    ).length;
+  }, [memories, soul]);
+
   const soulMemories = useMemo(() => {
     if (!soul) return [];
-    const list = memories.filter((m) => m.soulId === soul.id);
+    const list = memories.filter(
+      (m) => m.soulId === soul.id && m.tier !== 'archived_lorebook'
+    );
     if (!memQuery.trim()) return list;
     const q = memQuery.toLowerCase();
     return list.filter(
@@ -388,22 +411,47 @@ export const MemoryHubSidebar: React.FC<MemoryHubSidebarProps> = ({
           <section className="rounded-2xl border border-[#E1E6F0] dark:border-[#272730] bg-white dark:bg-[#0E0E11] p-3.5 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-semibold flex items-center gap-1">
-                Live Memory Stream ({soulMemories.length})
+                Live Memory Stream ({activeCount})
                 <HelpTip
-                  title="Multi-Tier Memory"
-                  body="Short-term chat context cascades into medium-term summaries, long-term semantic facts, and the 6-layer Mind Map."
+                  title="Multi-Tier Memory & Lore Graduation"
+                  body="Short-term context cascades into medium-term summaries, long-term semantic facts, and keyword-triggered Lorebooks."
                   align="right"
                 />
               </span>
-              <button
-                type="button"
-                onClick={onConsolidateNow}
-                disabled={isConsolidating}
-                className="px-2.5 py-1 rounded-lg bg-[#D94A56]/15 text-[#D94A56] text-[10px] font-semibold flex items-center gap-1"
-              >
-                <Sparkles className="w-3 h-3" />
-                {isConsolidating ? 'Syncing...' : 'Consolidate'}
-              </button>
+              <div className="flex items-center gap-1.5">
+                {onGraduateMemories && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (soul) onGraduateMemories(soul.id);
+                    }}
+                    title={
+                      settledGraduationCount > 0
+                        ? `Graduate ${settledGraduationCount} settled memories (>7 days) to Lorebooks`
+                        : 'Graduate Old Memories (>7 days) to keyword Lorebooks'
+                    }
+                    aria-label="Graduate Old Memories"
+                    className="px-2 py-1 rounded-lg border border-[#D94A56]/40 bg-[#D94A56]/10 text-[#D94A56] hover:bg-[#D94A56]/20 text-[10px] font-semibold flex items-center gap-1 transition-colors"
+                  >
+                    <BookOpen className="w-3 h-3" />
+                    <span>Graduate Old</span>
+                    {settledGraduationCount > 0 && (
+                      <span className="px-1 rounded-full bg-[#D94A56] text-white text-[9px] font-bold">
+                        {settledGraduationCount}
+                      </span>
+                    )}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onConsolidateNow}
+                  disabled={isConsolidating}
+                  className="px-2.5 py-1 rounded-lg bg-[#D94A56]/15 text-[#D94A56] text-[10px] font-semibold flex items-center gap-1"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  {isConsolidating ? 'Syncing...' : 'Consolidate'}
+                </button>
+              </div>
             </div>
 
             <div className="rounded-xl border border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#16161B] p-2 text-[11px] space-y-1">
@@ -475,10 +523,29 @@ export const MemoryHubSidebar: React.FC<MemoryHubSidebarProps> = ({
                   className="rounded-xl border border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#16161B] p-2 text-[11px] space-y-1"
                 >
                   <div className="flex items-center justify-between gap-1 text-[10px] text-[#5F677A] dark:text-[#9898A6]">
-                    <span className="uppercase tracking-wide font-semibold text-[#D94A56]">
-                      {m.tier} · {m.category}
+                    <span
+                      className={`uppercase tracking-wide font-semibold ${
+                        m.tier === 'archived_lorebook'
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-[#D94A56]'
+                      }`}
+                    >
+                      {m.tier === 'archived_lorebook' ? 'graduated lorebook' : m.tier} · {m.category}
                     </span>
                     <div className="flex items-center gap-1">
+                      {m.tier !== 'archived_lorebook' && onGraduateMemories && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (soul) onGraduateMemories(soul.id, [m.id]);
+                          }}
+                          title="Convert to Lorebook"
+                          aria-label={`Convert to Lorebook: ${m.summary.slice(0, 20)}`}
+                          className="text-[#5F677A] dark:text-[#9898A6] hover:text-[#D94A56] p-0.5 transition-colors"
+                        >
+                          <BookOpen className="w-3 h-3" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => onToggleMemoryPin(m.id)}

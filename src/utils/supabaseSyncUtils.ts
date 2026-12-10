@@ -28,6 +28,7 @@ import {
   mergeVoiceNotePreservingAudio,
 } from './messageMerge';
 import { normalizeVoiceNoteFrequency } from './voiceNoteTriggers';
+import { normalizeTtsModel } from '../constants/modelRegistry';
 
 export {
   mergeChatMessagePreservingAudio,
@@ -781,7 +782,7 @@ export function deserializeMemoryRow(row: Partial<SupabaseMemoryRow>): MemoryIte
       ? row.category
       : 'fact';
   const tier: MemoryTier =
-    row.tier === 'long' || row.tier === 'cascaded' ? row.tier : 'medium';
+    row.tier === 'long' || row.tier === 'cascaded' || row.tier === 'archived_lorebook' ? row.tier : 'medium';
   const imp = row.importance === 1 || row.importance === 3 ? row.importance : 2;
   return {
     id,
@@ -1006,6 +1007,7 @@ export function sanitizeUserSettingsForCloud(state: SoulEngineState): CloudUserS
   return {
     appSettings: {
       ...state.settings,
+      ttsModel: normalizeTtsModel(state.settings.ttsModel),
       timeZone: detectedTimeZone,
     },
     timeZone: detectedTimeZone,
@@ -1193,8 +1195,14 @@ export function hydrateCloudStateIntoLocal(
       ? {
           ...localState.settings,
           ...remoteSettings.appSettings,
+          ttsModel: normalizeTtsModel(
+            remoteSettings.appSettings.ttsModel ?? localState.settings.ttsModel
+          ),
         }
-      : localState.settings,
+      : {
+          ...localState.settings,
+          ttsModel: normalizeTtsModel(localState.settings.ttsModel),
+        },
     personalContext,
   };
 }
@@ -1311,8 +1319,14 @@ export function hydrateBootCloudStateIntoLocal(
       ? {
           ...localState.settings,
           ...remoteSettings.appSettings,
+          ttsModel: normalizeTtsModel(
+            remoteSettings.appSettings.ttsModel ?? localState.settings.ttsModel
+          ),
         }
-      : localState.settings,
+      : {
+          ...localState.settings,
+          ttsModel: normalizeTtsModel(localState.settings.ttsModel),
+        },
     personalContext,
   };
 

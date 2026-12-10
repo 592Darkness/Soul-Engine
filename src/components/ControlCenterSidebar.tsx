@@ -23,6 +23,7 @@ import type {
   Soul,
 } from '../types/soul';
 import { buildTimeAwarenessContext, filterActiveCalendarEvents } from '../utils/memoryEngine';
+import { formatLorebooksAndDiaryCount } from '../utils/cardFormat';
 import { resolveSoulPortraitStage } from '../data/starterPortraits';
 import type { PendingCalendarAction } from './ConfirmCalendarModal';
 import { GoogleSignInButton } from './GoogleSignInButton';
@@ -249,7 +250,7 @@ export const ControlCenterSidebar: React.FC<ControlCenterSidebarProps> = ({
           <>
             <section className="p-3 space-y-2.5">
               <div className="w-full flex items-center justify-between gap-2 text-xs font-semibold">
-                <div className="flex items-center gap-1.5 min-w-0">
+                <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
                   <button
                     type="button"
                     onClick={() => setLoreOpen((v) => !v)}
@@ -257,8 +258,11 @@ export const ControlCenterSidebar: React.FC<ControlCenterSidebarProps> = ({
                     className="flex items-center gap-1.5 text-left hover:text-[#D94A56] transition-colors"
                   >
                     <BookOpen className="w-3.5 h-3.5 text-[#D94A56] shrink-0" />
-                    <span>Lorebooks &amp; Diary ({soulJournals.length})</span>
+                    <span>Lorebooks &amp; Diary ({soulJournals.length + soulDiaries.length})</span>
                   </button>
+                  <span className="text-[10px] font-normal px-1.5 py-0.5 rounded-md bg-[#D94A56]/10 text-[#C33B47] dark:text-[#E0606B] whitespace-nowrap">
+                    {formatLorebooksAndDiaryCount(soulJournals.length, soulDiaries.length).breakdown}
+                  </span>
                   <HelpTip
                     title="Keyword Lore & Auto-Diary"
                     body="Keyword entries automatically inject context when triggered in chat. Enable Auto Daily Diary to let this Soul reflect on your day."

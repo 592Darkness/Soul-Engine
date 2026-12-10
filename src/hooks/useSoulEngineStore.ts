@@ -81,7 +81,7 @@ import {
   mergeCumulativeMindMap,
   type MindMapPatch,
 } from '../utils/mindMapEngine';
-import { isCalendarEventExpired } from '../utils/memoryEngine';
+import { isCalendarEventExpired, graduateMemoriesToLorebook } from '../utils/memoryEngine';
 import type { PostTurnExtractionResult } from '../services/geminiClient';
 import {
   SOUL_ENGINE_STORAGE_KEY,
@@ -204,6 +204,50 @@ export function useSoulEngineStore(
     stateRef.current = next;
     setState(next);
     return next;
+  };
+
+  const graduateMemories = (soulId: string, memoryIds?: string[]) => {
+    const soul = stateRef.current.souls.find((s) => s.id === soulId);
+    if (!soul) return null;
+    const activePersona =
+      stateRef.current.personas.find((p) => p.id === stateRef.current.activePersonaId) ||
+      stateRef.current.personas[0];
+
+    const result = graduateMemoriesToLorebook(stateRef.current.memories, soul, {
+      targetMemoryIds: memoryIds,
+      userName: activePersona?.name,
+    });
+
+    if (result.graduatedMemoryIds.length === 0) return result;
+
+    const now = Date.now();
+    const createdJournals: JournalEntry[] = result.newJournals.map((j) => ({
+      ...j,
+      id: uid('jour'),
+      createdAt: now,
+    }));
+
+    const next = commitState((prev) => ({
+      ...prev,
+      memories: result.updatedMemories,
+      journals: [...createdJournals, ...prev.journals],
+      souls: prev.souls.map((s) =>
+        s.id === soulId ? { ...s, mindMap: result.updatedMindMap, updatedAt: now } : s
+      ),
+    }));
+
+    for (const memId of result.graduatedMemoryIds) {
+      dirtyTrackerRef.current.markMemoryDirty(memId);
+    }
+    for (const jnl of createdJournals) {
+      dirtyTrackerRef.current.markJournalDirty(jnl.id);
+    }
+    dirtyTrackerRef.current.markMindMapDirty(soulId);
+
+    syncCacheForSoul(next, soulId);
+    scheduleDebouncedCloudSync();
+
+    return result;
   };
 
   const setSoulHasOlder = useCallback((soulId: string, hasOlder: boolean) => {
@@ -2169,6 +2213,7 @@ export function useSoulEngineStore(
     toggleMemoryPin,
     deleteMemory,
     clearSoulMemories,
+    graduateMemories,
     updateMindMap,
     resetMindMap,
     addDiaryEntry,

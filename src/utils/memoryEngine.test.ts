@@ -17,6 +17,9 @@ import {
   matchJournalEntries,
   normalizeConversationContents,
   retrieveRelevantMemories,
+  graduateMemoriesToLorebook,
+  extractLorebookKeywords,
+  isProtectedIdentityAnchor,
 } from './memoryEngine';
 import {
   buildFullSoulUploadTemplate,
@@ -24,6 +27,7 @@ import {
   exportSoulCard,
   extractPngCardJson,
   parseImportedCard,
+  formatLorebooksAndDiaryCount,
 } from './cardFormat';
 import { INITIAL_SOUL_ENGINE_STATE } from '../data/emptyState';
 import { SOUL_STARTER_TEMPLATES, buildSoulFromTemplate } from '../data/starterTemplates';
@@ -624,4 +628,102 @@ test('normalizeConversationContents strips empty parts, drops empty turns, and m
   assert.equal(normalized[1].role, 'model');
   assert.equal(normalized[1].parts[0].text, 'I am doing great');
 });
+
+test('formatLorebooksAndDiaryCount calculates combined total and badge breakdown correctly', () => {
+  const res1 = formatLorebooksAndDiaryCount(2, 3);
+  assert.equal(res1.total, 5);
+  assert.equal(res1.breakdown, '2 Lorebooks · 3 Diaries');
+
+  const res2 = formatLorebooksAndDiaryCount(0, 1);
+  assert.equal(res2.total, 1);
+  assert.equal(res2.breakdown, '0 Lorebooks · 1 Diary');
+});
+
+test('extractLorebookKeywords filters out common stopwords and returns specific keywords or bigrams', () => {
+  const kws = extractLorebookKeywords('The quick brown fox jumps over the lazy dog and the audio tape machine', 3, 5);
+  assert.ok(kws.length >= 3);
+  assert.equal(kws.includes('the'), false);
+  assert.equal(kws.includes('and'), false);
+});
+
+test('isProtectedIdentityAnchor protects core beliefs, user identity, and family references', () => {
+  assert.equal(isProtectedIdentityAnchor('User Zack is a software designer', 'Zack'), true);
+  assert.equal(isProtectedIdentityAnchor('My mother lives near the coast'), true);
+  assert.equal(isProtectedIdentityAnchor('Core belief: honesty matters'), true);
+  assert.equal(isProtectedIdentityAnchor('Bought a coffee grinder at the thrift store'), false);
+});
+
+test('graduateMemoriesToLorebook graduates old memories, archives them, prunes mind map leaf facts while preserving core anchors and pinned memories', () => {
+  const oldTime = Date.now() - 10 * 24 * 3600000; // 10 days ago (> 7 days)
+  const memories: MemoryItem[] = [
+    {
+      id: 'm-pinned',
+      soulId: sampleSoul.id,
+      summary: 'Loves analog synthesizers and dark roast coffee.',
+      category: 'preference',
+      tier: 'long',
+      importance: 3,
+      pinned: true,
+      createdAt: oldTime,
+    },
+    {
+      id: 'm-old-1',
+      soulId: sampleSoul.id,
+      summary: 'Replaced the north studio window latch in October.',
+      category: 'episode',
+      tier: 'long',
+      importance: 2,
+      pinned: false,
+      createdAt: oldTime,
+    },
+    {
+      id: 'm-recent',
+      soulId: sampleSoul.id,
+      summary: 'Working on a new project today.',
+      category: 'episode',
+      tier: 'medium',
+      importance: 1,
+      pinned: false,
+      createdAt: Date.now() - 3600000, // 1 hour ago (< 7 days)
+    },
+  ];
+
+  const soulWithMindMap: Soul = {
+    ...sampleSoul,
+    mindMap: {
+      ...sampleSoul.mindMap,
+      learnedFacts: [
+        'Replaced the north studio window latch in October.', // should be pruned & graduated
+        'User Zack values authentic conversations.', // protected identity anchor
+        'Loves analog synthesizers and dark roast coffee.', // matches pinned memory
+      ],
+    },
+  };
+
+  const result = graduateMemoriesToLorebook(memories, soulWithMindMap, {
+    userName: 'Zack',
+    now: Date.now(),
+  });
+
+  assert.deepEqual(result.graduatedMemoryIds, ['m-old-1']);
+  assert.equal(result.newJournals.length, 1);
+  assert.equal(result.newJournals[0].content.includes('Replaced the north studio window latch'), true);
+
+  const archivedMem = result.updatedMemories.find((m) => m.id === 'm-old-1');
+  assert.equal(archivedMem?.tier, 'archived_lorebook');
+
+  const recentMem = result.updatedMemories.find((m) => m.id === 'm-recent');
+  assert.equal(recentMem?.tier, 'medium'); // un-graduated because too recent
+
+  // Verify mind map pruned non-core leaf facts while preserving protected anchors & pinned matching facts
+  assert.equal(result.updatedMindMap.learnedFacts.length, 2);
+  assert.ok(result.updatedMindMap.learnedFacts.some((f) => f.includes('Zack values')));
+  assert.ok(result.updatedMindMap.learnedFacts.some((f) => f.includes('analog synthesizers')));
+  assert.equal(result.prunedMindMapFactsCount, 1);
+
+  // Verify archived_lorebook memories are excluded from retrieveRelevantMemories
+  const retrieved = retrieveRelevantMemories(result.updatedMemories, sampleSoul.id, 'window latch');
+  assert.equal(retrieved.some((m) => m.id === 'm-old-1'), false);
+});
+
 

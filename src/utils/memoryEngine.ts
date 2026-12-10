@@ -10,7 +10,8 @@ import type {
   UserPersona,
 } from '../types/soul';
 import type { WorkspaceContextSnapshot } from '../services/workspaceContextService';
-import { formatMindMapPromptBlock } from './mindMapEngine';
+import { formatMindMapPromptBlock, isSemanticListMatch, normalizeMindMap } from './mindMapEngine';
+import type { MindMapState } from '../types/soul';
 import { describeCadenceRules } from './cadenceRules';
 import { resolveSoulPermissions } from './liveContextCompiler';
 import {
@@ -562,7 +563,9 @@ export function retrieveRelevantMemories(
   queryEmbedding?: number[],
   limit = 6
 ): MemoryItem[] {
-  const soulMemories = memories.filter((m) => m.soulId === soulId);
+  const soulMemories = memories.filter(
+    (m) => m.soulId === soulId && m.tier !== 'archived_lorebook'
+  );
   if (soulMemories.length === 0) return [];
 
   const scoreMemory = (memory: MemoryItem) => {
@@ -768,8 +771,8 @@ export function buildSoulSystemInstruction(params: {
   }
 
   const cappedMemories = [
-    ...relevantMemories.filter((m) => m.pinned),
-    ...relevantMemories.filter((m) => !m.pinned).slice(0, 6),
+    ...relevantMemories.filter((m) => m.pinned && m.tier !== 'archived_lorebook'),
+    ...relevantMemories.filter((m) => !m.pinned && m.tier !== 'archived_lorebook').slice(0, 6),
   ];
 
   const cascaded = cappedMemories.filter((m) => m.tier === 'cascaded');
@@ -1055,3 +1058,247 @@ export function buildGeminiContents(
 export function estimateContextTokens(text: string): number {
   return Math.ceil(text.length / 4);
 }
+
+export const LOREBOOK_STOPWORDS = new Set([
+  'a', 'about', 'above', 'after', 'again', 'against', 'all', 'am', 'an', 'and', 'any',
+  'are', 'aren', 'arent', 'as', 'at', 'be', 'because', 'been', 'before', 'being', 'below',
+  'between', 'both', 'but', 'by', 'can', 'cannot', 'could', 'couldnt', 'did', 'didn', 'didnt',
+  'do', 'does', 'doesn', 'doesnt', 'doing', 'dont', 'down', 'during', 'each', 'few', 'for',
+  'from', 'further', 'had', 'hadnt', 'has', 'hasnt', 'have', 'havent', 'having', 'he', 'hed',
+  'hell', 'hes', 'her', 'here', 'heres', 'hers', 'herself', 'him', 'himself', 'his', 'how',
+  'hows', 'i', 'id', 'ill', 'im', 'ive', 'if', 'in', 'into', 'is', 'isnt', 'it', 'its', 'itself',
+  'just', 'lets', 'me', 'more', 'most', 'mustnt', 'my', 'myself', 'no', 'nor', 'not', 'of',
+  'off', 'on', 'once', 'only', 'or', 'other', 'ought', 'our', 'ours', 'ourselves', 'out',
+  'over', 'own', 'same', 'shant', 'she', 'shed', 'shell', 'shes', 'should', 'shouldnt', 'so',
+  'some', 'such', 'than', 'that', 'thats', 'the', 'their', 'theirs', 'them', 'themselves',
+  'then', 'there', 'theres', 'these', 'they', 'theyd', 'theyll', 'theyre', 'theyve', 'this',
+  'those', 'through', 'to', 'too', 'under', 'until', 'up', 'very', 'was', 'wasnt', 'we', 'wed',
+  'well', 'were', 'werent', 'weve', 'what', 'whats', 'when', 'whens', 'where', 'wheres',
+  'which', 'while', 'who', 'whos', 'whom', 'why', 'whys', 'with', 'wont', 'would', 'wouldnt',
+  'you', 'youd', 'youll', 'youre', 'youve', 'your', 'yours', 'yourself', 'yourselves',
+  'also', 'really', 'user', 'soul', 'friend', 'someone', 'something', 'thing', 'things',
+  'likes', 'loves', 'always', 'never', 'often', 'sometimes', 'knows', 'thinks', 'feels',
+  'said', 'told', 'went', 'like', 'love', 'good', 'well', 'much', 'many', 'back', 'even'
+]);
+
+export function extractLorebookKeywords(
+  text: string,
+  minCount = 3,
+  maxCount = 6,
+  fallbackTerms: string[] = []
+): string[] {
+  const words = text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s_-]/g, ' ')
+    .split(/\s+/)
+    .map((w) => w.trim())
+    .filter((w) => w.length >= 3 && !/^\d+$/.test(w) && !LOREBOOK_STOPWORDS.has(w));
+
+  const freq = new Map<string, number>();
+  for (const w of words) {
+    freq.set(w, (freq.get(w) || 0) + 1);
+  }
+
+  // Also collect consecutive pairs if both words are non-stopwords
+  for (let i = 0; i < words.length - 1; i++) {
+    const pair = `${words[i]} ${words[i + 1]}`;
+    freq.set(pair, (freq.get(pair) || 0) + 1.25);
+  }
+
+  const sorted = Array.from(freq.entries())
+    .sort((a, b) => b[1] - a[1] || b[0].length - a[0].length)
+    .map(([w]) => w);
+
+  const keywords: string[] = [];
+  for (const w of sorted) {
+    if (!keywords.includes(w)) {
+      keywords.push(w);
+      if (keywords.length >= maxCount) break;
+    }
+  }
+
+  for (const fallback of fallbackTerms) {
+    if (keywords.length >= maxCount) break;
+    const clean = fallback.toLowerCase().trim();
+    if (clean && clean.length >= 3 && !LOREBOOK_STOPWORDS.has(clean) && !keywords.includes(clean)) {
+      keywords.push(clean);
+    }
+  }
+
+  const safeFallbacks = ['lore', 'archive', 'history', 'background', 'context', 'facts'];
+  for (const fb of safeFallbacks) {
+    if (keywords.length >= minCount) break;
+    if (!keywords.includes(fb)) {
+      keywords.push(fb);
+    }
+  }
+
+  return keywords.slice(0, Math.max(minCount, Math.min(maxCount, keywords.length)));
+}
+
+export function isProtectedIdentityAnchor(factText: string, userName?: string): boolean {
+  const lower = factText.toLowerCase();
+
+  // User identity protection
+  if (userName && userName.trim() && lower.includes(userName.trim().toLowerCase())) return true;
+  if (/\b(identity|who\s+i\s+am|core\s+belief|user('s)?\s+identity|name\s+is)\b/i.test(lower)) {
+    return true;
+  }
+
+  // Family relationships protection
+  if (
+    /\b(mother|father|parent|parents|mom|dad|brother|sister|sibling|siblings|son|daughter|child|children|family|wife|husband|spouse|partner|married|marriage)\b/i.test(
+      lower
+    )
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+export interface GraduationOptions {
+  now?: number;
+  minAgeDays?: number;
+  targetMemoryIds?: string[];
+  userName?: string;
+}
+
+export interface GraduationResult {
+  graduatedMemoryIds: string[];
+  newJournals: Array<Omit<JournalEntry, 'id' | 'createdAt'>>;
+  updatedMemories: MemoryItem[];
+  updatedMindMap: MindMapState;
+  prunedMindMapFactsCount: number;
+}
+
+export function graduateMemoriesToLorebook(
+  memories: MemoryItem[],
+  soul: Soul,
+  options?: GraduationOptions
+): GraduationResult {
+  const now = options?.now || Date.now();
+  const minAgeMs = (options?.minAgeDays != null ? options.minAgeDays : 7) * 24 * 60 * 60 * 1000;
+  const targetIds = options?.targetMemoryIds ? new Set(options.targetMemoryIds) : null;
+
+  // 1. Select settled permanent memories (tier === 'long' || tier === 'cascaded', pinned === false)
+  const candidates = memories.filter((m) => {
+    if (m.soulId !== soul.id) return false;
+    if (m.pinned) return false;
+    if (m.tier === 'archived_lorebook') return false;
+    if (m.tier !== 'long' && m.tier !== 'cascaded') return false;
+    if (targetIds) {
+      return targetIds.has(m.id);
+    }
+    return now - m.createdAt >= minAgeMs;
+  });
+
+  const currentMindMap = normalizeMindMap(soul.mindMap, now);
+
+  if (candidates.length === 0) {
+    return {
+      graduatedMemoryIds: [],
+      newJournals: [],
+      updatedMemories: memories,
+      updatedMindMap: currentMindMap,
+      prunedMindMapFactsCount: 0,
+    };
+  }
+
+  // 2. Group related facts by subject/entity
+  const clusters = new Map<string, MemoryItem[]>();
+  for (const m of candidates) {
+    const kws = extractLorebookKeywords(m.summary, 3, 6, [m.category]);
+    const primaryKey = kws[0] || m.category || 'general';
+    const existing = clusters.get(primaryKey) || [];
+    existing.push(m);
+    clusters.set(primaryKey, existing);
+  }
+
+  const newJournals: Array<Omit<JournalEntry, 'id' | 'createdAt'>> = [];
+  const candidateIdSet = new Set(candidates.map((c) => c.id));
+
+  for (const [key, memList] of clusters.entries()) {
+    const combinedText = memList.map((m) => m.summary.trim()).join(' ');
+    const keywords = extractLorebookKeywords(
+      combinedText,
+      3,
+      6,
+      [key, ...memList.map((m) => m.category)]
+    );
+
+    const capKey = key.charAt(0).toUpperCase() + key.slice(1);
+    const title =
+      memList.length === 1 && memList[0].summary.length < 40
+        ? `Lore: ${memList[0].summary.replace(/[.]+$/, '')}`
+        : `Lore: ${capKey}`;
+
+    const uniqueSummaries = Array.from(new Set(memList.map((m) => m.summary.trim())));
+    const content = uniqueSummaries.join('\n- ');
+
+    newJournals.push({
+      soulId: soul.id,
+      title,
+      keywords,
+      content: memList.length > 1 ? `- ${content}` : uniqueSummaries[0],
+      pinnedAlways: false,
+    });
+  }
+
+  // 3. Prune graduated non-core details from bloated leaf nodes of mind_maps
+  // Strictly preserve core identity anchors (Core Beliefs, user identity, family, pinned memories)
+  const pinnedMemories = memories.filter((m) => m.soulId === soul.id && m.pinned);
+  const pinnedSummaries = pinnedMemories.map((m) => m.summary.toLowerCase());
+  const candidateSummaries = candidates.map((c) => c.summary);
+
+  const initialFactCount = currentMindMap.learnedFacts.length;
+  const filteredLearnedFacts = currentMindMap.learnedFacts.filter((fact) => {
+    // Strictly preserve core identity anchors, user identity, family
+    if (isProtectedIdentityAnchor(fact, options?.userName)) {
+      return true;
+    }
+    // Strictly preserve facts matching pinned memories
+    const lowerFact = fact.toLowerCase();
+    if (pinnedSummaries.some((ps) => ps.includes(lowerFact) || lowerFact.includes(ps))) {
+      return true;
+    }
+    // Check if fact matches any of the graduated candidate summaries
+    const matchesCandidate = candidateSummaries.some(
+      (cs) =>
+        isSemanticListMatch(fact, cs) ||
+        lowerFact.includes(cs.toLowerCase()) ||
+        cs.toLowerCase().includes(lowerFact)
+    );
+    // If it matches a graduated memory, prune it from the leaf node
+    return !matchesCandidate;
+  });
+
+  const prunedMindMapFactsCount = initialFactCount - filteredLearnedFacts.length;
+
+  const updatedMindMap: MindMapState = {
+    ...currentMindMap,
+    coreBeliefs: [...currentMindMap.coreBeliefs], // strictly preserved
+    learnedFacts: filteredLearnedFacts,
+    lastUpdatedAt: now,
+  };
+
+  // 4. Mark graduated memories (tier = 'archived_lorebook')
+  const updatedMemories = memories.map((m) => {
+    if (candidateIdSet.has(m.id)) {
+      return {
+        ...m,
+        tier: 'archived_lorebook' as const,
+      };
+    }
+    return m;
+  });
+
+  return {
+    graduatedMemoryIds: Array.from(candidateIdSet),
+    newJournals,
+    updatedMemories,
+    updatedMindMap,
+    prunedMindMapFactsCount,
+  };
+}
+

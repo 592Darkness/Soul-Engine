@@ -18,6 +18,7 @@ import {
 } from '../types/soul';
 import { normalizeMindMap } from './mindMapEngine';
 import { normalizeCoreVoice } from '../constants/geminiVoices';
+import { normalizeTtsModel } from '../constants/modelRegistry';
 import { getSafeLocalStorage } from './safeStorage';
 import { normalizeVoiceNoteFrequency } from './voiceNoteTriggers';
 import {
@@ -92,7 +93,13 @@ export function loadSoulEngineMeta(
         typeof parsed.activePersonaId === 'string'
           ? parsed.activePersonaId
           : fallback.activePersonaId,
-      settings: parsed.settings ? { ...fallback.settings, ...parsed.settings } : fallback.settings,
+      settings: parsed.settings
+        ? {
+            ...fallback.settings,
+            ...parsed.settings,
+            ttsModel: normalizeTtsModel(parsed.settings.ttsModel ?? fallback.settings.ttsModel),
+          }
+        : fallback.settings,
       personas: Array.isArray(parsed.personas) ? parsed.personas : fallback.personas,
       shortcuts: Array.isArray(parsed.shortcuts) ? parsed.shortcuts : fallback.shortcuts,
       groups: Array.isArray(parsed.groups) ? sanitizeGroupsForMeta(parsed.groups) : fallback.groups,
@@ -486,10 +493,7 @@ export function migrateLegacyState(
     ...fallback.settings,
     ...(restSettings as Partial<AppSettings>),
     model: normalizeModelId(rawSettings.model),
-    ttsModel:
-      typeof rawSettings.ttsModel === 'string' && rawSettings.ttsModel.trim()
-        ? rawSettings.ttsModel.trim()
-        : fallback.settings.ttsModel || 'gemini-3.8-flash-lite-tts',
+    ttsModel: normalizeTtsModel(rawSettings.ttsModel ?? fallback.settings.ttsModel),
     liveCallModel:
       typeof rawSettings.liveCallModel === 'string' && rawSettings.liveCallModel.trim()
         ? rawSettings.liveCallModel.trim()

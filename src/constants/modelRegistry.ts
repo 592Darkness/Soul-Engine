@@ -7,7 +7,7 @@ export interface ModelOption {
 }
 
 export const DEFAULT_TEXT_MODEL = 'gemini-3.1-flash-lite';
-export const DEFAULT_TTS_MODEL = 'gemini-3.8-flash-lite-tts';
+export const DEFAULT_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
 export const DEFAULT_LIVE_MODEL = 'gemini-4-live';
 export const DEFAULT_EMBEDDING_MODEL = 'gemini-embedding-2';
 
@@ -71,31 +71,32 @@ export const TEXT_GENERATION_MODELS: readonly ModelOption[] = [
 
 export const VOICE_NOTE_TTS_MODELS: readonly ModelOption[] = [
   {
-    id: 'gemini-3.8-flash-lite-tts',
-    label: 'Gemini 3.8 Flash Lite TTS',
-    description: 'Default voice note synthesis engine',
+    id: 'gemini-2.5-flash-preview-tts',
+    label: 'Gemini 2.5 Flash Preview TTS',
+    description: 'Primary low-latency locked voice synthesis engine',
     quota: '3 RPM / 10 RPD',
     isDefault: true,
   },
   {
-    id: 'gemini-3.8-flash-tts',
-    label: 'Gemini 3.8 Flash TTS',
-    description: 'Expressive emotional delivery voice note tier',
+    id: 'gemini-2.5-pro-preview-tts',
+    label: 'Gemini 2.5 Pro Preview TTS',
+    description: 'High-expressiveness natural speech fallback',
     quota: '3 RPM / 10 RPD',
   },
   {
-    id: 'gemini-3.1-flash-tts',
-    label: 'Gemini 3.1 Flash TTS',
-    description: 'Low-latency natural speech synthesis',
-    quota: '3 RPM / 10 RPD',
-  },
-  {
-    id: 'gemini-2.5-flash-tts',
-    label: 'Gemini 2.5 Flash TTS',
-    description: 'Reliable high-compatibility locked voice fallback',
-    quota: '3 RPM / 10 RPD',
+    id: 'gemini-2.5-flash',
+    label: 'Gemini 2.5 Flash',
+    description: 'General multimodal audio fallback tier',
+    quota: '15 RPM / 500 RPD',
   },
 ] as const;
+
+const LEGACY_TTS_MODEL_ALIASES: Record<string, string> = {
+  'gemini-2.5-flash-tts': 'gemini-2.5-flash-preview-tts',
+  'gemini-3.8-flash-lite-tts': 'gemini-2.5-flash-preview-tts',
+  'gemini-3.8-flash-tts': 'gemini-2.5-pro-preview-tts',
+  'gemini-3.1-flash-tts': 'gemini-2.5-flash-preview-tts',
+};
 
 export const REALTIME_LIVE_CALL_MODELS: readonly ModelOption[] = [
   {
@@ -150,7 +151,9 @@ export function normalizeTextModel(raw?: unknown): string {
 
 export function normalizeTtsModel(raw?: unknown): string {
   if (typeof raw === 'string' && raw.trim()) {
-    return raw.trim();
+    const cleaned = raw.trim().replace(/^models\//i, '');
+    const alias = LEGACY_TTS_MODEL_ALIASES[cleaned.toLowerCase()];
+    return alias || cleaned;
   }
   return DEFAULT_TTS_MODEL;
 }

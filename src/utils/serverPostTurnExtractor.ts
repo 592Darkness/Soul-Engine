@@ -107,7 +107,7 @@ export function normalizePostTurnExtractionResult(
 
   const normalizeTier = (val: unknown): MemoryTier => {
     const str = String(val || '').toLowerCase();
-    if (str === 'long' || str === 'cascaded') return str;
+    if (str === 'long' || str === 'cascaded' || str === 'archived_lorebook') return str;
     return 'medium';
   };
 

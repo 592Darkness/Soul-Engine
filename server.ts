@@ -37,6 +37,7 @@ import {
 import {
   DEFAULT_TEXT_MODEL,
   TEXT_GENERATION_MODELS,
+  normalizeTtsModel,
 } from './src/constants/modelRegistry';
 import {
   createWorkspaceServerDeps,
@@ -51,7 +52,10 @@ import {
 } from './src/utils/googleWorkspaceServer';
 import { startAutonomousHeartbeatLoop } from './src/utils/autonomousHeartbeat';
 import {
+  buildTtsPromptParts,
   executeLockedVoiceTtsWithFallback,
+  isFatalAuthError,
+  isModelNotFoundOrUnsupportedError,
   isRateLimitOrQuotaError,
 } from './src/utils/ttsModelFallback';
 import {
@@ -71,6 +75,8 @@ import {
   createLeadingTimestampStreamSanitizer,
   stripLeadingTimestampBracket,
 } from './src/utils/voiceNoteTriggers';
+import { graduateMemoriesToLorebook } from './src/utils/memoryEngine';
+import type { MemoryItem, Soul } from './src/types/soul';
 
 dotenv.config();
 
@@ -171,11 +177,49 @@ const liveAi = new GoogleGenAI({
   },
 });
 
-function formatApiError(err: unknown): { status: number; message: string } {
-  const formatted = formatGeminiErrorPayload(err, Boolean(process.env.GEMINI_API_KEY));
+function formatApiError(
+  err: unknown,
+  hasApiKey = Boolean(process.env.GEMINI_API_KEY)
+): { status: number; message: string } {
+  const formatted = formatGeminiErrorPayload(err, hasApiKey);
   return {
     status: formatted.status,
     message: sanitizeErrorMessage(formatted.message, formatted.message),
+  };
+}
+
+function formatTtsUpstreamError(
+  err: unknown,
+  hasTtsAuth: boolean
+): { status: number; message: string } {
+  if (!hasTtsAuth) {
+    return {
+      status: 500,
+      message: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
+    };
+  }
+  if (isFatalAuthError(err)) {
+    return formatApiError(err, true);
+  }
+  if (isRateLimitOrQuotaError(err)) {
+    return {
+      status: 429,
+      message:
+        'Gemini TTS rate limit reached across available models. Please try again shortly.',
+    };
+  }
+  const formatted = formatApiError(err, true);
+  // Never emit raw 404 from TTS routes so upstream model unavailability is not confused with missing routes.
+  const status =
+    formatted.status === 404 ||
+    formatted.status >= 500 ||
+    isModelNotFoundOrUnsupportedError(err)
+      ? 502
+      : 502;
+  return {
+    status,
+    message:
+      formatted.message || 'All upstream Gemini TTS models failed to synthesize audio.',
   };
 }
 
@@ -906,6 +950,124 @@ ${recentTranscript}`,
   }
 });
 
+app.post('/api/memory/graduate', aiRateLimit, async (req, res) => {
+  try {
+    if (!(await enforceSoulOwnership(req, res))) {
+      return;
+    }
+    const { soulId, userId, memoryIds, memories, soul, userName } = req.body as {
+      soulId: string;
+      userId?: string;
+      memoryIds?: string[];
+      memories?: MemoryItem[];
+      soul?: Soul;
+      userName?: string;
+    };
+
+    if (!soulId) {
+      res.status(400).json({ error: 'Missing soulId.' });
+      return;
+    }
+
+    if (Array.isArray(memories) && soul) {
+      const result = graduateMemoriesToLorebook(memories, soul, {
+        targetMemoryIds: memoryIds,
+        userName,
+      });
+      res.json(result);
+      return;
+    }
+
+    const supabaseAdmin = getSupabaseAdminClient();
+    if (supabaseAdmin && (userId || (req as unknown as { user?: { id: string } }).user?.id)) {
+      const effectiveUserId = userId || (req as unknown as { user?: { id: string } }).user?.id;
+      const { data: soulRow } = await supabaseAdmin
+        .from('souls')
+        .select('*')
+        .eq('user_id', effectiveUserId)
+        .eq('id', soulId)
+        .maybeSingle();
+
+      const { data: memRows } = await supabaseAdmin
+        .from('memories')
+        .select('*')
+        .eq('user_id', effectiveUserId)
+        .eq('soul_id', soulId);
+
+      const { data: mmRow } = await supabaseAdmin
+        .from('mind_maps')
+        .select('mind_map')
+        .eq('user_id', effectiveUserId)
+        .eq('soul_id', soulId)
+        .maybeSingle();
+
+      if (!soulRow) {
+        res.status(404).json({ error: 'Soul not found.' });
+        return;
+      }
+
+      const syntheticSoul: Soul = {
+        ...soulRow,
+        mindMap: mmRow?.mind_map || soulRow.mind_map || {},
+      };
+
+      const mappedMemories: MemoryItem[] = (memRows || []).map((r: Record<string, any>) => ({
+        id: r.id,
+        soulId: r.soul_id,
+        summary: r.summary,
+        category: r.category,
+        tier: r.tier,
+        importance: r.importance,
+        pinned: r.pinned,
+        embedding: r.embedding,
+        createdAt: new Date(r.created_at).getTime(),
+      }));
+
+      const result = graduateMemoriesToLorebook(mappedMemories, syntheticSoul, {
+        targetMemoryIds: memoryIds,
+        userName,
+      });
+
+      if (result.graduatedMemoryIds.length > 0) {
+        const journalInserts = result.newJournals.map((j) => ({
+          id: `jour-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          user_id: effectiveUserId,
+          soul_id: soulId,
+          title: j.title,
+          keywords: j.keywords,
+          content: j.content,
+          pinned_always: j.pinnedAlways,
+        }));
+        await supabaseAdmin.from('journals').insert(journalInserts);
+
+        await supabaseAdmin
+          .from('memories')
+          .update({ tier: 'archived_lorebook', updated_at: new Date().toISOString() })
+          .eq('user_id', effectiveUserId)
+          .in('id', result.graduatedMemoryIds);
+
+        await supabaseAdmin.from('mind_maps').upsert(
+          {
+            user_id: effectiveUserId,
+            soul_id: soulId,
+            mind_map: result.updatedMindMap,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'user_id,soul_id' }
+        );
+      }
+
+      res.json(result);
+      return;
+    }
+
+    res.status(400).json({ error: 'Provide memories and soul, or authenticate to use DB.' });
+  } catch (err) {
+    const formatted = formatApiError(err);
+    res.status(formatted.status).json({ error: formatted.message });
+  }
+});
+
 function parseLooseJsonObject(rawText: string): Record<string, unknown> {
   const trimmed = (rawText || '').trim();
   if (!trimmed) return {};
@@ -1383,7 +1545,7 @@ app.post('/api/soul/thought', aiRateLimit, async (req, res) => {
   }
 });
 
-// 7. TTS Unary (Single-Call Locked-Voice Voice Note Synthesis: gemini-3.8-flash-lite-tts -> gemini-2.5-flash-tts on 429)
+// 7. TTS Unary (Single-Call Locked-Voice Voice Note Synthesis: gemini-2.5-flash-preview-tts -> gemini-2.5-pro-preview-tts -> gemini-2.5-flash)
 app.post(['/api/ai/tts', '/api/tts'], aiRateLimit, async (req, res) => {
   try {
     if (!(await enforceSoulOwnership(req, res))) {
@@ -1441,7 +1603,10 @@ app.post(['/api/ai/tts', '/api/tts'], aiRateLimit, async (req, res) => {
           voiceName: chosenVoice,
           speechStyle: combinedStyle || undefined,
           spokenText,
-          preferredModel: typeof model === 'string' && model.trim() ? model.trim() : undefined,
+          preferredModel:
+            typeof model === 'string' && model.trim()
+              ? normalizeTtsModel(model)
+              : undefined,
         },
         async ({ model: chosenModel, voiceName: lockedVoice, speechStyle, spokenText: promptText }) => {
           const timeoutSignal = AbortSignal.timeout(25000);
@@ -1454,12 +1619,7 @@ app.post(['/api/ai/tts', '/api/tts'], aiRateLimit, async (req, res) => {
             contents: [
               {
                 role: 'user',
-                parts: [
-                  {
-                    text: promptText,
-                    ...(speechStyle ? { speechMetadata: { style: speechStyle } } : {}),
-                  },
-                ],
+                parts: buildTtsPromptParts(chosenModel, promptText, speechStyle),
               },
             ],
             config: {
@@ -1481,14 +1641,11 @@ app.post(['/api/ai/tts', '/api/tts'], aiRateLimit, async (req, res) => {
         if (!res.writableEnded) res.status(499).json({ error: 'Request aborted.' });
         return;
       }
-      if (isRateLimitOrQuotaError(synthErr)) {
-        res.status(429).json({
-          error: 'Gemini TTS rate limit reached on both primary and fallback models. Please try again shortly.',
-        });
-        return;
-      }
-      const formatted = formatApiError(synthErr);
-      res.status(formatted.status).json({ error: formatted.message });
+      const upstreamErr = formatTtsUpstreamError(
+        synthErr,
+        Boolean(process.env.GEMINI_API_KEY) || hasInjectedTtsAi
+      );
+      res.status(upstreamErr.status).json({ error: upstreamErr.message });
       return;
     }
 
@@ -1517,12 +1674,15 @@ app.post(['/api/ai/tts', '/api/tts'], aiRateLimit, async (req, res) => {
       modelUsed: synthResult.modelUsed,
     });
   } catch (err) {
-    const formatted = formatApiError(err);
-    res.status(formatted.status).json({ error: formatted.message });
+    const upstreamErr = formatTtsUpstreamError(
+      err,
+      Boolean(process.env.GEMINI_API_KEY) || hasInjectedTtsAi
+    );
+    res.status(upstreamErr.status).json({ error: upstreamErr.message });
   }
 });
 
-// 8. Real-time Voice Audition Preview (locked voice with gemini-3.8-flash-lite-tts -> gemini-2.5-flash-tts 429 fallback)
+// 8. Real-time Voice Audition Preview (locked voice with gemini-2.5-flash-preview-tts -> gemini-2.5-pro-preview-tts -> gemini-2.5-flash fallback)
 app.post('/api/voice-preview', aiRateLimit, async (req, res) => {
   try {
     if (!process.env.GEMINI_API_KEY && !hasInjectedTtsAi) {
@@ -1563,19 +1723,16 @@ app.post('/api/voice-preview', aiRateLimit, async (req, res) => {
           ? AbortSignal.any([ac.signal, timeoutSignal])
           : timeoutSignal;
 
-        return ttsAi.models.generateContent({
+        return activeTtsAi.models.generateContent({
           model,
           contents: [
             {
               role: 'user',
-              parts: [
-                {
-                  text: promptText,
-                  speechMetadata: {
-                    style: speechStyle || 'Warm, natural, expressive voice',
-                  },
-                },
-              ],
+              parts: buildTtsPromptParts(
+                model,
+                promptText,
+                speechStyle || 'Warm, natural, expressive voice'
+              ),
             },
           ],
           config: {
@@ -1612,8 +1769,15 @@ app.post('/api/voice-preview', aiRateLimit, async (req, res) => {
       modelUsed: synthResult.modelUsed,
     });
   } catch (err) {
-    const formatted = formatApiError(err);
-    res.status(formatted.status).json({ error: formatted.message });
+    if (isAbortError(err)) {
+      if (!res.writableEnded) res.status(499).json({ error: 'Request aborted.' });
+      return;
+    }
+    const upstreamErr = formatTtsUpstreamError(
+      err,
+      Boolean(process.env.GEMINI_API_KEY) || hasInjectedTtsAi
+    );
+    res.status(upstreamErr.status).json({ error: upstreamErr.message });
   }
 });
 

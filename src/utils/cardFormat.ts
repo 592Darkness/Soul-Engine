@@ -477,7 +477,7 @@ export function parseImportedCard(rawJson: string): ParsedImportedCardPayload {
         category: (['fact', 'episode', 'preference', 'relationship'].includes(cat)
           ? cat
           : 'fact') as MemoryItem['category'],
-        tier: (['medium', 'long', 'cascaded'].includes(tier)
+        tier: (['medium', 'long', 'cascaded', 'archived_lorebook'].includes(tier)
           ? tier
           : 'long') as MemoryItem['tier'],
         importance: (imp === 1 || imp === 2 || imp === 3 ? imp : 2) as 1 | 2 | 3,
@@ -946,3 +946,15 @@ export async function importCharacterCardFile(file: File): Promise<ReturnType<ty
   const text = await file.text();
   return parseImportedCard(text);
 }
+
+export function formatLorebooksAndDiaryCount(journalsCount: number, diariesCount: number): {
+  total: number;
+  breakdown: string;
+} {
+  const total = Math.max(0, journalsCount) + Math.max(0, diariesCount);
+  const breakdown = `${Math.max(0, journalsCount)} Lorebooks · ${Math.max(0, diariesCount)} ${
+    diariesCount === 1 ? 'Diary' : 'Diaries'
+  }`;
+  return { total, breakdown };
+}
+

@@ -35,6 +35,7 @@ import {
   isWithinQuietHours,
   matchJournalEntries,
   retrieveRelevantMemories,
+  graduateMemoriesToLorebook,
 } from './memoryEngine';
 import { mergeCumulativeMindMap } from './mindMapEngine';
 import { buildSoulNotificationPayload } from './notifications';
@@ -1126,6 +1127,76 @@ Also provide a brief 1-sentence evolutionNote summarizing how the day shifted yo
       console.log(
         `[NightlyConsolidation] Consolidated 24h diary + Mind Map evolution for ${baseSoul.name} (${dateKey}).`
       );
+
+      // Memory-to-Lorebook Graduation Pipeline
+      try {
+        const { data: memRows } = await supabaseAdmin
+          .from('memories')
+          .select('*')
+          .eq('user_id', userId)
+          .eq('soul_id', baseSoul.id)
+          .in('tier', ['long', 'cascaded'])
+          .eq('pinned', false);
+
+        if (memRows && memRows.length > 0) {
+          const { data: mmRow } = await supabaseAdmin
+            .from('mind_maps')
+            .select('mind_map')
+            .eq('user_id', userId)
+            .eq('soul_id', baseSoul.id)
+            .maybeSingle();
+
+          const mappedMemories: MemoryItem[] = memRows.map((r) => ({
+            id: r.id,
+            soulId: r.soul_id,
+            summary: r.summary,
+            category: r.category,
+            tier: r.tier,
+            importance: r.importance,
+            pinned: r.pinned,
+            embedding: r.embedding,
+            createdAt: new Date(r.created_at).getTime(),
+          }));
+
+          const gradResult = graduateMemoriesToLorebook(
+            mappedMemories,
+            { ...baseSoul, mindMap: mmRow?.mind_map || baseSoul.mindMap },
+            { now: now.getTime(), userName }
+          );
+
+          if (gradResult.graduatedMemoryIds.length > 0) {
+            const jnlInserts = gradResult.newJournals.map((j) => ({
+              id: `jour-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              user_id: userId,
+              soul_id: baseSoul.id,
+              title: j.title,
+              keywords: j.keywords,
+              content: j.content,
+              pinned_always: j.pinnedAlways,
+            }));
+            await supabaseAdmin.from('journals').insert(jnlInserts);
+            await supabaseAdmin
+              .from('memories')
+              .update({ tier: 'archived_lorebook', updated_at: nowIso })
+              .eq('user_id', userId)
+              .in('id', gradResult.graduatedMemoryIds);
+            await supabaseAdmin.from('mind_maps').upsert(
+              {
+                user_id: userId,
+                soul_id: baseSoul.id,
+                mind_map: gradResult.updatedMindMap,
+                updated_at: nowIso,
+              },
+              { onConflict: 'user_id,soul_id' }
+            );
+            console.log(
+              `[NightlyGraduation] Graduated ${gradResult.graduatedMemoryIds.length} memories into ${gradResult.newJournals.length} Lorebooks for ${baseSoul.name}.`
+            );
+          }
+        }
+      } catch (gradErr) {
+        console.warn(`[NightlyGraduation] Skipped graduation for ${baseSoul.name}:`, gradErr);
+      }
     } catch (err) {
       console.warn(
         `[NightlyConsolidation] Failed for ${baseSoul.name}:`,

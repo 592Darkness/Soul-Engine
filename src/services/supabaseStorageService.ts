@@ -456,7 +456,7 @@ create table if not exists public.memories (
   soul_id text not null,
   summary text not null default '',
   category text not null default 'fact' check (category in ('fact', 'episode', 'preference', 'relationship')),
-  tier text not null default 'medium' check (tier in ('medium', 'long', 'cascaded')),
+  tier text not null default 'medium' check (tier in ('medium', 'long', 'cascaded', 'archived_lorebook')),
   importance smallint not null default 2 check (importance between 1 and 3),
   pinned boolean not null default false,
   embedding jsonb,

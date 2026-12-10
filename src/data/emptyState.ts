@@ -36,7 +36,7 @@ export const INITIAL_SOUL_ENGINE_STATE: SoulEngineState = {
   ],
   settings: {
     model: 'gemini-3.1-flash-lite',
-    ttsModel: 'gemini-3.8-flash-lite-tts',
+    ttsModel: 'gemini-2.5-flash-preview-tts',
     liveCallModel: 'gemini-4-live',
     embeddingModel: 'gemini-embedding-2',
     thinkingMode: 'LOW',

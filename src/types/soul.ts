@@ -189,7 +189,7 @@ export interface Soul {
 }
 
 export type MemoryCategory = 'fact' | 'episode' | 'preference' | 'relationship';
-export type MemoryTier = 'medium' | 'long' | 'cascaded';
+export type MemoryTier = 'medium' | 'long' | 'cascaded' | 'archived_lorebook';
 
 export interface MemoryItem {
   id: string;

@@ -22,6 +22,7 @@ import {
   computeWavDurationSecFromBase64,
   stripVoiceNoteTags,
 } from '../utils/voiceNoteTriggers';
+import { normalizeTtsModel } from '../constants/modelRegistry';
 import { getSupabaseClient } from './supabaseClient';
 import {
   fetchCommunitySoulsFromSupabase,
@@ -721,7 +722,11 @@ export async function synthesizeVoiceNote(params: {
   uploadToStorage?: boolean;
   signal?: AbortSignal;
 }): Promise<SynthesizeVoiceNoteResult> {
-  const { signal, ...body } = params;
+  const { signal, ...rawBody } = params;
+  const body = {
+    ...rawBody,
+    ...(rawBody.model ? { model: normalizeTtsModel(rawBody.model) } : {}),
+  };
   const accessToken = await getSupabaseAccessToken();
   if (!accessToken) {
     throw new FatalApiError('Please sign in to your Soul Engine account first.', 401);

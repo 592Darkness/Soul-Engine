@@ -180,6 +180,7 @@ export default function App() {
     deleteLocalNote,
     updateWebhookConfig,
     importSoulWithExtras,
+    graduateMemories,
   } = useSoulEngineStore(user?.id, {
     profile,
     isSupabaseConfigured: isConfigured,
@@ -1043,6 +1044,14 @@ export default function App() {
                 onAddMemory={(item) => addMemories([item])}
                 onToggleMemoryPin={toggleMemoryPin}
                 onDeleteMemory={deleteMemory}
+                onGraduateMemories={(sId, mIds) => {
+                  const res = graduateMemories(sId, mIds);
+                  if (res && res.graduatedMemoryIds.length > 0) {
+                    showToast(`Graduated ${res.graduatedMemoryIds.length} memories into ${res.newJournals.length} keyword Lorebooks.`);
+                  } else {
+                    showToast('No eligible settled memories (>7 days) found for graduation.');
+                  }
+                }}
                 onUpdateSoulPatch={updateSoulPatch}
                 onUpdateSoulPermissions={updateSoulPermissions}
                 onInspectRawContext={(soul) => setInspectContextSoul(soul)}
@@ -1120,6 +1129,14 @@ export default function App() {
                 onAddMemory={(item) => addMemories([item])}
                 onToggleMemoryPin={toggleMemoryPin}
                 onDeleteMemory={deleteMemory}
+                onGraduateMemories={(sId, mIds) => {
+                  const res = graduateMemories(sId, mIds);
+                  if (res && res.graduatedMemoryIds.length > 0) {
+                    showToast(`Graduated ${res.graduatedMemoryIds.length} memories into ${res.newJournals.length} keyword Lorebooks.`);
+                  } else {
+                    showToast('No eligible settled memories (>7 days) found for graduation.');
+                  }
+                }}
                 onUpdateSoulPatch={updateSoulPatch}
                 onUpdateSoulPermissions={updateSoulPermissions}
                 onInspectRawContext={(soul) => setInspectContextSoul(soul)}

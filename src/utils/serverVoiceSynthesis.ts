@@ -1,7 +1,8 @@
 import type { GoogleGenAI } from '@google/genai';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { normalizeCoreVoice } from '../constants/geminiVoices';
-import { executeLockedVoiceTtsWithFallback } from './ttsModelFallback';
+import { normalizeTtsModel } from '../constants/modelRegistry';
+import { buildTtsPromptParts, executeLockedVoiceTtsWithFallback } from './ttsModelFallback';
 
 export const SOUL_ASSETS_BUCKET = 'soul-assets';
 
@@ -99,7 +100,7 @@ export async function synthesizeLockedVoiceWav(params: {
       spokenText,
       preferredModel:
         typeof params.preferredModel === 'string' && params.preferredModel.trim()
-          ? params.preferredModel.trim()
+          ? normalizeTtsModel(params.preferredModel)
           : undefined,
     },
     async ({ model: chosenModel, voiceName: lockedVoice, speechStyle, spokenText: promptText }) => {
@@ -114,12 +115,7 @@ export async function synthesizeLockedVoiceWav(params: {
         contents: [
           {
             role: 'user',
-            parts: [
-              {
-                text: promptText,
-                ...(speechStyle ? { speechMetadata: { style: speechStyle } } : {}),
-              },
-            ],
+            parts: buildTtsPromptParts(chosenModel, promptText, speechStyle),
           },
         ],
         config: {

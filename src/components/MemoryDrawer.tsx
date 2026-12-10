@@ -123,7 +123,11 @@ export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
     () =>
       memories
         .filter((m) => m.soulId === soul.id)
-        .filter((m) => (tierFilter === 'all' ? true : (m.tier || 'long') === tierFilter))
+        .filter((m) =>
+          tierFilter === 'all'
+            ? m.tier !== 'archived_lorebook'
+            : (m.tier || 'long') === tierFilter
+        )
         .filter((m) =>
           search.trim() ? m.summary.toLowerCase().includes(search.toLowerCase()) : true
         ),
@@ -314,7 +318,7 @@ export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
             {soul.name} · Mind & Memory
           </h3>
           <p className="text-xs text-[#5F677A] dark:text-[#9898A6] font-mono-tabular">
-            {memories.filter((m) => m.soulId === soul.id).length} Memories · {soulDiaries.length} Diaries · ~{estimatedPromptTokens} tok
+            {memories.filter((m) => m.soulId === soul.id && m.tier !== 'archived_lorebook').length} Memories · {soulDiaries.length} Diaries · ~{estimatedPromptTokens} tok
           </p>
         </div>
         {onCloseMobile && (
