@@ -757,7 +757,8 @@ export function deserializeMindMapRow(row: Partial<SupabaseMindMapRow>): MindMap
 }
 
 export function serializeMemoryRow(userId: string, item: MemoryItem): SupabaseMemoryRow {
-  const iso = toIso(item.createdAt);
+  const createdIso = toIso(item.createdAt);
+  const updatedIso = toIso(item.updatedAt ?? item.createdAt);
   return {
     id: item.id,
     user_id: userId,
@@ -768,8 +769,8 @@ export function serializeMemoryRow(userId: string, item: MemoryItem): SupabaseMe
     importance: item.importance === 1 || item.importance === 3 ? item.importance : 2,
     pinned: Boolean(item.pinned),
     embedding: Array.isArray(item.embedding) ? item.embedding : null,
-    created_at: iso,
-    updated_at: iso,
+    created_at: createdIso,
+    updated_at: updatedIso,
   };
 }
 
@@ -782,8 +783,15 @@ export function deserializeMemoryRow(row: Partial<SupabaseMemoryRow>): MemoryIte
       ? row.category
       : 'fact';
   const tier: MemoryTier =
-    row.tier === 'long' || row.tier === 'cascaded' || row.tier === 'archived_lorebook' ? row.tier : 'medium';
+    row.tier === 'long' ||
+    row.tier === 'cascaded' ||
+    row.tier === 'archived_lorebook' ||
+    row.tier === 'rolled_into_diary'
+      ? row.tier
+      : 'medium';
   const imp = row.importance === 1 || row.importance === 3 ? row.importance : 2;
+  const createdAt = parseMs(row.created_at);
+  const updatedAt = row.updated_at ? parseMs(row.updated_at, createdAt) : createdAt;
   return {
     id,
     soulId,
@@ -793,7 +801,8 @@ export function deserializeMemoryRow(row: Partial<SupabaseMemoryRow>): MemoryIte
     importance: imp,
     pinned: Boolean(row.pinned),
     ...(Array.isArray(row.embedding) ? { embedding: row.embedding.map(Number) } : {}),
-    createdAt: parseMs(row.created_at),
+    createdAt,
+    ...(updatedAt !== createdAt ? { updatedAt } : {}),
   };
 }
 

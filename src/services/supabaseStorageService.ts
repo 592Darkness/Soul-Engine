@@ -456,7 +456,7 @@ create table if not exists public.memories (
   soul_id text not null,
   summary text not null default '',
   category text not null default 'fact' check (category in ('fact', 'episode', 'preference', 'relationship')),
-  tier text not null default 'medium' check (tier in ('medium', 'long', 'cascaded', 'archived_lorebook')),
+  tier text not null default 'medium' check (tier in ('medium', 'long', 'cascaded', 'archived_lorebook', 'rolled_into_diary')),
   importance smallint not null default 2 check (importance between 1 and 3),
   pinned boolean not null default false,
   embedding jsonb,
@@ -468,6 +468,11 @@ create table if not exists public.memories (
     references public.souls(user_id, id)
     on delete cascade
 );
+
+alter table public.memories drop constraint if exists memories_tier_check;
+alter table public.memories
+  add constraint memories_tier_check
+  check (tier in ('medium', 'long', 'cascaded', 'archived_lorebook', 'rolled_into_diary'));
 
 create index if not exists memories_user_soul_created_idx
   on public.memories (user_id, soul_id, created_at desc);

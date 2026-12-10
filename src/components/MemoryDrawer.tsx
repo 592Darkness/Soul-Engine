@@ -127,7 +127,7 @@ export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
         .filter((m) => m.soulId === soul.id)
         .filter((m) =>
           tierFilter === 'all'
-            ? m.tier !== 'archived_lorebook'
+            ? m.tier !== 'archived_lorebook' && m.tier !== 'rolled_into_diary'
             : (m.tier || 'long') === tierFilter
         )
         .filter((m) =>
@@ -332,7 +332,7 @@ export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
             {soul.name} · Mind & Memory
           </h3>
           <p className="text-xs text-[#5F677A] dark:text-[#9898A6] font-mono-tabular">
-            {memories.filter((m) => m.soulId === soul.id && m.tier !== 'archived_lorebook').length} Memories · {soulDiaries.length} Diaries · ~{estimatedPromptTokens} tok
+            {memories.filter((m) => m.soulId === soul.id && m.tier !== 'archived_lorebook' && m.tier !== 'rolled_into_diary').length} Memories · {soulDiaries.length} Diaries · ~{estimatedPromptTokens} tok
           </p>
         </div>
         {onCloseMobile && (
@@ -573,7 +573,7 @@ export const MemoryDrawer: React.FC<MemoryDrawerProps> = ({
                       {m.pinned ? ' · Pinned' : ''}
                     </span>
                     <div className="flex items-center gap-1">
-                      {m.tier !== 'archived_lorebook' && onGraduateMemories && (
+                      {m.tier !== 'archived_lorebook' && m.tier !== 'rolled_into_diary' && onGraduateMemories && (
                         <button
                           type="button"
                           onClick={() => onGraduateMemories(soul.id, [m.id])}

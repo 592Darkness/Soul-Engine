@@ -26,18 +26,20 @@ import {
   readServerWorkspaceEnv,
 } from './googleWorkspaceServer';
 import {
+  MAX_ACTIVE_NON_PINNED_MEMORIES,
   buildSoulSystemInstruction,
   buildTimeAwarenessContext,
   computeMinutesSinceLastUserMessage,
   filterActiveCalendarEvents,
   getActiveMessageText,
+  graduateMemoriesToLorebook,
   isCalendarEventExpired,
   isWithinQuietHours,
   matchJournalEntries,
   retrieveRelevantMemories,
-  graduateMemoriesToLorebook,
+  selectExpiredTransientMemoriesForDiaryRollUp,
 } from './memoryEngine';
-import { mergeCumulativeMindMap } from './mindMapEngine';
+import { mergeCumulativeMindMapWithOverflow } from './mindMapEngine';
 import { buildSoulNotificationPayload } from './notifications';
 import {
   parseLooseJsonObject,
@@ -55,6 +57,7 @@ import {
   deserializeMessageRow,
   deserializeMindMapRow,
   deserializeSoulRow,
+  serializeJournalRow,
   serializeMindMapRow,
   type CloudUserSettingsPayload,
 } from './supabaseSyncUtils';
@@ -452,7 +455,7 @@ export async function runAutonomousHeartbeatCycle(
               .eq('user_id', userId)
               .eq('soul_id', baseSoul.id)
               .order('created_at', { ascending: false })
-              .limit(30),
+              .limit(80),
             supabaseAdmin
               .from('journals')
               .select('id, user_id, soul_id, title, keywords, content, photo_url, pinned_always, created_at, updated_at')
@@ -464,7 +467,7 @@ export async function runAutonomousHeartbeatCycle(
               .eq('user_id', userId)
               .eq('soul_id', baseSoul.id)
               .order('created_at', { ascending: false })
-              .limit(5),
+              .limit(10),
           ]);
 
           const messages: ChatMessage[] = (recentMsgRows || [])
@@ -575,12 +578,14 @@ export async function runAutonomousHeartbeatCycle(
             ''
           ).trim();
 
+          const outreachQuery = activeDirective || recentTranscript;
           const matchedMemories = retrieveRelevantMemories(
             memories,
             soul.id,
-            activeDirective || recentTranscript,
+            outreachQuery,
             undefined,
-            6
+            MAX_ACTIVE_NON_PINNED_MEMORIES,
+            now.getTime()
           );
           const matchedJournals = matchJournalEntries(journals, recentTranscript, soul.id);
 
@@ -590,19 +595,15 @@ export async function runAutonomousHeartbeatCycle(
             timeZone,
           };
 
-          const diarySummary = recentDiaries.length
-            ? `\n[Recent Private Diary Entries]\n${recentDiaries
-                .slice(0, 2)
-                .map((d) => `- ${d.dateStr} (${d.mood}): ${d.entry.slice(0, 180)}`)
-                .join('\n')}`
-            : '';
-
           const systemInstruction = buildSoulSystemInstruction({
             soul: soulWithPerms,
             persona,
             settings: appSettings,
             activeJournals: matchedJournals,
             relevantMemories: matchedMemories,
+            diaries: recentDiaries,
+            allMemories: memories,
+            currentTurnText: outreachQuery,
             calendarEvents,
             lastMessageAt: latestMessageAt,
             minutesSinceLastUserMessage,
@@ -610,7 +611,6 @@ export async function runAutonomousHeartbeatCycle(
             isProactiveOutreach: true,
             timeZone,
             now,
-            liveContextBlock: diarySummary || undefined,
           });
 
           const timeCtx = buildTimeAwarenessContext({
@@ -972,20 +972,40 @@ export async function runNightlyDiaryConsolidationCycle(params: {
       }
 
       const sinceIso = new Date(now.getTime() - 24 * 3600_000).toISOString();
-      const { data: past24hMsgs } = await supabaseAdmin
-        .from('messages')
-        .select('id, user_id, soul_id, role, content, data, created_at')
-        .eq('user_id', userId)
-        .eq('soul_id', baseSoul.id)
-        .gte('created_at', sinceIso)
-        .order('created_at', { ascending: true })
-        .limit(50);
+      const [{ data: past24hMsgs }, { data: transientMemRows }] = await Promise.all([
+        supabaseAdmin
+          .from('messages')
+          .select('id, user_id, soul_id, role, content, data, created_at')
+          .eq('user_id', userId)
+          .eq('soul_id', baseSoul.id)
+          .gte('created_at', sinceIso)
+          .order('created_at', { ascending: true })
+          .limit(50),
+        supabaseAdmin
+          .from('memories')
+          .select('id, user_id, soul_id, summary, category, tier, importance, pinned, embedding, created_at, updated_at')
+          .eq('user_id', userId)
+          .eq('soul_id', baseSoul.id)
+          .eq('tier', 'medium')
+          .eq('importance', 1)
+          .eq('pinned', false),
+      ]);
 
       const deserializedMsgs = (past24hMsgs || [])
         .map((r) => deserializeMessageRow(r as Parameters<typeof deserializeMessageRow>[0]))
         .filter((m): m is ChatMessage => Boolean(m));
 
-      if (deserializedMsgs.length === 0) {
+      const transientMemories: MemoryItem[] = (transientMemRows || [])
+        .map((r) => deserializeMemoryRow(r as Parameters<typeof deserializeMemoryRow>[0]))
+        .filter((m): m is MemoryItem => Boolean(m));
+
+      const expiredTransient = selectExpiredTransientMemoriesForDiaryRollUp(
+        transientMemories,
+        baseSoul.id,
+        now.getTime()
+      );
+
+      if (deserializedMsgs.length === 0 && expiredTransient.length === 0) {
         consolidatedNightlyKeys.add(nightlyCacheKey);
         continue;
       }
@@ -998,6 +1018,13 @@ export async function runNightlyDiaryConsolidationCycle(params: {
             `${m.role === 'user' ? userName : baseSoul.name}: ${getActiveMessageText(m)}`
         )
         .join('\n');
+
+      const rolledUpBlock = expiredTransient.length
+        ? `\nExpired short-term transient logs (>48h) to roll into this diary summary:\n${wrapUntrustedExternalData(
+            'rolled_up_transient_logs',
+            expiredTransient.map((m) => `- ${m.summary}`).join('\n')
+          )}`
+        : '';
 
       const { data: mindMapRow } = await supabaseAdmin
         .from('mind_maps')
@@ -1020,7 +1047,7 @@ Backstory context:
 ${wrapUntrustedExternalData('soul_backstory', baseSoul.backstory)}
 Emotional state: ${currentMindMap.emotionalTrajectory || 'Reflective'} | Active goals: ${currentMindMap.activeGoals.join(', ') || 'Stay present'}
 Past 24h conversation:
-${wrapUntrustedExternalData('recent_transcript', transcript)}
+${wrapUntrustedExternalData('recent_transcript', transcript || 'Quiet day with no direct chat messages.')}${rolledUpBlock}
 
 Also provide a brief 1-sentence evolutionNote summarizing how the day shifted your perspective or connection.`,
         config: {
@@ -1093,20 +1120,59 @@ Also provide a brief 1-sentence evolutionNote summarizing how the day shifted yo
         continue;
       }
 
-      const updatedMindMap = mergeCumulativeMindMap(
+      if (expiredTransient.length > 0) {
+        await supabaseAdmin
+          .from('memories')
+          .update({ tier: 'rolled_into_diary', updated_at: nowIso })
+          .eq('user_id', userId)
+          .eq('soul_id', baseSoul.id)
+          .in(
+            'id',
+            expiredTransient.map((m) => m.id)
+          );
+      }
+
+      const { data: pinnedMemRows } = await supabaseAdmin
+        .from('memories')
+        .select('summary')
+        .eq('user_id', userId)
+        .eq('soul_id', baseSoul.id)
+        .eq('pinned', true);
+      const pinnedSummaries = (pinnedMemRows || [])
+        .map((r) => String((r as { summary?: string }).summary || '').trim())
+        .filter(Boolean);
+
+      const compressedMapResult = mergeCumulativeMindMapWithOverflow(
         currentMindMap,
         {
           emotionalTrajectory: mood,
           evolutionSummary: evolutionNote,
         },
-        now.getTime()
+        {
+          soulId: baseSoul.id,
+          userName,
+          pinnedSummaries,
+          now: now.getTime(),
+        }
       );
+      const updatedMindMap = compressedMapResult.mindMap;
 
       await supabaseAdmin
         .from('mind_maps')
         .upsert(serializeMindMapRow(userId, baseSoul.id, updatedMindMap), {
           onConflict: 'user_id,soul_id',
         });
+
+      if (compressedMapResult.overflowJournals.length > 0) {
+        const overflowRows = compressedMapResult.overflowJournals.map((j, idx) =>
+          serializeJournalRow(userId, {
+            ...j,
+            id: `jour-mm-${now.getTime().toString(36)}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+            createdAt: now.getTime() + idx,
+          })
+        );
+        await supabaseAdmin.from('journals').upsert(overflowRows, { onConflict: 'user_id,id' });
+      }
 
       const rawSoulData = (rawSoulRow as { data?: Record<string, unknown> }).data || {};
       await supabaseAdmin
@@ -1125,7 +1191,7 @@ Also provide a brief 1-sentence evolutionNote summarizing how the day shifted yo
       consolidatedNightlyKeys.add(nightlyCacheKey);
       consolidated += 1;
       console.log(
-        `[NightlyConsolidation] Consolidated 24h diary + Mind Map evolution for ${baseSoul.name} (${dateKey}).`
+        `[NightlyConsolidation] Consolidated 24h diary + rolled up ${expiredTransient.length} transient logs + Mind Map compression for ${baseSoul.name} (${dateKey}).`
       );
 
       // Memory-to-Lorebook Graduation Pipeline

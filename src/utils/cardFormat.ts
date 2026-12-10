@@ -477,7 +477,7 @@ export function parseImportedCard(rawJson: string): ParsedImportedCardPayload {
         category: (['fact', 'episode', 'preference', 'relationship'].includes(cat)
           ? cat
           : 'fact') as MemoryItem['category'],
-        tier: (['medium', 'long', 'cascaded', 'archived_lorebook'].includes(tier)
+        tier: (['medium', 'long', 'cascaded', 'archived_lorebook', 'rolled_into_diary'].includes(tier)
           ? tier
           : 'long') as MemoryItem['tier'],
         importance: (imp === 1 || imp === 2 || imp === 3 ? imp : 2) as 1 | 2 | 3,

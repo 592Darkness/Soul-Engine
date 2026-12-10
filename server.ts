@@ -76,10 +76,17 @@ import {
   stripLeadingTimestampBracket,
 } from './src/utils/voiceNoteTriggers';
 import {
+  filterDurableExtractedMemories,
   graduateMemoriesToLorebook as graduateMemoriesToLorebookEngine,
   type GraduationResult,
 } from './src/utils/memoryEngine';
-import type { MemoryItem, Soul } from './src/types/soul';
+import {
+  MAX_MIND_MAP_ANCHORS_PER_LAYER,
+  MAX_MIND_MAP_WORDS_PER_ANCHOR,
+  condenseMindMapAnchor,
+} from './src/utils/mindMapEngine';
+import { normalizePostTurnExtractionResult } from './src/utils/serverPostTurnExtractor';
+import type { MemoryCategory, MemoryItem, Soul } from './src/types/soul';
 
 dotenv.config();
 
@@ -974,8 +981,10 @@ app.post('/api/memory/consolidate', aiRateLimit, async (req, res) => {
         ai.models.generateContent({
           model: DEFAULT_CHAT_MODEL,
           contents: `Analyze this recent WhatsApp-style text thread between ${userName || 'User'} and ${soulName}.
-1. Extract up to 3 genuinely new concrete memories: mark conversational updates as tier "medium", and durable facts/events/preferences/milestones as tier "long". Avoid repeating existing memories.
-2. Produce a CUMULATIVE Mind Map delta (mindMapPatch) that deepens ${soulName}'s evolving mental model WITHOUT erasing prior insights. Only add genuinely new entries to arrays or mark resolved items when finished.
+1. DURABLE EXTRACTION FILTER (Critical): Extract up to 3 genuinely new durable personal facts, preferences, milestones, emotional patterns, or relationship context. Mark conversational updates as tier "medium" and durable facts/events/preferences/milestones as tier "long". Strictly REJECT transient session play-by-play (temporary UI debugging steps, page refreshes, retry/timeout chatter, momentary reaction logs) from being saved as permanent "fact" memories, and avoid duplicating existing memories.
+2. CANONICAL 6-LAYER MIND MAP COMPRESSION: Produce a CUMULATIVE Mind Map delta (mindMapPatch) that deepens ${soulName}'s evolving mental model WITHOUT erasing Core Beliefs, user identity, family, or relationship foundations.
+   - Keep at most ${MAX_MIND_MAP_ANCHORS_PER_LAYER} concise canonical anchors per layer, each <= ${MAX_MIND_MAP_WORDS_PER_ANCHOR} words in natural concrete phrasing (never verbose academic essays).
+   - Synthesize redundant bullets into sharper anchors and list any completed goals/threads in resolvedGoals/resolvedThreads rather than bloating arrays.
 ${shouldCascade ? `3. ALSO compress these ${mediumMemoriesToCascade.length} medium-term memories into ONE overarching cascadedSummary sentence preserving long-arc continuity:\n${mediumMemoriesToCascade.map((m) => `- ${m}`).join('\n')}` : ''}
 
 Existing memories (do not duplicate):
@@ -1035,8 +1044,74 @@ ${recentTranscript}`,
     { signal: ac.signal }
   );
 
-    const parsed = JSON.parse((response.text || '{}').trim());
-    res.json(parsed);
+    const parsed = JSON.parse((response.text || '{}').trim()) as {
+      memories?: Array<{
+        summary?: string;
+        category?: string;
+        tier?: string;
+        importance?: number;
+      }>;
+      cascadedSummary?: string;
+      learnedContext?: string;
+      mindMapPatch?: Record<string, unknown>;
+    };
+
+    const normalizedMemories = filterDurableExtractedMemories(
+      (Array.isArray(parsed.memories) ? parsed.memories : [])
+        .map((m) => {
+          const catRaw = String(m?.category || '').toLowerCase();
+          const category: MemoryCategory =
+            catRaw === 'episode' || catRaw === 'preference' || catRaw === 'relationship'
+              ? catRaw
+              : 'fact';
+          return {
+            summary: String(m?.summary || '').trim(),
+            category,
+            tier: String(m?.tier || '').toLowerCase() === 'long' ? 'long' : 'medium',
+            importance: m?.importance === 1 || m?.importance === 3 ? m.importance : 2,
+          };
+        })
+        .filter((m) => Boolean(m.summary))
+    );
+
+    const rawPatch = parsed.mindMapPatch || {};
+    const condenseArr = (val: unknown) =>
+      Array.isArray(val)
+        ? val
+            .map((item) => condenseMindMapAnchor(String(item || ''), MAX_MIND_MAP_WORDS_PER_ANCHOR))
+            .filter(Boolean)
+            .slice(0, MAX_MIND_MAP_ANCHORS_PER_LAYER)
+        : undefined;
+
+    const sanitizedPatch = {
+      ...rawPatch,
+      ...(rawPatch.coreBeliefs ? { coreBeliefs: condenseArr(rawPatch.coreBeliefs) } : {}),
+      ...(rawPatch.activeGoals ? { activeGoals: condenseArr(rawPatch.activeGoals) } : {}),
+      ...(rawPatch.openThreads ? { openThreads: condenseArr(rawPatch.openThreads) } : {}),
+      ...(rawPatch.learnedFacts ? { learnedFacts: condenseArr(rawPatch.learnedFacts) } : {}),
+      ...(typeof rawPatch.emotionalTrajectory === 'string'
+        ? {
+            emotionalTrajectory: condenseMindMapAnchor(
+              rawPatch.emotionalTrajectory,
+              MAX_MIND_MAP_WORDS_PER_ANCHOR
+            ),
+          }
+        : {}),
+      ...(typeof rawPatch.relationshipDynamic === 'string'
+        ? {
+            relationshipDynamic: condenseMindMapAnchor(
+              rawPatch.relationshipDynamic,
+              MAX_MIND_MAP_WORDS_PER_ANCHOR
+            ),
+          }
+        : {}),
+    };
+
+    res.json({
+      ...parsed,
+      memories: normalizedMemories,
+      mindMapPatch: sanitizedPatch,
+    });
   } catch (err) {
     const formatted = formatApiError(err);
     res.status(formatted.status).json({ error: formatted.message });
@@ -1185,7 +1260,7 @@ ${userName || 'User'}: ${userMessage || '(no text)'}
 ${soulName}: ${assistantReply || '(no text)'}
 
 Instructions:
-1. Extract ONLY genuinely new durable facts, preferences, commitments, reminders, or milestone episodes into newMemories (0-3 items), newGoals (0-2), newThreads (0-2), learnedFacts (0-3). Skip trivial chitchat and avoid duplicates of any existing item above.
+1. DURABLE EXTRACTION FILTER (Critical): Extract ONLY genuinely new durable personal facts, preferences, milestones, commitments, emotional patterns, or relationship context into newMemories (0-3 items), newGoals (0-2), newThreads (0-2), learnedFacts (0-3). Strictly REJECT transient session play-by-play (temporary UI debugging steps, page refreshes, retry/timeout chatter, momentary reaction logs like "laughed"/"said hi", or trivial chitchat) from being saved as permanent memories. Keep every newGoals/newThreads/learnedFacts anchor concise (<= ${MAX_MIND_MAP_WORDS_PER_ANCHOR} words, natural concrete phrasing) and avoid duplicates of any existing item above.
 2. Only add newCalendarEvents (0-2) if a concrete future commitment/reminder/appointment has a clear date/time that you can resolve to an ISO 8601 timestamp relative to ${currentDateTimeISO || new Date().toISOString()} (${timeZone || 'America/Guyana'}).
 3. COMPLETION & PRUNING (Critical): Detect BOTH:
    - Explicit confirmation ("I finished that", "done with the ceiling repair", "sent the invoice", "checked it off")
@@ -1297,7 +1372,7 @@ Return ONLY valid JSON with keys:
       }
     }
 
-    res.json(parsed);
+    res.json(normalizePostTurnExtractionResult(parsed));
   } catch (err) {
     const formatted = formatApiError(err);
     res.status(formatted.status).json({ error: formatted.message });

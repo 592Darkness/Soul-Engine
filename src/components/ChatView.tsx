@@ -45,6 +45,7 @@ import type {
   ChatBranch,
   ChatMessage,
   ChatShortcut,
+  DiaryEntry,
   DisplayPreset,
   GroupRoom,
   JournalEntry,
@@ -56,6 +57,7 @@ import type {
 } from '../types/soul';
 import { tryUploadSoulAsset } from '../services/supabaseStorageService';
 import {
+  MAX_ACTIVE_NON_PINNED_MEMORIES,
   buildGeminiContents,
   buildSoulSystemInstruction,
   buildTimeAwarenessContext,
@@ -128,6 +130,7 @@ interface ChatViewProps {
   onLoadOlderMessages?: () => void;
   branches: ChatBranch[];
   memories: MemoryItem[];
+  diaries?: DiaryEntry[];
   journals: JournalEntry[];
   calendarEvents: CalendarEvent[];
   persona: UserPersona;
@@ -186,6 +189,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onLoadOlderMessages,
   branches,
   memories,
+  diaries = [],
   journals,
   calendarEvents,
   persona,
@@ -529,12 +533,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
           workspace: workspaceSnapshot,
           personalContext,
         });
+        const outreachQuery =
+          activeSoul.proactive.outreachDirective || activeSoul.proactive.directive || recentTranscript;
         const soulMemories = retrieveRelevantMemories(
           memories,
           activeSoul.id,
-          activeSoul.proactive.outreachDirective || activeSoul.proactive.directive || recentTranscript,
+          outreachQuery,
           undefined,
-          6
+          MAX_ACTIVE_NON_PINNED_MEMORIES
         );
         const soulJournals = matchJournalEntries(journals, recentTranscript, activeSoul.id);
         const systemInstruction = buildSoulSystemInstruction({
@@ -543,6 +549,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
           settings,
           activeJournals: soulJournals,
           relevantMemories: soulMemories,
+          diaries,
+          allMemories: memories,
+          currentTurnText: outreachQuery,
           calendarEvents: soulCalendarEvents,
           workspaceSnapshot,
           lastMessageAt: messages[messages.length - 1]?.createdAt,
@@ -758,7 +767,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         speaker.id,
         recentWindowText,
         queryEmbedding,
-        6
+        MAX_ACTIVE_NON_PINNED_MEMORIES
       );
 
       const speakerEvents = calendarEvents.filter((c) => c.soulId === speaker.id);
@@ -788,6 +797,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
         settings,
         activeJournals,
         relevantMemories,
+        diaries,
+        allMemories: memories,
+        currentTurnText: recentWindowText,
+        queryEmbedding,
         calendarEvents: speakerEvents,
         workspaceSnapshot,
         lastMessageAt: lastMsgAt,
@@ -1434,12 +1447,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
       });
       const activeDirective =
         activeSoul.proactive.outreachDirective || activeSoul.proactive.directive;
+      const outreachQuery = activeDirective || recentTranscript;
       const soulMemories = retrieveRelevantMemories(
         memories,
         activeSoul.id,
-        activeDirective || recentTranscript,
+        outreachQuery,
         undefined,
-        6
+        MAX_ACTIVE_NON_PINNED_MEMORIES
       );
       const soulJournals = matchJournalEntries(journals, recentTranscript, activeSoul.id);
       const systemInstruction = buildSoulSystemInstruction({
@@ -1448,6 +1462,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
         settings,
         activeJournals: soulJournals,
         relevantMemories: soulMemories,
+        diaries,
+        allMemories: memories,
+        currentTurnText: outreachQuery,
         calendarEvents: soulCalendarEvents,
         workspaceSnapshot,
         lastMessageAt: messages[messages.length - 1]?.createdAt,

@@ -119,7 +119,9 @@ export const MemoryHubSidebar: React.FC<MemoryHubSidebarProps> = ({
 
   const activeCount = useMemo(() => {
     if (!soul) return 0;
-    return memories.filter((m) => m.soulId === soul.id && m.tier !== 'archived_lorebook').length;
+    return memories.filter(
+      (m) => m.soulId === soul.id && m.tier !== 'archived_lorebook' && m.tier !== 'rolled_into_diary'
+    ).length;
   }, [memories, soul]);
 
   const settledGraduationCount = useMemo(() => {
@@ -138,7 +140,7 @@ export const MemoryHubSidebar: React.FC<MemoryHubSidebarProps> = ({
   const soulMemories = useMemo(() => {
     if (!soul) return [];
     const list = memories.filter(
-      (m) => m.soulId === soul.id && m.tier !== 'archived_lorebook'
+      (m) => m.soulId === soul.id && m.tier !== 'archived_lorebook' && m.tier !== 'rolled_into_diary'
     );
     if (!memQuery.trim()) return list;
     const q = memQuery.toLowerCase();
@@ -525,15 +527,19 @@ export const MemoryHubSidebar: React.FC<MemoryHubSidebarProps> = ({
                   <div className="flex items-center justify-between gap-1 text-[10px] text-[#5F677A] dark:text-[#9898A6]">
                     <span
                       className={`uppercase tracking-wide font-semibold ${
-                        m.tier === 'archived_lorebook'
+                        m.tier === 'archived_lorebook' || m.tier === 'rolled_into_diary'
                           ? 'text-emerald-600 dark:text-emerald-400'
                           : 'text-[#D94A56]'
                       }`}
                     >
-                      {m.tier === 'archived_lorebook' ? 'graduated lorebook' : m.tier} · {m.category}
+                      {m.tier === 'archived_lorebook'
+                        ? 'graduated lorebook'
+                        : m.tier === 'rolled_into_diary'
+                          ? 'rolled into diary'
+                          : m.tier} · {m.category}
                     </span>
                     <div className="flex items-center gap-1">
-                      {m.tier !== 'archived_lorebook' && onGraduateMemories && (
+                      {m.tier !== 'archived_lorebook' && m.tier !== 'rolled_into_diary' && onGraduateMemories && (
                         <button
                           type="button"
                           onClick={() => {

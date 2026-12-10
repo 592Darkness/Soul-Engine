@@ -4,19 +4,27 @@ import {
   buildGeminiContents,
   buildSoulSystemInstruction,
   buildTimeAwarenessContext,
+  computeMemoryTextSimilarity,
   computeMinutesSinceLastUserMessage,
   cosineSimilarity,
   extractUrls,
   filterActiveCalendarEvents,
+  filterDurableExtractedMemories,
   formatCompactLocalTime,
   formatElapsedTimeSince,
   getTimeOfDayPhase,
   inferExpressionFromText,
   isCalendarEventExpired,
+  isEphemeralTransientMemory,
   isWithinQuietHours,
+  markMemoriesRolledIntoDiary,
   matchJournalEntries,
+  mergeMemoriesBatch,
+  mergeMemoryOnWrite,
   normalizeConversationContents,
+  retrieveKeywordMatchedArchive,
   retrieveRelevantMemories,
+  selectExpiredTransientMemoriesForDiaryRollUp,
   graduateMemoriesToLorebook,
   extractLorebookKeywords,
   isProtectedIdentityAnchor,
@@ -31,7 +39,7 @@ import {
 } from './cardFormat';
 import { INITIAL_SOUL_ENGINE_STATE } from '../data/emptyState';
 import { SOUL_STARTER_TEMPLATES, buildSoulFromTemplate } from '../data/starterTemplates';
-import type { JournalEntry, MemoryItem, Soul } from '../types/soul';
+import type { DiaryEntry, JournalEntry, MemoryItem, Soul } from '../types/soul';
 
 const sampleSoul: Soul = {
   ...buildSoulFromTemplate(SOUL_STARTER_TEMPLATES[0]),
@@ -329,7 +337,7 @@ test('context retrieval and prompt builder preserve ALL pinned items and cap non
       pinned: true,
       createdAt: 100 + i,
     })),
-    ...Array.from({ length: 8 }, (_, i) => ({
+    ...Array.from({ length: 10 }, (_, i) => ({
       id: `dyn-m-${i}`,
       soulId: sampleSoul.id,
       summary: `Dynamic espresso studio memory ${i}`,
@@ -347,9 +355,9 @@ test('context retrieval and prompt builder preserve ALL pinned items and cap non
     'espresso studio'
   );
   assert.equal(matchedMemories.filter((m) => m.pinned).length, 7);
-  assert.equal(matchedMemories.filter((m) => !m.pinned).length, 6);
+  assert.equal(matchedMemories.filter((m) => !m.pinned).length, 8);
 
-  // Also ensure buildSoulSystemInstruction itself enforces the 6 non-pinned cap if larger arrays are passed
+  // Also ensure buildSoulSystemInstruction itself enforces the 8 non-pinned cap if larger arrays are passed
   const prompt = buildSoulSystemInstruction({
     soul: sampleSoul,
     persona: samplePersona,
@@ -364,8 +372,9 @@ test('context retrieval and prompt builder preserve ALL pinned items and cap non
   }
   assert.equal(prompt.includes('Triggered Lore 6:'), false);
   assert.equal(prompt.includes('Triggered Lore 7:'), false);
-  assert.equal(prompt.includes('Dynamic espresso studio memory 6'), false);
-  assert.equal(prompt.includes('Dynamic espresso studio memory 7'), false);
+  assert.equal(prompt.includes('Dynamic espresso studio memory 0'), true);
+  assert.equal(prompt.includes('Dynamic espresso studio memory 8'), false);
+  assert.equal(prompt.includes('Dynamic espresso studio memory 9'), false);
 });
 
 test('buildSoulSystemInstruction injects [LIVE TEMPORAL CONTEXT], elapsed time, phases, and anti-bracket rule', () => {
@@ -844,5 +853,277 @@ test('graduated Lorebook entries trigger via matchJournalEntries while archived 
   assert.equal(triggered[0].id, 'jour-keyboard');
   assert.ok(triggered[0].content.includes('Lubed Holy Panda switches'));
 });
+
+test('ephemeral vs durable filter rejects UI debugging steps and momentary reactions while preserving durable facts', () => {
+  assert.equal(
+    isEphemeralTransientMemory('User clicked the refresh button after a 500 internal error', 'fact'),
+    true
+  );
+  assert.equal(
+    isEphemeralTransientMemory('Debugging CSS padding alignment bug in the sidebar modal', 'fact'),
+    true
+  );
+  assert.equal(isEphemeralTransientMemory('User just laughed', 'episode'), true);
+  assert.equal(isEphemeralTransientMemory('Alex said thanks', 'fact'), true);
+
+  const filtered = filterDurableExtractedMemories([
+    { summary: 'Clicked the send button and got a console error', category: 'fact' as const },
+    { summary: 'User just smiled', category: 'episode' as const },
+    { summary: 'Has a severe peanut allergy and carries an EpiPen', category: 'fact' as const },
+    { summary: 'Prefers oat milk cortados in ceramic cups', category: 'preference' as const },
+    { summary: 'Adopted a golden retriever named Sunny in May', category: 'episode' as const },
+  ]);
+
+  assert.equal(filtered.length, 3);
+  assert.ok(filtered[0].summary.includes('peanut allergy'));
+  assert.ok(filtered[1].summary.includes('oat milk cortados'));
+  assert.ok(filtered[2].summary.includes('golden retriever'));
+});
+
+test('semantic merge-on-write deduplicates overlapping same-category facts (> 0.75) without losing importance or pinned state', () => {
+  const t0 = 1_700_000_000_000;
+  const t1 = t0 + 3_600_000;
+
+  assert.ok(
+    computeMemoryTextSimilarity(
+      'User drinks oat milk lattes every morning',
+      'Prefers oat milk in their morning lattes'
+    ) > 0.75
+  );
+
+  const existing: MemoryItem[] = [
+    {
+      id: 'mem-pref-1',
+      soulId: sampleSoul.id,
+      summary: 'User drinks oat milk lattes every morning.',
+      category: 'preference',
+      tier: 'medium',
+      importance: 2,
+      pinned: true,
+      createdAt: t0,
+      updatedAt: t0,
+    },
+    {
+      id: 'mem-fact-diff',
+      soulId: sampleSoul.id,
+      summary: 'Works as a sound designer in Seattle.',
+      category: 'fact',
+      tier: 'long',
+      importance: 3,
+      pinned: false,
+      createdAt: t0,
+      updatedAt: t0,
+    },
+  ];
+
+  // Same category + similarity > 0.75 merges into existing row instead of duplicating
+  const mergeRes = mergeMemoryOnWrite(
+    existing,
+    {
+      soulId: sampleSoul.id,
+      summary: 'Prefers oat milk lattes every morning with cinnamon.',
+      category: 'preference',
+      tier: 'long',
+      importance: 3,
+      pinned: false,
+    },
+    { now: t1 }
+  );
+
+  assert.equal(mergeRes.action, 'merged');
+  assert.equal(mergeRes.mergedFromId, 'mem-pref-1');
+  assert.equal(mergeRes.memory.id, 'mem-pref-1');
+  assert.equal(mergeRes.memory.updatedAt, t1);
+  assert.equal(mergeRes.memory.importance, 3);
+  assert.equal(mergeRes.memory.pinned, true);
+  assert.equal(mergeRes.memory.tier, 'long');
+  assert.ok(mergeRes.memory.summary.toLowerCase().includes('cinnamon'));
+
+  // Different category with overlapping words inserts cleanly rather than corrupting categories
+  const batch = mergeMemoriesBatch(
+    existing,
+    [
+      {
+        soulId: sampleSoul.id,
+        summary: 'Prefers oat milk lattes every morning with cinnamon.',
+        category: 'preference',
+        tier: 'long',
+        importance: 3,
+        pinned: false,
+      },
+      {
+        soulId: sampleSoul.id,
+        summary: 'Usually meets coworkers for oat milk lattes before recording.',
+        category: 'episode',
+        tier: 'medium',
+        importance: 2,
+        pinned: false,
+      },
+    ],
+    { now: t1, createId: () => 'mem-new-episode' }
+  );
+
+  assert.equal(batch.nextMemories.length, 3);
+  assert.equal(batch.merged.length, 1);
+  assert.equal(batch.inserted.length, 1);
+  assert.equal(batch.inserted[0].id, 'mem-new-episode');
+});
+
+test('expired low-importance transient logs roll up into diary (rolled_into_diary), exit default prompt, and recall on keyword match', () => {
+  const now = new Date('2026-12-10T12:00:00Z').getTime();
+  const stale50h = now - 50 * 3600_000;
+  const fresh12h = now - 12 * 3600_000;
+
+  const transientExpired: MemoryItem = {
+    id: 'mem-trans-old',
+    soulId: sampleSoul.id,
+    summary: 'Tried tuning the vintage compressor knob during Tuesday mixdown.',
+    category: 'episode',
+    tier: 'medium',
+    importance: 1,
+    pinned: false,
+    createdAt: stale50h,
+  };
+  const transientPinned: MemoryItem = {
+    id: 'mem-trans-pinned',
+    soulId: sampleSoul.id,
+    summary: 'Pinned casual note about grandma porcelain mug.',
+    category: 'episode',
+    tier: 'medium',
+    importance: 1,
+    pinned: true,
+    createdAt: stale50h,
+  };
+  const transientRecent: MemoryItem = {
+    id: 'mem-trans-recent',
+    soulId: sampleSoul.id,
+    summary: 'Mentioned craving ramen tonight.',
+    category: 'preference',
+    tier: 'medium',
+    importance: 1,
+    pinned: false,
+    createdAt: fresh12h,
+  };
+  const archivedFact: MemoryItem = {
+    id: 'mem-arch-1',
+    soulId: sampleSoul.id,
+    summary: 'Restored a 1978 Vespa scooter in the garage last summer.',
+    category: 'fact',
+    tier: 'archived_lorebook',
+    importance: 2,
+    pinned: false,
+    createdAt: now - 30 * 86400_000,
+  };
+
+  const candidates = selectExpiredTransientMemoriesForDiaryRollUp(
+    [transientExpired, transientPinned, transientRecent, archivedFact],
+    sampleSoul.id,
+    now
+  );
+  assert.deepEqual(
+    candidates.map((m) => m.id),
+    ['mem-trans-old']
+  );
+
+  const rolledMemories = markMemoriesRolledIntoDiary(
+    [transientExpired, transientPinned, transientRecent, archivedFact],
+    candidates.map((c) => c.id),
+    now
+  );
+  const rolledItem = rolledMemories.find((m) => m.id === 'mem-trans-old')!;
+  assert.equal(rolledItem.tier, 'rolled_into_diary');
+
+  // Excluded from active Top-K retrieval
+  const retrieved = retrieveRelevantMemories(
+    rolledMemories,
+    sampleSoul.id,
+    'vintage compressor scooter',
+    undefined,
+    8,
+    now
+  );
+  assert.equal(retrieved.some((m) => m.id === 'mem-trans-old'), false);
+  assert.equal(retrieved.some((m) => m.id === 'mem-arch-1'), false);
+  assert.equal(retrieved.some((m) => m.id === 'mem-trans-pinned'), true);
+  assert.equal(retrieved.some((m) => m.id === 'mem-trans-recent'), true);
+
+  const diaries: DiaryEntry[] = [
+    {
+      id: 'd-old',
+      soulId: sampleSoul.id,
+      dateStr: '2026-12-01',
+      title: 'Kyoto trip memories',
+      entry: 'We talked about Fushimi Inari shrines and matcha.',
+      mood: 'Nostalgic',
+      createdAt: now - 9 * 86400_000,
+    },
+    {
+      id: 'd-mid',
+      soulId: sampleSoul.id,
+      dateStr: '2026-12-09',
+      title: 'Studio Late Night',
+      entry: 'Wrapped acoustic stems before rain hit.',
+      mood: 'Focused',
+      createdAt: now - 1 * 86400_000,
+    },
+    {
+      id: 'd-new',
+      soulId: sampleSoul.id,
+      dateStr: '2026-12-10',
+      title: 'Morning Check-In',
+      entry: 'Light coffee chat and weekend plans.',
+      mood: 'Warm',
+      createdAt: now - 3600_000,
+    },
+  ];
+
+  // Unrelated current turn: excludes rolled_into_diary, archived_lorebook, and older diary d-old; keeps 2 most recent diaries
+  const defaultPrompt = buildSoulSystemInstruction({
+    soul: sampleSoul,
+    persona: samplePersona,
+    settings: sampleSettings,
+    activeJournals: [],
+    relevantMemories: retrieved,
+    diaries,
+    allMemories: rolledMemories,
+    currentTurnText: 'How is your morning going?',
+    calendarEvents: [],
+    now: new Date(now),
+  });
+  assert.equal(defaultPrompt.includes('vintage compressor knob'), false);
+  assert.equal(defaultPrompt.includes('1978 Vespa scooter'), false);
+  assert.equal(defaultPrompt.includes('Kyoto trip memories'), false);
+  assert.ok(defaultPrompt.includes('Studio Late Night'));
+  assert.ok(defaultPrompt.includes('Morning Check-In'));
+
+  // Keyword-matching turn recalls archived_lorebook, rolled_into_diary, and older diary entry
+  const recalledPrompt = buildSoulSystemInstruction({
+    soul: sampleSoul,
+    persona: samplePersona,
+    settings: sampleSettings,
+    activeJournals: [],
+    relevantMemories: retrieved,
+    diaries,
+    allMemories: rolledMemories,
+    currentTurnText: 'Remember the vintage compressor knob, my Vespa scooter, and Kyoto shrines?',
+    calendarEvents: [],
+    now: new Date(now),
+  });
+  assert.ok(recalledPrompt.includes('[Recalled Archive & Older History]'));
+  assert.ok(recalledPrompt.includes('vintage compressor knob'));
+  assert.ok(recalledPrompt.includes('1978 Vespa scooter'));
+  assert.ok(recalledPrompt.includes('Kyoto trip memories'));
+
+  const directArchiveCheck = retrieveKeywordMatchedArchive({
+    memories: rolledMemories,
+    diaries,
+    soulId: sampleSoul.id,
+    queryText: 'Vespa compressor Kyoto',
+    excludedDiaryIds: ['d-mid', 'd-new'],
+  });
+  assert.equal(directArchiveCheck.archivedMemories.length, 2);
+  assert.equal(directArchiveCheck.olderDiaries.length, 1);
+});
+
 
 

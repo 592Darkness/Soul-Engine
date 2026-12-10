@@ -4,11 +4,16 @@ import { DEFAULT_TEXT_MODEL } from '../constants/modelRegistry';
 import type { CalendarEvent, ChatMessage, MemoryCategory, MemoryItem, MemoryTier, MindMapState, Soul } from '../types/soul';
 import {
   filterActiveCalendarEvents,
+  filterDurableExtractedMemories,
   getActiveMessageText,
   isCalendarEventExpired,
+  mergeMemoryOnWrite,
   resolveLocalTimeZone,
 } from './memoryEngine';
-import { mergeCumulativeMindMap } from './mindMapEngine';
+import {
+  condenseMindMapAnchor,
+  mergeCumulativeMindMapWithOverflow,
+} from './mindMapEngine';
 import { withAutoRetry } from './retryEngine';
 import {
   deserializeCalendarEventRow,
@@ -17,6 +22,7 @@ import {
   deserializeMindMapRow,
   deserializeSoulRow,
   serializeCalendarEventRow,
+  serializeJournalRow,
   serializeMemoryRow,
   serializeMindMapRow,
 } from './supabaseSyncUtils';
@@ -117,7 +123,7 @@ export function normalizePostTurnExtractionResult(
     return 2;
   };
 
-  const newMemories = Array.isArray(obj.newMemories)
+  const rawMemories = Array.isArray(obj.newMemories)
     ? obj.newMemories
         .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === 'object'))
         .map((m) => ({
@@ -127,15 +133,19 @@ export function normalizePostTurnExtractionResult(
           importance: normalizeImportance(m.importance),
         }))
         .filter((m) => Boolean(m.summary))
-        .slice(0, 4)
     : [];
 
-  const toStringList = (val: unknown, maxLen = 6): string[] =>
+  const newMemories = filterDurableExtractedMemories(rawMemories).slice(0, 4);
+
+  const toStringList = (val: unknown, maxLen = 6, condense = false): string[] =>
     Array.isArray(val)
       ? Array.from(
           new Set(
             val
-              .map((item) => String(item || '').trim())
+              .map((item) => {
+                const text = String(item || '').trim();
+                return condense && text ? condenseMindMapAnchor(text) : text;
+              })
               .filter(Boolean)
           )
         ).slice(0, maxLen)
@@ -158,9 +168,9 @@ export function normalizePostTurnExtractionResult(
 
   return {
     newMemories,
-    newGoals: toStringList(obj.newGoals, 4),
-    newThreads: toStringList(obj.newThreads, 4),
-    learnedFacts: toStringList(obj.learnedFacts, 5),
+    newGoals: toStringList(obj.newGoals, 4, true),
+    newThreads: toStringList(obj.newThreads, 4, true),
+    learnedFacts: toStringList(obj.learnedFacts, 5, true),
     newCalendarEvents,
     completedGoals: toStringList(obj.completedGoals, 6),
     resolvedThreads: toStringList(obj.resolvedThreads, 6),
@@ -209,7 +219,7 @@ ${input.userName || 'User'}: ${input.userMessage || '(no text)'}
 ${input.soulName}: ${input.assistantReply || '(no text)'}
 
 Instructions:
-1. Extract ONLY genuinely new durable facts, preferences, commitments, reminders, or milestone episodes into newMemories (0-3 items), newGoals (0-2), newThreads (0-2), learnedFacts (0-3). Skip trivial chitchat and avoid duplicates of any existing item above.
+1. DURABLE EXTRACTION FILTER (Critical): Extract ONLY durable personal facts, preferences, milestones, commitments, emotional patterns, or relationship context into newMemories (0-3 items), newGoals (0-2), newThreads (0-2), learnedFacts (0-3). Strictly REJECT transient session play-by-play (e.g., temporary UI debugging steps, page refreshes, retry/timeout chatter, momentary reaction logs like "laughed"/"said hi", or trivial chitchat) from being saved as permanent memories. Keep every newGoals/newThreads/learnedFacts anchor concise (<= 22 words, natural concrete phrasing) and avoid duplicating or slightly rewording any existing item above.
 2. Only add newCalendarEvents (0-2) if a concrete future commitment/reminder/appointment has a clear date/time that you can resolve to an ISO 8601 timestamp relative to ${nowISO} (${timeZone}).
 3. COMPLETION & PRUNING (Critical): Detect BOTH:
    - Explicit confirmation ("I finished that", "done with the ceiling repair", "sent the invoice", "checked it off")
@@ -501,11 +511,11 @@ export async function persistPostTurnExtractionToSupabase(params: {
       .maybeSingle(),
     supabaseAdmin
       .from('memories')
-      .select('id, summary')
+      .select('id, user_id, soul_id, summary, category, tier, importance, pinned, embedding, created_at, updated_at')
       .eq('user_id', userId)
       .eq('soul_id', soulId)
       .order('created_at', { ascending: false })
-      .limit(40),
+      .limit(80),
     supabaseAdmin
       .from('calendar_events')
       .select('id, user_id, soul_id, title, date_time_iso, notes, source, google_event_id, created_at, updated_at')
@@ -518,32 +528,45 @@ export async function persistPostTurnExtractionToSupabase(params: {
     : null;
   if (!baseSoul) return;
 
-  const existingMemorySet = new Set(
-    (memoryRows || []).map((r) => String((r as { summary?: string }).summary || '').trim().toLowerCase())
-  );
+  let workingMemories: MemoryItem[] = (memoryRows || [])
+    .map((r) => deserializeMemoryRow(r as Parameters<typeof deserializeMemoryRow>[0]))
+    .filter((m): m is MemoryItem => Boolean(m));
 
-  const memoriesToInsert = extraction.newMemories
-    .filter((m) => {
-      const key = m.summary.trim().toLowerCase();
-      if (!key || existingMemorySet.has(key)) return false;
-      existingMemorySet.add(key);
-      return true;
-    })
-    .map((m, idx) =>
-      serializeMemoryRow(userId, {
-        id: `mem-srv-${now.toString(36)}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+  const durableIncoming = filterDurableExtractedMemories(extraction.newMemories);
+  const touchedMemoriesMap = new Map<string, MemoryItem>();
+
+  durableIncoming.forEach((m, idx) => {
+    const mergeRes = mergeMemoryOnWrite(
+      workingMemories,
+      {
         soulId,
         summary: m.summary,
         category: m.category,
         tier: m.tier,
         importance: m.importance,
         pinned: false,
-        createdAt: now + idx,
-      })
+      },
+      {
+        now: now + idx,
+        createId: () => `mem-srv-${now.toString(36)}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+      }
     );
+    if (mergeRes.action === 'merged') {
+      workingMemories = workingMemories.map((item) =>
+        item.id === mergeRes.memory.id ? mergeRes.memory : item
+      );
+    } else {
+      workingMemories = [mergeRes.memory, ...workingMemories];
+    }
+    touchedMemoriesMap.set(mergeRes.memory.id, mergeRes.memory);
+  });
 
-  if (memoriesToInsert.length > 0) {
-    await supabaseAdmin.from('memories').upsert(memoriesToInsert, { onConflict: 'user_id,id' });
+  const memoriesToUpsert = Array.from(touchedMemoriesMap.values()).map((mem) =>
+    serializeMemoryRow(userId, mem)
+  );
+
+  if (memoriesToUpsert.length > 0) {
+    await supabaseAdmin.from('memories').upsert(memoriesToUpsert, { onConflict: 'user_id,id' });
   }
 
   const parsedMap: MindMapState =
@@ -561,7 +584,8 @@ export async function persistPostTurnExtractionToSupabase(params: {
 
   let updatedMindMap = parsedMap;
   if (hasMapChange) {
-    updatedMindMap = mergeCumulativeMindMap(
+    const pinnedSummaries = workingMemories.filter((m) => m.pinned).map((m) => m.summary);
+    const compressedResult = mergeCumulativeMindMapWithOverflow(
       parsedMap,
       {
         activeGoals: extraction.newGoals,
@@ -571,13 +595,29 @@ export async function persistPostTurnExtractionToSupabase(params: {
         resolvedThreads: extraction.resolvedThreads,
         evolutionSummary: extraction.evolutionSummary || undefined,
       },
-      now
+      {
+        soulId,
+        pinnedSummaries,
+        now,
+      }
     );
+    updatedMindMap = compressedResult.mindMap;
 
     const serializedMap = serializeMindMapRow(userId, soulId, updatedMindMap);
     await supabaseAdmin
       .from('mind_maps')
       .upsert(serializedMap, { onConflict: 'user_id,soul_id' });
+
+    if (compressedResult.overflowJournals.length > 0) {
+      const overflowRows = compressedResult.overflowJournals.map((j, idx) =>
+        serializeJournalRow(userId, {
+          ...j,
+          id: `jour-mm-${now.toString(36)}-${idx}-${Math.random().toString(36).slice(2, 6)}`,
+          createdAt: now + idx,
+        })
+      );
+      await supabaseAdmin.from('journals').upsert(overflowRows, { onConflict: 'user_id,id' });
+    }
   }
 
   if (hasMapChange || extraction.sharedNotesChanged) {

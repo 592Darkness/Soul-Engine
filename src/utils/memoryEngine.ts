@@ -2,16 +2,31 @@ import type {
   AppSettings,
   CalendarEvent,
   ChatMessage,
+  DiaryEntry,
   ExpressionState,
   JournalEntry,
+  MemoryCategory,
   MemoryItem,
+  MemoryTier,
+  MindMapState,
   Soul,
   SoulServicePermissions,
   UserPersona,
 } from '../types/soul';
 import type { WorkspaceContextSnapshot } from '../services/workspaceContextService';
-import { formatMindMapPromptBlock, isSemanticListMatch, normalizeMindMap } from './mindMapEngine';
-import type { MindMapState } from '../types/soul';
+import {
+  LOREBOOK_STOPWORDS,
+  MAX_MIND_MAP_ANCHORS_PER_LAYER,
+  MAX_MIND_MAP_WORDS_PER_ANCHOR,
+  compressMindMapState,
+  condenseMindMapAnchor,
+  extractLorebookKeywords,
+  formatMindMapPromptBlock,
+  isProtectedIdentityAnchor,
+  isSemanticListMatch,
+  mergeCumulativeMindMapWithOverflow,
+  normalizeMindMap,
+} from './mindMapEngine';
 import { describeCadenceRules } from './cadenceRules';
 import { resolveSoulPermissions } from './liveContextCompiler';
 import {
@@ -22,6 +37,22 @@ import {
   UNTRUSTED_DATA_SYSTEM_RULE,
   wrapUntrustedExternalData,
 } from './promptSanitizer';
+
+export {
+  LOREBOOK_STOPWORDS,
+  MAX_MIND_MAP_ANCHORS_PER_LAYER,
+  MAX_MIND_MAP_WORDS_PER_ANCHOR,
+  compressMindMapState,
+  condenseMindMapAnchor,
+  extractLorebookKeywords,
+  isProtectedIdentityAnchor,
+  mergeCumulativeMindMapWithOverflow,
+};
+
+export const MAX_ACTIVE_NON_PINNED_MEMORIES = 8;
+export const MAX_RECENT_DIARIES_IN_PROMPT = 2;
+export const DEFAULT_SEMANTIC_MERGE_THRESHOLD = 0.75;
+export const EXPIRED_TRANSIENT_ROLLUP_MS = 48 * 60 * 60 * 1000;
 
 export function getActiveMessageText(message: ChatMessage): string {
   if (!message.variants.length) return '';
@@ -552,47 +583,153 @@ export function matchJournalEntries(
   return [...pinned, ...triggered.slice(0, nonPinnedCap).map((item) => item.entry)];
 }
 
+export function isActivePromptMemory(memory: Pick<MemoryItem, 'tier'>): boolean {
+  return memory.tier !== 'archived_lorebook' && memory.tier !== 'rolled_into_diary';
+}
+
+export function scoreMemoryForPrompt(
+  memory: MemoryItem,
+  queryText: string,
+  queryEmbedding?: number[],
+  now = Date.now()
+): number {
+  const semanticCosine =
+    queryEmbedding && memory.embedding && memory.embedding.length === queryEmbedding.length
+      ? Math.max(0, cosineSimilarity(queryEmbedding, memory.embedding))
+      : 0;
+  const lexical = queryText.trim() ? lexicalOverlapScore(queryText, memory.summary) : 0;
+  const rawRelevance = Math.max(semanticCosine, lexical, semanticCosine * 0.7 + lexical * 0.5);
+  // Keep a small positive floor (0.05) so recency * importance breaks ties cleanly when overlap is 0
+  const semanticRelevance = 0.05 + rawRelevance;
+
+  const memoryTs = memory.updatedAt ?? memory.createdAt;
+  const ageDays = Math.max(0, (now - memoryTs) / (24 * 60 * 60 * 1000));
+  const recencyWeight = 1 / (1 + ageDays / 14);
+  const importance = Math.max(1, Math.min(3, Number(memory.importance) || 1));
+
+  return semanticRelevance * recencyWeight * importance;
+}
+
 /**
- * Retrieves Multi-Tier Memory across Medium-Term summaries, Long-Term facts, and Cascaded Memory.
- * Preserves ALL pinned memories plus up to limit (default 6) top scored non-pinned memories.
+ * Hybrid Top-K Retrieval across active memories (`medium`, `long`, `cascaded`),
+ * excluding `archived_lorebook` and `rolled_into_diary`.
+ * Always preserves ALL pinned active memories plus top `limit` (default 8)
+ * non-pinned active memories ranked by `semantic_relevance(current_turn) * recency_weight * importance`.
  */
 export function retrieveRelevantMemories(
   memories: MemoryItem[],
   soulId: string,
   queryText: string,
   queryEmbedding?: number[],
-  limit = 6
+  limit = MAX_ACTIVE_NON_PINNED_MEMORIES,
+  now = Date.now()
 ): MemoryItem[] {
-  const soulMemories = memories.filter(
-    (m) => m.soulId === soulId && m.tier !== 'archived_lorebook'
+  const activeMemories = memories.filter(
+    (m) => m.soulId === soulId && isActivePromptMemory(m)
   );
-  if (soulMemories.length === 0) return [];
+  if (activeMemories.length === 0) return [];
 
-  const scoreMemory = (memory: MemoryItem) => {
-    const semantic =
-      queryEmbedding && memory.embedding && memory.embedding.length === queryEmbedding.length
-        ? Math.max(0, cosineSimilarity(queryEmbedding, memory.embedding))
-        : 0;
-    const lexical = lexicalOverlapScore(queryText, memory.summary);
-    const tierWeight = memory.tier === 'cascaded' ? 0.35 : memory.tier === 'long' ? 0.2 : 0.1;
-    const importanceBoost = memory.importance * 0.14;
-    const pinnedBoost = memory.pinned ? 1.5 : 0;
-    const score = semantic * 1.4 + lexical * 0.9 + importanceBoost + tierWeight + pinnedBoost;
-    return { memory, score };
-  };
+  const withScores = activeMemories.map((memory) => ({
+    memory,
+    score: scoreMemoryForPrompt(memory, queryText, queryEmbedding, now),
+    recency: memory.updatedAt ?? memory.createdAt,
+  }));
 
-  const pinned = soulMemories
-    .filter((m) => m.pinned)
-    .map(scoreMemory)
-    .sort((a, b) => b.score - a.score || b.memory.createdAt - a.memory.createdAt);
+  const pinned = withScores
+    .filter((item) => item.memory.pinned)
+    .sort((a, b) => b.score - a.score || b.recency - a.recency);
 
-  const nonPinned = soulMemories
-    .filter((m) => !m.pinned)
-    .map(scoreMemory)
-    .sort((a, b) => b.score - a.score || b.memory.createdAt - a.memory.createdAt)
+  const nonPinned = withScores
+    .filter((item) => !item.memory.pinned)
+    .sort((a, b) => b.score - a.score || b.recency - a.recency)
     .slice(0, Math.max(0, limit));
 
   return [...pinned, ...nonPinned].map((item) => item.memory);
+}
+
+export function retrieveKeywordMatchedArchive(params: {
+  memories: MemoryItem[];
+  diaries?: DiaryEntry[];
+  soulId: string;
+  queryText: string;
+  queryEmbedding?: number[];
+  excludedDiaryIds?: string[];
+  maxMemories?: number;
+  maxDiaries?: number;
+}): {
+  archivedMemories: MemoryItem[];
+  olderDiaries: DiaryEntry[];
+} {
+  const queryText = (params.queryText || '').trim();
+  if (!queryText) {
+    return { archivedMemories: [], olderDiaries: [] };
+  }
+
+  const maxMemories = params.maxMemories ?? 4;
+  const maxDiaries = params.maxDiaries ?? 2;
+  const queryTokens = tokenize(queryText);
+
+  const scoredArchived = params.memories
+    .filter(
+      (m) =>
+        m.soulId === params.soulId &&
+        (m.tier === 'archived_lorebook' || m.tier === 'rolled_into_diary')
+    )
+    .map((memory) => {
+      const lexical = lexicalOverlapScore(queryText, memory.summary);
+      const semantic =
+        params.queryEmbedding &&
+        memory.embedding &&
+        memory.embedding.length === params.queryEmbedding.length
+          ? Math.max(0, cosineSimilarity(params.queryEmbedding, memory.embedding))
+          : 0;
+      const lowerSummary = memory.summary.toLowerCase();
+      let directHit = 0;
+      for (const tok of queryTokens) {
+        if (lowerSummary.includes(tok)) {
+          directHit += 1;
+        }
+      }
+      const hasMatch = lexical > 0 || directHit > 0 || semantic >= 0.45;
+      return {
+        memory,
+        hasMatch,
+        score: semantic * 1.4 + lexical * 1.1 + directHit * 0.25,
+      };
+    })
+    .filter((item) => item.hasMatch)
+    .sort((a, b) => b.score - a.score || b.memory.createdAt - a.memory.createdAt)
+    .slice(0, Math.max(0, maxMemories))
+    .map((item) => item.memory);
+
+  const excludedDiarySet = new Set(params.excludedDiaryIds || []);
+  const scoredOlderDiaries = (params.diaries || [])
+    .filter((d) => d.soulId === params.soulId && !excludedDiarySet.has(d.id))
+    .map((diary) => {
+      const haystack = `${diary.title} ${diary.mood} ${diary.entry}`;
+      const lexical = lexicalOverlapScore(queryText, haystack);
+      const lowerHaystack = haystack.toLowerCase();
+      let directHit = 0;
+      for (const tok of queryTokens) {
+        if (lowerHaystack.includes(tok)) {
+          directHit += 1;
+        }
+      }
+      return {
+        diary,
+        hasMatch: lexical > 0 || directHit > 0,
+        score: lexical + directHit * 0.2,
+      };
+    })
+    .filter((item) => item.hasMatch)
+    .sort((a, b) => b.score - a.score || b.diary.createdAt - a.diary.createdAt)
+    .slice(0, Math.max(0, maxDiaries))
+    .map((item) => item.diary);
+
+  return {
+    archivedMemories: scoredArchived,
+    olderDiaries: scoredOlderDiaries,
+  };
 }
 
 export function inferExpressionFromText(text: string): ExpressionState {
@@ -612,6 +749,10 @@ export function buildSoulSystemInstruction(params: {
   settings: AppSettings;
   activeJournals: JournalEntry[];
   relevantMemories: MemoryItem[];
+  diaries?: DiaryEntry[];
+  allMemories?: MemoryItem[];
+  currentTurnText?: string;
+  queryEmbedding?: number[];
   calendarEvents: CalendarEvent[];
   workspaceSnapshot?: WorkspaceContextSnapshot;
   lastMessageAt?: number;
@@ -770,9 +911,10 @@ export function buildSoulSystemInstruction(params: {
     lines.push(mindMapBlock);
   }
 
+  const activeRelevant = relevantMemories.filter((m) => isActivePromptMemory(m));
   const cappedMemories = [
-    ...relevantMemories.filter((m) => m.pinned && m.tier !== 'archived_lorebook'),
-    ...relevantMemories.filter((m) => !m.pinned && m.tier !== 'archived_lorebook').slice(0, 6),
+    ...activeRelevant.filter((m) => m.pinned),
+    ...activeRelevant.filter((m) => !m.pinned).slice(0, MAX_ACTIVE_NON_PINNED_MEMORIES),
   ];
 
   const cascaded = cappedMemories.filter((m) => m.tier === 'cascaded');
@@ -801,6 +943,52 @@ export function buildSoulSystemInstruction(params: {
         cappedJournals.map((j) => `- ${j.title}: ${j.content}`).join('\n')
       )}`
     );
+  }
+
+  const soulDiariesSorted = (params.diaries || [])
+    .filter((d) => d.soulId === soul.id)
+    .slice()
+    .sort((a, b) => b.createdAt - a.createdAt || b.dateStr.localeCompare(a.dateStr));
+  const recentDiaries = soulDiariesSorted.slice(0, MAX_RECENT_DIARIES_IN_PROMPT);
+
+  if (recentDiaries.length > 0) {
+    lines.push(
+      `\n[Recent Private Diary Entries (Latest ${MAX_RECENT_DIARIES_IN_PROMPT})]\n${wrapUntrustedExternalData(
+        'recent_diaries',
+        recentDiaries
+          .map((d) => `- ${d.dateStr} — ${d.title} (${d.mood}): ${d.entry.slice(0, 260)}`)
+          .join('\n')
+      )}`
+    );
+  }
+
+  if (params.currentTurnText?.trim()) {
+    const archivePool = params.allMemories || relevantMemories;
+    const recalledArchive = retrieveKeywordMatchedArchive({
+      memories: archivePool,
+      diaries: soulDiariesSorted,
+      soulId: soul.id,
+      queryText: params.currentTurnText,
+      queryEmbedding: params.queryEmbedding,
+      excludedDiaryIds: recentDiaries.map((d) => d.id),
+    });
+
+    if (recalledArchive.archivedMemories.length > 0 || recalledArchive.olderDiaries.length > 0) {
+      const archiveLines = [
+        ...recalledArchive.archivedMemories.map(
+          (m) => `- (${m.tier === 'rolled_into_diary' ? 'rolled-up note' : 'archived lore'}) ${m.summary}`
+        ),
+        ...recalledArchive.olderDiaries.map(
+          (d) => `- (diary ${d.dateStr}) ${d.title}: ${d.entry.slice(0, 220)}`
+        ),
+      ];
+      lines.push(
+        `\n[Recalled Archive & Older History]\n${wrapUntrustedExternalData(
+          'recalled_archive',
+          archiveLines.join('\n')
+        )}`
+      );
+    }
   }
 
   lines.push(`\n${timeInfo.liveTemporalBlock}`);
@@ -1059,102 +1247,413 @@ export function estimateContextTokens(text: string): number {
   return Math.ceil(text.length / 4);
 }
 
-export const LOREBOOK_STOPWORDS = new Set([
-  'a', 'about', 'above', 'after', 'again', 'against', 'all', 'am', 'an', 'and', 'any',
-  'are', 'aren', 'arent', 'as', 'at', 'be', 'because', 'been', 'before', 'being', 'below',
-  'between', 'both', 'but', 'by', 'can', 'cannot', 'could', 'couldnt', 'did', 'didn', 'didnt',
-  'do', 'does', 'doesn', 'doesnt', 'doing', 'dont', 'down', 'during', 'each', 'few', 'for',
-  'from', 'further', 'had', 'hadnt', 'has', 'hasnt', 'have', 'havent', 'having', 'he', 'hed',
-  'hell', 'hes', 'her', 'here', 'heres', 'hers', 'herself', 'him', 'himself', 'his', 'how',
-  'hows', 'i', 'id', 'ill', 'im', 'ive', 'if', 'in', 'into', 'is', 'isnt', 'it', 'its', 'itself',
-  'just', 'lets', 'me', 'more', 'most', 'mustnt', 'my', 'myself', 'no', 'nor', 'not', 'of',
-  'off', 'on', 'once', 'only', 'or', 'other', 'ought', 'our', 'ours', 'ourselves', 'out',
-  'over', 'own', 'same', 'shant', 'she', 'shed', 'shell', 'shes', 'should', 'shouldnt', 'so',
-  'some', 'such', 'than', 'that', 'thats', 'the', 'their', 'theirs', 'them', 'themselves',
-  'then', 'there', 'theres', 'these', 'they', 'theyd', 'theyll', 'theyre', 'theyve', 'this',
-  'those', 'through', 'to', 'too', 'under', 'until', 'up', 'very', 'was', 'wasnt', 'we', 'wed',
-  'well', 'were', 'werent', 'weve', 'what', 'whats', 'when', 'whens', 'where', 'wheres',
-  'which', 'while', 'who', 'whos', 'whom', 'why', 'whys', 'with', 'wont', 'would', 'wouldnt',
-  'you', 'youd', 'youll', 'youre', 'youve', 'your', 'yours', 'yourself', 'yourselves',
-  'also', 'really', 'user', 'soul', 'friend', 'someone', 'something', 'thing', 'things',
-  'likes', 'loves', 'always', 'never', 'often', 'sometimes', 'knows', 'thinks', 'feels',
-  'said', 'told', 'went', 'like', 'love', 'good', 'well', 'much', 'many', 'back', 'even'
+const MEMORY_SEMANTIC_STOPWORDS = new Set([
+  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'been', 'being', 'by', 'did', 'do', 'does',
+  'each', 'every', 'for', 'from', 'had', 'has', 'have', 'he', 'her', 'his', 'i', 'in', 'into',
+  'is', 'it', 'its', 'just', 'me', 'my', 'of', 'often', 'on', 'or', 'our', 'really', 'said',
+  'she', 'so', 'sometimes', 'that', 'the', 'their', 'them', 'there', 'they', 'this', 'to', 'too',
+  'user', 'very', 'was', 'we', 'were', 'who', 'with', 'you', 'your', 'about', 'also', 'always',
+  'usually', 'actually', 'currently',
 ]);
 
-export function extractLorebookKeywords(
-  text: string,
-  minCount = 3,
-  maxCount = 6,
-  fallbackTerms: string[] = []
-): string[] {
-  const words = text
+const CANONICAL_TOKEN_MAP: Record<string, string> = {
+  allergic: 'allergy',
+  allergies: 'allergy',
+  loves: 'prefer',
+  love: 'prefer',
+  loving: 'prefer',
+  liked: 'prefer',
+  likes: 'prefer',
+  like: 'prefer',
+  prefers: 'prefer',
+  prefer: 'prefer',
+  preferred: 'prefer',
+  enjoys: 'prefer',
+  enjoy: 'prefer',
+  enjoying: 'prefer',
+  drinks: 'drink',
+  drinking: 'drink',
+  drank: 'drink',
+  lives: 'live',
+  living: 'live',
+  lived: 'live',
+  resides: 'live',
+  residing: 'live',
+  works: 'work',
+  working: 'work',
+  worked: 'work',
+  adopted: 'adopt',
+  adopting: 'adopt',
+  adopts: 'adopt',
+  moved: 'move',
+  moving: 'move',
+  moves: 'move',
+  lattes: 'latte',
+  espressos: 'espresso',
+  coffees: 'coffee',
+  peanuts: 'peanut',
+  cats: 'cat',
+  dogs: 'dog',
+  puppies: 'puppy',
+  sisters: 'sister',
+  brothers: 'brother',
+  morning: 'morning',
+  mornings: 'morning',
+  evening: 'evening',
+  evenings: 'evening',
+  night: 'night',
+  nights: 'night',
+  severe: 'strong',
+  seriously: 'strong',
+};
+
+function canonicalizeSemanticTokens(text: string): string[] {
+  const cleaned = text
     .toLowerCase()
-    .replace(/[^a-z0-9\s_-]/g, ' ')
-    .split(/\s+/)
-    .map((w) => w.trim())
-    .filter((w) => w.length >= 3 && !/^\d+$/.test(w) && !LOREBOOK_STOPWORDS.has(w));
+    .replace(/[^a-z0-9\s'-]/g, ' ');
 
-  const freq = new Map<string, number>();
-  for (const w of words) {
-    freq.set(w, (freq.get(w) || 0) + 1);
-  }
+  const rawWords = cleaned.split(/\s+/).filter(Boolean);
+  const out: string[] = [];
 
-  // Also collect consecutive pairs if both words are non-stopwords
-  for (let i = 0; i < words.length - 1; i++) {
-    const pair = `${words[i]} ${words[i + 1]}`;
-    freq.set(pair, (freq.get(pair) || 0) + 1.25);
-  }
-
-  const sorted = Array.from(freq.entries())
-    .sort((a, b) => b[1] - a[1] || b[0].length - a[0].length)
-    .map(([w]) => w);
-
-  const keywords: string[] = [];
-  for (const w of sorted) {
-    if (!keywords.includes(w)) {
-      keywords.push(w);
-      if (keywords.length >= maxCount) break;
+  for (const rawWord of rawWords) {
+    let token = rawWord.replace(/^['-]+|['-]+$/g, '');
+    if (!token || token.length < 2) continue;
+    if (MEMORY_SEMANTIC_STOPWORDS.has(token)) continue;
+    if (CANONICAL_TOKEN_MAP[token]) {
+      token = CANONICAL_TOKEN_MAP[token];
+    } else if (token.length > 4 && token.endsWith('ing')) {
+      token = token.slice(0, -3);
+    } else if (token.length > 4 && token.endsWith('ed')) {
+      token = token.slice(0, -2);
+    } else if (token.length > 4 && token.endsWith('s') && !token.endsWith('ss')) {
+      token = token.slice(0, -1);
+    }
+    if (token.length >= 2 && !MEMORY_SEMANTIC_STOPWORDS.has(token)) {
+      out.push(token);
     }
   }
-
-  for (const fallback of fallbackTerms) {
-    if (keywords.length >= maxCount) break;
-    const clean = fallback.toLowerCase().trim();
-    if (clean && clean.length >= 3 && !LOREBOOK_STOPWORDS.has(clean) && !keywords.includes(clean)) {
-      keywords.push(clean);
-    }
-  }
-
-  const safeFallbacks = ['lore', 'archive', 'history', 'background', 'context', 'facts'];
-  for (const fb of safeFallbacks) {
-    if (keywords.length >= minCount) break;
-    if (!keywords.includes(fb)) {
-      keywords.push(fb);
-    }
-  }
-
-  return keywords.slice(0, Math.max(minCount, Math.min(maxCount, keywords.length)));
+  return out;
 }
 
-export function isProtectedIdentityAnchor(factText: string, userName?: string): boolean {
-  const lower = factText.toLowerCase();
+/**
+ * Ephemeral vs. Durable Extraction Filter.
+ * Rejects transient session play-by-play (temporary UI debugging steps, retry/error chatter,
+ * momentary reaction logs) from being stored as permanent `fact` / noise memories while
+ * preserving durable personal facts, preferences, milestones, emotional patterns, and relationship context.
+ */
+export function isEphemeralTransientMemory(
+  summary: string,
+  category?: MemoryCategory
+): boolean {
+  const clean = String(summary || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return true;
+  const lower = clean.toLowerCase();
 
-  // User identity protection
-  if (userName && userName.trim() && lower.includes(userName.trim().toLowerCase())) return true;
-  if (/\b(identity|who\s+i\s+am|core\s+belief|user('s)?\s+identity|name\s+is)\b/i.test(lower)) {
+  // Explicit temporary UI / debugging / HTTP retry play-by-play
+  const uiDebugStepPattern =
+    /\b(temporary\s+ui|ui\s+debug(?:ging)?|debug(?:ging)?\s+(?:the\s+)?(?:ui|step|steps|button|modal|layout|sidebar|panel|console|css|error)|refresh(?:ed|ing)\s+(?:the\s+)?(?:page|browser|tab|screen)|reload(?:ed|ing)\s+(?:the\s+)?(?:page|app|tab|browser)|clear(?:ed|ing)\s+(?:the\s+)?(?:browser\s+)?cache|restarted\s+(?:the\s+)?(?:dev\s+server|vite|server)|inspect(?:ed|ing)\s+(?:the\s+)?(?:console|network\s+tab|devtools|dom)|stack\s*trace|retrying\s+(?:the\s+)?(?:api|request|fetch|upload|call)|429\s+rate\s+limit|500\s+(?:internal\s+)?error|spinner\s+(?:got\s+)?stuck|clicked\s+(?:the\s+)?(?:refresh|reload|send|retry|save|close|toggle)\s+button|css\s+(?:padding|margin|alignment)\s+(?:bug|glitch|issue)|test(?:ed|ing)\s+(?:the\s+)?(?:send\s+button|voice\s+note\s+button|loading\s+spinner|sidebar\s+toggle))\b/i;
+  if (uiDebugStepPattern.test(lower)) {
     return true;
   }
 
-  // Family relationships protection
-  if (
-    /\b(mother|father|parent|parents|mom|dad|brother|sister|sibling|siblings|son|daughter|child|children|family|wife|husband|spouse|partner|married|marriage)\b/i.test(
-      lower
-    )
-  ) {
+  // Momentary reaction logs or fleeting greeting/chitchat play-by-play
+  const momentaryReactionPattern =
+    /^(?:user|the\s+user|[a-z]{2,18})\s+(?:just\s+)?(?:laughed|chuckled|giggled|smiled|grinned|sighed|groaned|nodded|shrugged|blushed|gasped|waved|yawned|reacted\s+with|sent\s+(?:an?\s+)?(?:emoji|heart|thumbs\s+up|gif|reaction)|typed\s+(?:lol|haha|lmao)|said\s+(?:lol|haha|lmao|ok|okay|hey|hi|hello|bye|goodnight|good\s+morning|thanks|thank\s+you))\b[^a-z0-9]*$/i;
+  if (momentaryReactionPattern.test(clean)) {
     return true;
+  }
+
+  const fleetingStepPattern =
+    /\b(momentary\s+reaction|briefly\s+(?:laughed|smiled|sighed|paused)|right\s+now\s+in\s+this\s+(?:turn|message)|clicked\s+around\s+(?:in|on)\s+the\s+ui|toggled\s+(?:dark|light)\s+mode\s+(?:once|to\s+test))\b/i;
+  if (fleetingStepPattern.test(lower)) {
+    return true;
+  }
+
+  // For 'fact' memories specifically, catch step-by-step troubleshooting logs lacking durable profile nouns
+  if (category === 'fact') {
+    const troubleshootingStep =
+      /\b(checked\s+the\s+network\s+tab|opened\s+chrome\s+devtools|got\s+a\s+console\s+error|ran\s+npm\s+run|ran\s+tsc|fixed\s+a\s+typo\s+in\s+the\s+chatbox)\b/i;
+    if (troubleshootingStep.test(lower)) {
+      return true;
+    }
   }
 
   return false;
+}
+
+export function filterDurableExtractedMemories<
+  T extends { summary: string; category?: MemoryCategory }
+>(items: T[]): T[] {
+  const out: T[] = [];
+  for (const item of items) {
+    if (!item || typeof item.summary !== 'string') continue;
+    const summary = item.summary.trim();
+    if (!summary) continue;
+    if (isEphemeralTransientMemory(summary, item.category)) continue;
+    out.push({ ...item, summary });
+  }
+  return out;
+}
+
+/**
+ * Computes normalized semantic/token similarity in [0, 1] between two memory summaries.
+ */
+export function computeMemoryTextSimilarity(a: string, b: string): number {
+  const rawA = a.trim().toLowerCase();
+  const rawB = b.trim().toLowerCase();
+  if (!rawA || !rawB) return 0;
+  if (rawA === rawB) return 1;
+
+  const tokensA = Array.from(new Set(canonicalizeSemanticTokens(rawA)));
+  const tokensB = Array.from(new Set(canonicalizeSemanticTokens(rawB)));
+  if (tokensA.length === 0 || tokensB.length === 0) return 0;
+
+  const joinedA = tokensA.join(' ');
+  const joinedB = tokensB.join(' ');
+  if (joinedA === joinedB) return 1;
+
+  const setA = new Set(tokensA);
+  let hits = 0;
+  for (const tok of tokensB) {
+    if (setA.has(tok)) hits += 1;
+  }
+  if (hits === 0) return 0;
+
+  const minLen = Math.min(tokensA.length, tokensB.length);
+  const dice = (2 * hits) / (tokensA.length + tokensB.length);
+  const overlap = hits / minLen;
+
+  if (
+    minLen >= 2 &&
+    (joinedA.includes(joinedB) || joinedB.includes(joinedA)) &&
+    dice >= 0.7
+  ) {
+    return Math.max(0.92, dice);
+  }
+
+  if (hits === 1 && minLen > 1) {
+    return dice * 0.6;
+  }
+
+  return 0.5 * dice + 0.5 * overlap;
+}
+
+export function computeMemoryPairSimilarity(
+  existing: Pick<MemoryItem, 'summary' | 'embedding'>,
+  incoming: { summary: string; embedding?: number[] }
+): number {
+  const textSim = computeMemoryTextSimilarity(existing.summary, incoming.summary);
+  const cosine =
+    incoming.embedding &&
+    existing.embedding &&
+    incoming.embedding.length > 0 &&
+    incoming.embedding.length === existing.embedding.length
+      ? Math.max(0, cosineSimilarity(existing.embedding, incoming.embedding))
+      : 0;
+  return Math.max(textSim, cosine);
+}
+
+/**
+ * Synthesizes two overlapping memories into one sharper canonical summary without bloating length.
+ */
+export function synthesizeMergedMemorySummary(
+  existingSummary: string,
+  incomingSummary: string
+): string {
+  const existingClean = existingSummary.replace(/\s+/g, ' ').trim();
+  const incomingClean = incomingSummary.replace(/\s+/g, ' ').trim();
+  if (!existingClean) return incomingClean;
+  if (!incomingClean) return existingClean;
+  if (existingClean.toLowerCase() === incomingClean.toLowerCase()) return existingClean;
+
+  const existingTokens = new Set(canonicalizeSemanticTokens(existingClean));
+  const incomingTokens = canonicalizeSemanticTokens(incomingClean);
+  const novelTokens = incomingTokens.filter((tok) => !existingTokens.has(tok));
+
+  if (novelTokens.length === 0) {
+    return existingClean.length >= incomingClean.length ? existingClean : incomingClean;
+  }
+
+  const incomingSet = new Set(incomingTokens);
+  const uncoveredExisting = Array.from(existingTokens).filter((tok) => !incomingSet.has(tok));
+  if (uncoveredExisting.length === 0 && incomingClean.length <= 220) {
+    return incomingClean;
+  }
+
+  const stripTrailingPunct = (s: string) => s.replace(/[.!?]+$/, '').trim();
+  const base = stripTrailingPunct(
+    existingClean.length >= incomingClean.length ? existingClean : incomingClean
+  );
+  const secondary = stripTrailingPunct(
+    existingClean.length >= incomingClean.length ? incomingClean : existingClean
+  ).replace(/^(?:user|the user)\s+/i, '');
+
+  const combined = `${base}; ${secondary}.`;
+  if (combined.length <= 220) {
+    return combined;
+  }
+  return base.length <= 220 ? `${base}.` : `${base.slice(0, 217).trim()}...`;
+}
+
+function pickStrongerActiveTier(a: MemoryTier, b: MemoryTier): MemoryTier {
+  const rank = (tier: MemoryTier) =>
+    tier === 'cascaded' ? 3 : tier === 'long' ? 2 : tier === 'medium' ? 1 : 0;
+  return rank(a) >= rank(b) ? a : b;
+}
+
+export interface MergeMemoryOnWriteResult {
+  action: 'merged' | 'inserted';
+  memory: MemoryItem;
+  mergedFromId?: string;
+  similarity: number;
+}
+
+/**
+ * Semantic Merge-on-Write Deduplication:
+ * Compares an incoming memory against active existing memories in the same soul + category.
+ * If similarity > threshold (default 0.75), synthesizes & updates the existing row in place
+ * (bumping updatedAt and preserving higher importance/pinned/tier) rather than duplicating.
+ */
+export function mergeMemoryOnWrite(
+  existingMemories: MemoryItem[],
+  incoming: Omit<MemoryItem, 'id' | 'createdAt'> & { id?: string; createdAt?: number },
+  options?: {
+    now?: number;
+    threshold?: number;
+    createId?: () => string;
+  }
+): MergeMemoryOnWriteResult {
+  const now = options?.now ?? Date.now();
+  const threshold = options?.threshold ?? DEFAULT_SEMANTIC_MERGE_THRESHOLD;
+  const cleanSummary = incoming.summary.trim();
+
+  let bestMatch: MemoryItem | null = null;
+  let bestSim = 0;
+
+  for (const existing of existingMemories) {
+    if (existing.soulId !== incoming.soulId) continue;
+    if (existing.category !== incoming.category) continue;
+    if (!isActivePromptMemory(existing)) continue;
+
+    const sim = computeMemoryPairSimilarity(existing, {
+      summary: cleanSummary,
+      embedding: incoming.embedding,
+    });
+    if (sim > bestSim) {
+      bestSim = sim;
+      bestMatch = existing;
+    }
+  }
+
+  if (bestMatch && bestSim > threshold) {
+    const mergedMemory: MemoryItem = {
+      ...bestMatch,
+      summary: synthesizeMergedMemorySummary(bestMatch.summary, cleanSummary),
+      tier: pickStrongerActiveTier(bestMatch.tier, incoming.tier),
+      importance: Math.max(bestMatch.importance, incoming.importance) as 1 | 2 | 3,
+      pinned: Boolean(bestMatch.pinned || incoming.pinned),
+      updatedAt: now,
+      embedding: incoming.embedding ?? bestMatch.embedding,
+    };
+    return {
+      action: 'merged',
+      memory: mergedMemory,
+      mergedFromId: bestMatch.id,
+      similarity: bestSim,
+    };
+  }
+
+  const created: MemoryItem = {
+    ...incoming,
+    id:
+      incoming.id ||
+      (options?.createId
+        ? options.createId()
+        : `mem-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`),
+    summary: cleanSummary,
+    createdAt: incoming.createdAt ?? now,
+    updatedAt: incoming.updatedAt ?? now,
+  };
+
+  return {
+    action: 'inserted',
+    memory: created,
+    similarity: bestSim,
+  };
+}
+
+export function mergeMemoriesBatch(
+  existingMemories: MemoryItem[],
+  incomingList: Array<Omit<MemoryItem, 'id' | 'createdAt'> & { id?: string; createdAt?: number }>,
+  options?: {
+    now?: number;
+    threshold?: number;
+    createId?: () => string;
+  }
+): {
+  nextMemories: MemoryItem[];
+  inserted: MemoryItem[];
+  merged: MemoryItem[];
+  affectedIds: string[];
+} {
+  const now = options?.now ?? Date.now();
+  let working = [...existingMemories];
+  const inserted: MemoryItem[] = [];
+  const mergedMap = new Map<string, MemoryItem>();
+
+  incomingList.forEach((item, idx) => {
+    const clean = String(item.summary || '').trim();
+    if (!clean) return;
+    const res = mergeMemoryOnWrite(working, { ...item, summary: clean }, {
+      now: now + idx,
+      threshold: options?.threshold,
+      createId: options?.createId,
+    });
+
+    if (res.action === 'merged') {
+      working = working.map((m) => (m.id === res.memory.id ? res.memory : m));
+      mergedMap.set(res.memory.id, res.memory);
+    } else {
+      working = [res.memory, ...working];
+      inserted.push(res.memory);
+    }
+  });
+
+  const merged = Array.from(mergedMap.values());
+  const affectedIds = Array.from(
+    new Set([...inserted.map((m) => m.id), ...merged.map((m) => m.id)])
+  );
+  return { nextMemories: working, inserted, merged, affectedIds };
+}
+
+/**
+ * Selects expired low-importance transient memories (importance === 1, tier === 'medium',
+ * pinned === false, older than 48 hours) to roll up into the nightly diary synthesis.
+ */
+export function selectExpiredTransientMemoriesForDiaryRollUp(
+  memories: MemoryItem[],
+  soulId: string,
+  now = Date.now(),
+  maxAgeMs = EXPIRED_TRANSIENT_ROLLUP_MS
+): MemoryItem[] {
+  return memories.filter((m) => {
+    if (m.soulId !== soulId) return false;
+    if (m.importance !== 1 || m.tier !== 'medium' || m.pinned) return false;
+    const ts = m.updatedAt ?? m.createdAt;
+    return now - ts > maxAgeMs;
+  });
+}
+
+export function markMemoriesRolledIntoDiary(
+  memories: MemoryItem[],
+  rolledIds: string[],
+  now = Date.now()
+): MemoryItem[] {
+  if (!rolledIds.length) return memories;
+  const idSet = new Set(rolledIds);
+  return memories.map((m) =>
+    idSet.has(m.id) ? { ...m, tier: 'rolled_into_diary' as const, updatedAt: now } : m
+  );
 }
 
 export interface GraduationOptions {
@@ -1184,7 +1683,7 @@ export function graduateMemoriesToLorebook(
   // 1. Select settled permanent memories (tier === 'long' || tier === 'cascaded', pinned === false, older than 7 days)
   const candidates = memories.filter((m) => {
     if (m.soulId !== soul.id) return false;
-    if (m.tier === 'archived_lorebook') return false;
+    if (!isActivePromptMemory(m)) return false;
     if (targetIds) {
       return targetIds.has(m.id);
     }
@@ -1253,23 +1752,19 @@ export function graduateMemoriesToLorebook(
 
   const initialFactCount = currentMindMap.learnedFacts.length;
   const filteredLearnedFacts = currentMindMap.learnedFacts.filter((fact) => {
-    // Strictly preserve core identity anchors, user identity, family
     if (isProtectedIdentityAnchor(fact, options?.userName)) {
       return true;
     }
-    // Strictly preserve facts matching pinned memories
     const lowerFact = fact.toLowerCase();
     if (pinnedSummaries.some((ps) => ps.includes(lowerFact) || lowerFact.includes(ps))) {
       return true;
     }
-    // Check if fact matches any of the graduated candidate summaries
     const matchesCandidate = candidateSummaries.some(
       (cs) =>
         isSemanticListMatch(fact, cs) ||
         lowerFact.includes(cs.toLowerCase()) ||
         cs.toLowerCase().includes(lowerFact)
     );
-    // If it matches a graduated memory, prune it from the leaf node
     return !matchesCandidate;
   });
 
@@ -1277,7 +1772,7 @@ export function graduateMemoriesToLorebook(
 
   const updatedMindMap: MindMapState = {
     ...currentMindMap,
-    coreBeliefs: [...currentMindMap.coreBeliefs], // strictly preserved
+    coreBeliefs: [...currentMindMap.coreBeliefs],
     learnedFacts: filteredLearnedFacts,
     lastUpdatedAt: now,
   };
@@ -1288,6 +1783,7 @@ export function graduateMemoriesToLorebook(
       return {
         ...m,
         tier: 'archived_lorebook' as const,
+        updatedAt: now,
       };
     }
     return m;

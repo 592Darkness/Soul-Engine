@@ -108,3 +108,39 @@ test('getOrRunTurnExtraction deduplicates concurrent and repeated extractions fo
   assert.equal(modelCallCount, 1);
   assert.equal(third.cached, true);
 });
+
+test('normalizePostTurnExtractionResult rejects ephemeral UI debug/reaction facts and condenses Mind Map bullets', () => {
+  const normalized = normalizePostTurnExtractionResult({
+    newMemories: [
+      {
+        summary: 'User clicked the refresh button after a 500 internal error',
+        category: 'fact',
+        tier: 'medium',
+        importance: 1,
+      },
+      {
+        summary: 'Alex just laughed',
+        category: 'episode',
+        tier: 'medium',
+        importance: 1,
+      },
+      {
+        summary: 'Plays cello in a community quartet every Thursday evening',
+        category: 'fact',
+        tier: 'long',
+        importance: 3,
+      },
+    ],
+    learnedFacts: [
+      'It has been observed that the user demonstrates a strong preference for quiet evening practice sessions with acoustic instruments inside their small sunroom studio every week.',
+    ],
+  });
+
+  assert.equal(normalized.newMemories.length, 1);
+  assert.equal(
+    normalized.newMemories[0].summary,
+    'Plays cello in a community quartet every Thursday evening'
+  );
+  assert.ok(normalized.learnedFacts[0].split(/\s+/).length <= 22);
+});
+

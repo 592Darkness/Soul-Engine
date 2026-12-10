@@ -77,11 +77,15 @@ import {
 } from '../utils/supabaseSyncUtils';
 import {
   createEmptyMindMap,
-  isSemanticListMatch,
-  mergeCumulativeMindMap,
+  mergeCumulativeMindMapWithOverflow,
   type MindMapPatch,
 } from '../utils/mindMapEngine';
-import { isCalendarEventExpired, graduateMemoriesToLorebook } from '../utils/memoryEngine';
+import {
+  filterDurableExtractedMemories,
+  graduateMemoriesToLorebook,
+  isCalendarEventExpired,
+  mergeMemoriesBatch,
+} from '../utils/memoryEngine';
 import type { PostTurnExtractionResult } from '../services/geminiClient';
 import {
   SOUL_ENGINE_STORAGE_KEY,
@@ -1487,22 +1491,31 @@ export function useSoulEngineStore(
   const addMemories = (items: Array<Omit<MemoryItem, 'id' | 'createdAt'>>) => {
     if (!items.length) return;
     const now = Date.now();
-    const created: MemoryItem[] = items.map((item) => ({
-      ...item,
-      id: uid('mem'),
-      createdAt: now,
-    }));
-    const next = commitState((prev) => ({
-      ...prev,
-      memories: [...created, ...prev.memories],
-    }));
-    for (const sid of new Set(created.map((m) => m.soulId))) {
+    let batchResult: ReturnType<typeof mergeMemoriesBatch> | null = null;
+    const next = commitState((prev) => {
+      batchResult = mergeMemoriesBatch(prev.memories, items, {
+        now,
+        createId: () => uid('mem'),
+      });
+      return {
+        ...prev,
+        memories: batchResult.nextMemories,
+      };
+    });
+    const touched = batchResult
+      ? [...(batchResult as ReturnType<typeof mergeMemoriesBatch>).inserted, ...(batchResult as ReturnType<typeof mergeMemoriesBatch>).merged]
+      : [];
+    for (const sid of new Set(touched.map((m) => m.soulId))) {
       syncCacheForSoul(next, sid);
     }
-    for (const m of created) {
-      dirtyTrackerRef.current.markMemoryDirty(m.id);
+    if (batchResult) {
+      for (const memId of (batchResult as ReturnType<typeof mergeMemoriesBatch>).affectedIds) {
+        dirtyTrackerRef.current.markMemoryDirty(memId);
+      }
     }
-    scheduleDebouncedCloudSync();
+    if (touched.length > 0) {
+      scheduleDebouncedCloudSync();
+    }
   };
 
   const toggleMemoryPin = (memoryId: string) => {
@@ -1545,22 +1558,51 @@ export function useSoulEngineStore(
 
   const updateMindMap = (soulId: string, patch: MindMapPatch) => {
     const now = Date.now();
-    const next = commitState((prev) => ({
-      ...prev,
-      souls: prev.souls.map((s) =>
-        s.id === soulId
-          ? {
-              ...s,
-              mindMap: mergeCumulativeMindMap(s.mindMap, patch, now),
-              updatedAt: now,
-            }
-          : s
-      ),
-    }));
+    const createdOverflowJournals: JournalEntry[] = [];
+    const next = commitState((prev) => {
+      const persona =
+        prev.personas.find((p) => p.id === prev.activePersonaId) || prev.personas[0];
+      const pinnedSummaries = prev.memories
+        .filter((m) => m.soulId === soulId && m.pinned)
+        .map((m) => m.summary);
+      let updatedSouls = prev.souls;
+      updatedSouls = prev.souls.map((s) => {
+        if (s.id !== soulId) return s;
+        const compressed = mergeCumulativeMindMapWithOverflow(s.mindMap, patch, {
+          soulId,
+          userName: persona?.name,
+          pinnedSummaries,
+          now,
+        });
+        compressed.overflowJournals.forEach((j, idx) => {
+          createdOverflowJournals.push({
+            ...j,
+            id: uid('jour'),
+            createdAt: now + idx,
+          });
+        });
+        return {
+          ...s,
+          mindMap: compressed.mindMap,
+          updatedAt: now,
+        };
+      });
+      return {
+        ...prev,
+        souls: updatedSouls,
+        journals:
+          createdOverflowJournals.length > 0
+            ? [...createdOverflowJournals, ...prev.journals]
+            : prev.journals,
+      };
+    });
 
     syncCacheForSoul(next, soulId);
     // Sync only `mind_maps` table without re-upserting full `souls` row
     dirtyTrackerRef.current.markMindMapDirty(soulId);
+    for (const jnl of createdOverflowJournals) {
+      dirtyTrackerRef.current.markJournalDirty(jnl.id);
+    }
     scheduleDebouncedCloudSync();
   };
 
@@ -1740,35 +1782,36 @@ export function useSoulEngineStore(
     const currentSoul = stateRef.current.souls.find((s) => s.id === soulId);
     if (!currentSoul) return;
 
-    const existingSoulMemories = stateRef.current.memories.filter((m) => m.soulId === soulId);
-    const createdMemories: MemoryItem[] = [];
-    for (const rawMem of extraction.newMemories || []) {
-      const summary = String(rawMem?.summary || '').trim();
-      if (!summary) continue;
-      const alreadyExists =
-        existingSoulMemories.some((m) => isSemanticListMatch(m.summary, summary)) ||
-        createdMemories.some((m) => isSemanticListMatch(m.summary, summary));
-      if (alreadyExists) continue;
-      const cat =
-        rawMem.category === 'fact' ||
-        rawMem.category === 'episode' ||
-        rawMem.category === 'preference' ||
-        rawMem.category === 'relationship'
-          ? rawMem.category
-          : 'fact';
-      const tier = rawMem.tier === 'medium' || rawMem.tier === 'long' ? rawMem.tier : 'medium';
-      const imp = rawMem.importance === 1 || rawMem.importance === 2 || rawMem.importance === 3 ? rawMem.importance : 2;
-      createdMemories.push({
-        id: uid('mem'),
-        soulId,
-        summary,
-        category: cat,
-        tier,
-        importance: imp,
-        pinned: false,
-        createdAt: now,
-      });
-    }
+    const durableIncoming = filterDurableExtractedMemories(
+      (extraction.newMemories || []).map((rawMem) => {
+        const cat =
+          rawMem?.category === 'fact' ||
+          rawMem?.category === 'episode' ||
+          rawMem?.category === 'preference' ||
+          rawMem?.category === 'relationship'
+            ? rawMem.category
+            : ('fact' as const);
+        const tier =
+          rawMem?.tier === 'medium' || rawMem?.tier === 'long' ? rawMem.tier : ('medium' as const);
+        const imp =
+          rawMem?.importance === 1 || rawMem?.importance === 2 || rawMem?.importance === 3
+            ? rawMem.importance
+            : (2 as const);
+        return {
+          soulId,
+          summary: String(rawMem?.summary || '').trim(),
+          category: cat,
+          tier,
+          importance: imp,
+          pinned: false,
+        };
+      })
+    );
+
+    const memBatch = mergeMemoriesBatch(stateRef.current.memories, durableIncoming, {
+      now,
+      createId: () => uid('mem'),
+    });
 
     const existingEventKeys = new Set(
       stateRef.current.calendarEvents
@@ -1824,7 +1867,14 @@ export function useSoulEngineStore(
       .map((ev) => ev.id);
     const removedEventSet = new Set(removedLocalEventIds);
 
-    const nextMindMap = mergeCumulativeMindMap(
+    const persona =
+      stateRef.current.personas.find((p) => p.id === stateRef.current.activePersonaId) ||
+      stateRef.current.personas[0];
+    const pinnedSummaries = memBatch.nextMemories
+      .filter((m) => m.soulId === soulId && m.pinned)
+      .map((m) => m.summary);
+
+    const compressedMap = mergeCumulativeMindMapWithOverflow(
       currentSoul.mindMap,
       {
         activeGoals: extraction.newGoals,
@@ -1834,15 +1884,27 @@ export function useSoulEngineStore(
         learnedFacts: extraction.learnedFacts,
         evolutionSummary: extraction.evolutionSummary,
       },
-      now
+      {
+        soulId,
+        userName: persona?.name,
+        pinnedSummaries,
+        now,
+      }
     );
+    const nextMindMap = compressedMap.mindMap;
+    const createdOverflowJournals: JournalEntry[] = compressedMap.overflowJournals.map((j, idx) => ({
+      ...j,
+      id: uid('jour'),
+      createdAt: now + idx,
+    }));
 
     const mindMapChanged =
       nextMindMap.lastUpdatedAt !== currentSoul.mindMap.lastUpdatedAt ||
       nextMindMap.evolutionLog.length !== currentSoul.mindMap.evolutionLog.length ||
       nextMindMap.activeGoals.length !== currentSoul.mindMap.activeGoals.length ||
       nextMindMap.openThreads.length !== currentSoul.mindMap.openThreads.length ||
-      nextMindMap.learnedFacts.length !== currentSoul.mindMap.learnedFacts.length;
+      nextMindMap.learnedFacts.length !== currentSoul.mindMap.learnedFacts.length ||
+      createdOverflowJournals.length > 0;
 
     const cleanNextSharedNotes = (extraction.updatedSharedNotes || '').trim();
     const sharedNotesChanged =
@@ -1850,7 +1912,7 @@ export function useSoulEngineStore(
       cleanNextSharedNotes !== (currentSoul.sharedNotes || '').trim();
 
     if (
-      createdMemories.length === 0 &&
+      memBatch.affectedIds.length === 0 &&
       createdEvents.length === 0 &&
       removedLocalEventIds.length === 0 &&
       !mindMapChanged &&
@@ -1861,7 +1923,11 @@ export function useSoulEngineStore(
 
     const next = commitState((prev) => ({
       ...prev,
-      memories: createdMemories.length > 0 ? [...createdMemories, ...prev.memories] : prev.memories,
+      memories: memBatch.affectedIds.length > 0 ? memBatch.nextMemories : prev.memories,
+      journals:
+        createdOverflowJournals.length > 0
+          ? [...createdOverflowJournals, ...prev.journals]
+          : prev.journals,
       calendarEvents: [
         ...createdEvents,
         ...prev.calendarEvents.filter((ev) => !removedEventSet.has(ev.id)),
@@ -1880,7 +1946,8 @@ export function useSoulEngineStore(
 
     syncCacheForSoul(next, soulId);
     const tracker = dirtyTrackerRef.current;
-    for (const m of createdMemories) tracker.markMemoryDirty(m.id);
+    for (const memId of memBatch.affectedIds) tracker.markMemoryDirty(memId);
+    for (const jnl of createdOverflowJournals) tracker.markJournalDirty(jnl.id);
     for (const ev of createdEvents) tracker.markCalendarEventDirty(ev.id);
     for (const id of removedLocalEventIds) tracker.unmarkCalendarEvent(id);
     if (mindMapChanged) tracker.markMindMapDirty(soulId);

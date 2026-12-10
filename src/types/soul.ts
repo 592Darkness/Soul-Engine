@@ -189,7 +189,12 @@ export interface Soul {
 }
 
 export type MemoryCategory = 'fact' | 'episode' | 'preference' | 'relationship';
-export type MemoryTier = 'medium' | 'long' | 'cascaded' | 'archived_lorebook';
+export type MemoryTier =
+  | 'medium'
+  | 'long'
+  | 'cascaded'
+  | 'archived_lorebook'
+  | 'rolled_into_diary';
 
 export interface MemoryItem {
   id: string;
@@ -201,6 +206,7 @@ export interface MemoryItem {
   pinned: boolean;
   embedding?: number[];
   createdAt: number;
+  updatedAt?: number;
 }
 
 export interface DiaryEntry {

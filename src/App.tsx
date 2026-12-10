@@ -37,7 +37,10 @@ import {
   signOutGoogleCalendar,
   subscribeCalendarAuth,
 } from './services/googleCalendar';
-import { getActiveMessageText } from './utils/memoryEngine';
+import {
+  filterDurableExtractedMemories,
+  getActiveMessageText,
+} from './utils/memoryEngine';
 import {
   buildSoulNotificationPayload,
   dispatchSoulNotification,
@@ -203,6 +206,8 @@ export default function App() {
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('chat');
   const [soulStudioTab, setSoulStudioTab] = useState<SoulStudioSubTab>('editor');
   const [engineSettingsTab, setEngineSettingsTab] = useState<EngineSettingsTab>('general');
+  const [railExpanded, setRailExpanded] = useState(false);
+  const [mobileInspectorOpen, setMobileInspectorOpen] = useState(false);
   const [connectedAccountsOpen, setConnectedAccountsOpen] = useState(false);
   const [inspectContextSoul, setInspectContextSoul] = useState<Soul | null>(null);
   const [editorState, setEditorState] = useState<{ open: boolean; soul: Soul | null }>({
@@ -211,10 +216,33 @@ export default function App() {
   });
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   const [communityOpen, setCommunityOpen] = useState(false);
+  const [inviteRoomState, setInviteRoomState] = useState<{ open: boolean; code: string }>({
+    open: false,
+    code: '',
+  });
   const [voiceLabOpen, setVoiceLabOpen] = useState(false);
   const [avatarStudioOpen, setAvatarStudioOpen] = useState(false);
+  const [callOpen, setCallOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [systemSettingsOpen, setSystemSettingsOpen] = useState(false);
+  const [isConsolidating, setIsConsolidating] = useState(false);
+  const [isGeneratingDiary, setIsGeneratingDiary] = useState(false);
+  const [isSyncingCalendar, setIsSyncingCalendar] = useState(false);
+  const [calendarUserEmail, setCalendarUserEmail] = useState<string | null>(null);
+  const [pendingCalendarAction, setPendingCalendarAction] = useState<PendingCalendarAction | null>(
+    null
+  );
+  const [calendarBusy, setCalendarBusy] = useState(false);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const handleInstallClick = useCallback(async () => {
+    if (isInstallable) {
+      const accepted = await install();
+      if (accepted) return;
+    }
+    setInstallGuideOpen(true);
+  }, [install, isInstallable]);
 
   const openSoulStudio = useCallback((tab: SoulStudioSubTab = 'editor') => {
     setSoulStudioTab(tab);
@@ -384,7 +412,9 @@ export default function App() {
         currentLearnedContext: soul.learnedContext,
       });
 
-      const newItems = (result.memories || []).filter((m) => m.summary?.trim());
+      const newItems = filterDurableExtractedMemories(
+        (result.memories || []).filter((m) => m.summary?.trim())
+      );
       const itemsToStore: Array<Omit<typeof state.memories[number], 'id' | 'createdAt'>> = [];
 
       if (newItems.length > 0) {
@@ -800,6 +830,7 @@ export default function App() {
               }
               branches={state.branches}
               memories={state.memories}
+              diaries={state.diaries}
               journals={state.journals}
               calendarEvents={state.calendarEvents}
               persona={activePersona}
