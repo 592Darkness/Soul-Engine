@@ -346,6 +346,9 @@ export const PortraitStudioPanel: React.FC<{
         if (analyzed.visualSeed) {
           resolvedSeed = analyzed.visualSeed;
         }
+        if (analyzed.fallbackUsed) {
+          usedFallbackSpec = true;
+        }
       } catch (analyzeErr) {
         if ((analyzeErr as Error).name === 'AbortError' || ac.signal.aborted) {
           throw analyzeErr;
@@ -608,34 +611,71 @@ export const PortraitStudioPanel: React.FC<{
         back: backRes.url,
       };
 
-      setAnchorBusyLabel('Analyzing all 4 angles with Gemini 2.5 Flash Vision…');
-      const analyzed = await analyzeSoulVisualAnchors({
-        soulId: apiSoulId,
-        soulName: soul.name,
-        appearance: soul.appearance,
-        tagline: soul.tagline,
-        traits: traitLabels,
-        visualSeed: soul.avatarConfig?.visualSeed,
-        anchors: {
-          front: mappedCrops.front.dataUrl,
-          left: mappedCrops.left.dataUrl,
-          right: mappedCrops.right.dataUrl,
-          back: mappedCrops.back.dataUrl,
-        },
-      });
+      setAnchorBusyLabel('Analyzing all 4 angles with Gemini Vision…');
+      let resolvedSpec = (soul.avatarConfig?.visualAnchorSpec || '').trim();
+      let resolvedSeed =
+        soul.avatarConfig?.visualSeed ??
+        deriveDeterministicVisualSeed(apiSoulId || soul.name || 'turnaround');
+      let usedFallbackSpec = false;
+
+      try {
+        const analyzed = await analyzeSoulVisualAnchors({
+          soulId: apiSoulId,
+          soulName: soul.name,
+          appearance: soul.appearance,
+          bio: soul.backstory,
+          tagline: soul.tagline,
+          traits: traitLabels,
+          visualSeed: soul.avatarConfig?.visualSeed,
+          anchors: {
+            front: mappedCrops.front.dataUrl,
+            left: mappedCrops.left.dataUrl,
+            right: mappedCrops.right.dataUrl,
+            back: mappedCrops.back.dataUrl,
+          },
+        });
+        if (analyzed.visualAnchorSpec?.trim()) {
+          resolvedSpec = analyzed.visualAnchorSpec.trim();
+        }
+        if (analyzed.visualSeed) {
+          resolvedSeed = analyzed.visualSeed;
+        }
+        if (analyzed.fallbackUsed) {
+          usedFallbackSpec = true;
+        }
+      } catch (analyzeErr) {
+        console.warn(
+          '[PortraitStudio] Turnaround anchor analysis failed, using appearance/bio fallback:',
+          analyzeErr
+        );
+        usedFallbackSpec = true;
+      }
+
+      if (!resolvedSpec) {
+        usedFallbackSpec = true;
+        resolvedSpec =
+          (soul.appearance || '').trim() ||
+          (soul.backstory || '').trim() ||
+          (soul.tagline || '').trim() ||
+          buildSmartPortraitPrompt(soul);
+      }
 
       onUpdateSoulPatch(soul.id, {
         avatarConfig: {
           ...soul.avatarConfig,
           anchors: nextAnchors,
-          visualAnchorSpec: analyzed.visualAnchorSpec,
-          visualSeed: analyzed.visualSeed,
+          visualAnchorSpec: resolvedSpec,
+          visualSeed: resolvedSeed,
           anchorLocked: true,
         },
       });
 
       setStagedSheet(null);
-      setSuccessMsg('2x2 turnaround anchors uploaded and locked with Gemini Vision.');
+      setSuccessMsg(
+        usedFallbackSpec
+          ? '2x2 turnaround anchors uploaded and locked using appearance notes.'
+          : '2x2 turnaround anchors uploaded and locked with Gemini Vision.'
+      );
     } catch (err) {
       setErrorMsg(
         err instanceof Error
@@ -662,27 +702,63 @@ export const PortraitStudioPanel: React.FC<{
       convertedEntries.filter(([, value]) => Boolean(value))
     ) as SoulVisualAnchors;
 
-    const analyzed = await analyzeSoulVisualAnchors({
-      soulId: apiSoulId,
-      soulName: soul.name,
-      appearance: soul.appearance,
-      bio: soul.backstory,
-      tagline: soul.tagline,
-      traits: traitLabels,
-      visualSeed: soul.avatarConfig?.visualSeed,
-      anchors: Object.keys(payloadAnchors).length > 0 ? payloadAnchors : undefined,
-    });
+    let resolvedSpec = (soul.avatarConfig?.visualAnchorSpec || '').trim();
+    let resolvedSeed =
+      soul.avatarConfig?.visualSeed ??
+      deriveDeterministicVisualSeed(apiSoulId || soul.name || candidateAnchors.front || 'anchors');
+    let usedFallbackSpec = false;
+
+    try {
+      const analyzed = await analyzeSoulVisualAnchors({
+        soulId: apiSoulId,
+        soulName: soul.name,
+        appearance: soul.appearance,
+        bio: soul.backstory,
+        tagline: soul.tagline,
+        traits: traitLabels,
+        visualSeed: soul.avatarConfig?.visualSeed,
+        anchors: Object.keys(payloadAnchors).length > 0 ? payloadAnchors : undefined,
+      });
+      if (analyzed.visualAnchorSpec?.trim()) {
+        resolvedSpec = analyzed.visualAnchorSpec.trim();
+      }
+      if (analyzed.visualSeed) {
+        resolvedSeed = analyzed.visualSeed;
+      }
+      if (analyzed.fallbackUsed) {
+        usedFallbackSpec = true;
+      }
+    } catch (analyzeErr) {
+      console.warn(
+        '[PortraitStudio] 4-anchor analysis failed, using appearance/bio fallback:',
+        analyzeErr
+      );
+      usedFallbackSpec = true;
+    }
+
+    if (!resolvedSpec) {
+      usedFallbackSpec = true;
+      resolvedSpec =
+        (soul.appearance || '').trim() ||
+        (soul.backstory || '').trim() ||
+        (soul.tagline || '').trim() ||
+        buildSmartPortraitPrompt(soul);
+    }
 
     onUpdateSoulPatch(soul.id, {
       avatarConfig: {
         ...soul.avatarConfig,
         anchors: candidateAnchors,
-        visualAnchorSpec: analyzed.visualAnchorSpec,
-        visualSeed: analyzed.visualSeed,
+        visualAnchorSpec: resolvedSpec,
+        visualSeed: resolvedSeed,
         anchorLocked: true,
       },
     });
-    setSuccessMsg('All 4 visual anchors analyzed and locked.');
+    setSuccessMsg(
+      usedFallbackSpec
+        ? 'All 4 visual anchors locked using appearance notes.'
+        : 'All 4 visual anchors analyzed and locked.'
+    );
   };
 
   const handleUploadSingleAnchor = async (

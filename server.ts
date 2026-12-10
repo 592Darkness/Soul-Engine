@@ -1819,9 +1819,9 @@ app.post(['/api/ai/tts', '/api/tts'], aiRateLimit, async (req, res) => {
 
 // 7b. Visual Identity Anchor Extraction (Ordered Vision Fallback Chain) & Anchor-Enforced Image Generation
 const ANCHOR_VISION_MODEL_CHAIN = [
+  'gemini-3.5-flash-lite',
   'gemini-2.5-flash-lite',
   'gemini-3.1-flash-lite-preview',
-  'gemini-2.5-flash',
 ] as const;
 
 interface ResolvedInlineImage {
@@ -2148,6 +2148,32 @@ async function synthesizeVisualAnchorSpec(params: {
   throw new AnchorVisionUpstreamError(upstreamMessage, 502);
 }
 
+function buildLocalVisualAnchorSpecFromText(params: {
+  soulName?: string;
+  appearance?: string;
+  bio?: string;
+  tagline?: string;
+  traits?: string[];
+}): string {
+  const parts = [
+    params.appearance ? params.appearance.trim() : '',
+    !params.appearance && params.bio ? params.bio.trim() : '',
+    params.appearance && params.bio ? params.bio.trim() : '',
+    params.tagline ? `Vibe: ${params.tagline.trim()}` : '',
+    params.traits && params.traits.length > 0
+      ? `Demeanor: ${params.traits.slice(0, 4).join(', ')}`
+      : '',
+  ]
+    .map((s) => s.replace(/\s+/g, ' ').trim())
+    .filter(Boolean);
+
+  if (parts.length === 0 && params.soulName) {
+    return `${params.soulName.trim()} torso-up character portrait with consistent facial features, hair, eyes, and baseline attire.`;
+  }
+
+  return parts.join('. ').replace(/\.\.+/g, '.').slice(0, 1100);
+}
+
 class CloudflareProxyError extends Error {
   status: number;
   constructor(message: string, status: number) {
@@ -2241,7 +2267,6 @@ async function attemptSingleCloudflareImageRequest(params: {
       ? {
           prompt: params.prompt,
           steps: params.steps,
-          ...(typeof params.seed === 'number' ? { seed: params.seed } : {}),
         }
       : {
           prompt: params.prompt,
@@ -2419,6 +2444,15 @@ async function attemptSingleCloudflareImageRequest(params: {
   };
 }
 
+function isCloudflareSeedSchemaError(errorMessage: string): boolean {
+  const lower = errorMessage.toLowerCase();
+  return (
+    (lower.includes('unevaluated properties') && lower.includes('seed')) ||
+    (lower.includes('additional') && lower.includes('seed') && lower.includes('not allowed')) ||
+    (lower.includes("'seed'") && lower.includes('not allowed'))
+  );
+}
+
 async function runCloudflareImageGeneration(params: {
   accountId: string;
   apiToken: string;
@@ -2434,6 +2468,24 @@ async function runCloudflareImageGeneration(params: {
   let lastStatus = 502;
   let lastError = 'Cloudflare Workers AI image generation failed.';
 
+  const attemptWithSeedGuard = async (
+    reqParams: Parameters<typeof attemptSingleCloudflareImageRequest>[0]
+  ) => {
+    const firstAttempt = await attemptSingleCloudflareImageRequest(reqParams);
+    if (
+      !firstAttempt.ok &&
+      !firstAttempt.authFatal &&
+      typeof reqParams.seed === 'number' &&
+      isCloudflareSeedSchemaError(firstAttempt.error)
+    ) {
+      return attemptSingleCloudflareImageRequest({
+        ...reqParams,
+        seed: undefined,
+      });
+    }
+    return firstAttempt;
+  };
+
   for (const candidateModel of params.candidateModels) {
     const canTryImg2Img =
       candidateModel === CF_SDXL_MODEL &&
@@ -2441,7 +2493,7 @@ async function runCloudflareImageGeneration(params: {
       params.initImageBytes.length > 0;
 
     if (canTryImg2Img) {
-      const img2imgAttempt = await attemptSingleCloudflareImageRequest({
+      const img2imgAttempt = await attemptWithSeedGuard({
         accountId: params.accountId,
         apiToken: params.apiToken,
         model: candidateModel,
@@ -2471,7 +2523,7 @@ async function runCloudflareImageGeneration(params: {
 
       // Automatically fall back to clean text + seed generation if SDXL rejected img2img
       if (img2imgAttempt.upstreamStatus !== 429) {
-        const cleanRetry = await attemptSingleCloudflareImageRequest({
+        const cleanRetry = await attemptWithSeedGuard({
           accountId: params.accountId,
           apiToken: params.apiToken,
           model: candidateModel,
@@ -2502,7 +2554,7 @@ async function runCloudflareImageGeneration(params: {
       continue;
     }
 
-    const attempt = await attemptSingleCloudflareImageRequest({
+    const attempt = await attemptWithSeedGuard({
       accountId: params.accountId,
       apiToken: params.apiToken,
       model: candidateModel,
@@ -2539,13 +2591,6 @@ app.post('/api/ai/anchors/analyze', aiRateLimit, async (req, res) => {
       return;
     }
 
-    if (!process.env.GEMINI_API_KEY && !hasInjectedAi) {
-      res.status(500).json({
-        error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
-      });
-      return;
-    }
-
     const body = (req.body || {}) as {
       soulId?: unknown;
       soulName?: unknown;
@@ -2572,6 +2617,14 @@ app.post('/api/ai/anchors/analyze', aiRateLimit, async (req, res) => {
           .map((t) => (typeof t === 'string' ? t : (t as { label?: string })?.label || '').trim())
           .filter(Boolean)
       : [];
+
+    const hasAiAuth = Boolean(process.env.GEMINI_API_KEY) || hasInjectedAi;
+    if (!hasAiAuth && !appearance && !bio) {
+      res.status(500).json({
+        error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
+      });
+      return;
+    }
 
     const rawAnchors =
       body.anchors && typeof body.anchors === 'object' && !Array.isArray(body.anchors)
@@ -2601,25 +2654,60 @@ app.post('/api/ai/anchors/analyze', aiRateLimit, async (req, res) => {
       return;
     }
 
-    const visionResult = await synthesizeVisualAnchorSpec({
-      aiClient: activeAi,
-      images: resolvedImages,
-      soulName,
-      appearance,
-      bio,
-      tagline,
-      traits,
-      cachedModel: cachedWorkingAnchorVisionModel,
-      onModelSuccess: (model) => {
-        cachedWorkingAnchorVisionModel = model;
-      },
-      onModelFailure: (model) => {
-        if (cachedWorkingAnchorVisionModel === model) {
-          cachedWorkingAnchorVisionModel = null;
+    let visualAnchorSpec = '';
+    let modelUsed = 'appearance-fallback';
+    let fallbackUsed = false;
+
+    if (hasAiAuth) {
+      try {
+        const visionResult = await synthesizeVisualAnchorSpec({
+          aiClient: activeAi,
+          images: resolvedImages,
+          soulName,
+          appearance,
+          bio,
+          tagline,
+          traits,
+          cachedModel: cachedWorkingAnchorVisionModel,
+          onModelSuccess: (model) => {
+            cachedWorkingAnchorVisionModel = model;
+          },
+          onModelFailure: (model) => {
+            if (cachedWorkingAnchorVisionModel === model) {
+              cachedWorkingAnchorVisionModel = null;
+            }
+          },
+        });
+        visualAnchorSpec = visionResult.visualAnchorSpec;
+        modelUsed = visionResult.modelUsed;
+      } catch (visionErr) {
+        if (!appearance && !bio) {
+          throw visionErr;
         }
-      },
-    });
-    const visualAnchorSpec = visionResult.visualAnchorSpec;
+        console.warn(
+          '[AnchorsAnalyze] Upstream Vision models failed; synthesizing spec from appearance/bio text:',
+          visionErr instanceof Error ? visionErr.message : visionErr
+        );
+        visualAnchorSpec = buildLocalVisualAnchorSpecFromText({
+          soulName,
+          appearance,
+          bio,
+          tagline,
+          traits,
+        });
+        modelUsed = 'appearance-fallback';
+        fallbackUsed = true;
+      }
+    } else {
+      visualAnchorSpec = buildLocalVisualAnchorSpecFromText({
+        soulName,
+        appearance,
+        bio,
+        tagline,
+        traits,
+      });
+      fallbackUsed = true;
+    }
 
     const visualSeed =
       normalizeVisualSeed(body.visualSeed) ??
@@ -2637,7 +2725,8 @@ app.post('/api/ai/anchors/analyze', aiRateLimit, async (req, res) => {
       externalTurnaroundPrompt,
       visualSeed,
       analyzedAngles: resolvedImages.map((item) => item.label),
-      modelUsed: visionResult.modelUsed,
+      modelUsed,
+      ...(fallbackUsed ? { fallbackUsed: true } : {}),
     });
   } catch (err) {
     if (err instanceof AnchorInputError) {
@@ -2791,31 +2880,45 @@ app.post('/api/ai/image', aiRateLimit, async (req, res) => {
         fetchFn: activeFetch,
       });
 
-      const { visualAnchorSpec } = await synthesizeVisualAnchorSpec({
-        aiClient: activeAi,
-        images: [
-          {
-            label: 'generated_profile',
-            image: {
-              mimeType: profileImg.mimeType,
-              data: profileImg.imageBase64,
+      let visualAnchorSpec = '';
+      try {
+        const visionSpecRes = await synthesizeVisualAnchorSpec({
+          aiClient: activeAi,
+          images: [
+            {
+              label: 'generated_profile',
+              image: {
+                mimeType: profileImg.mimeType,
+                data: profileImg.imageBase64,
+              },
             },
+          ],
+          soulName,
+          appearance,
+          tagline,
+          traits,
+          cachedModel: cachedWorkingAnchorVisionModel,
+          onModelSuccess: (model) => {
+            cachedWorkingAnchorVisionModel = model;
           },
-        ],
-        soulName,
-        appearance,
-        tagline,
-        traits,
-        cachedModel: cachedWorkingAnchorVisionModel,
-        onModelSuccess: (model) => {
-          cachedWorkingAnchorVisionModel = model;
-        },
-        onModelFailure: (model) => {
-          if (cachedWorkingAnchorVisionModel === model) {
-            cachedWorkingAnchorVisionModel = null;
-          }
-        },
-      });
+          onModelFailure: (model) => {
+            if (cachedWorkingAnchorVisionModel === model) {
+              cachedWorkingAnchorVisionModel = null;
+            }
+          },
+        });
+        visualAnchorSpec = visionSpecRes.visualAnchorSpec;
+      } catch (visionErr) {
+        if (!appearance && !rawPrompt) {
+          throw visionErr;
+        }
+        visualAnchorSpec = buildLocalVisualAnchorSpecFromText({
+          soulName,
+          appearance: appearance || rawPrompt,
+          tagline,
+          traits,
+        });
+      }
 
       const anchorEntries = await Promise.all(
         ANCHOR_ANGLES.map(async (angle) => {
@@ -2895,30 +2998,52 @@ app.post('/api/ai/image', aiRateLimit, async (req, res) => {
           });
           return;
         }
-        if (!process.env.GEMINI_API_KEY && !hasInjectedAi) {
+        const hasAiAuthForComplete = Boolean(process.env.GEMINI_API_KEY) || hasInjectedAi;
+        if (!hasAiAuthForComplete && !appearance) {
           res.status(500).json({
             error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
           });
           return;
         }
-        const analyzedSpec = await synthesizeVisualAnchorSpec({
-          aiClient: activeAi,
-          images: [{ label: 'uploaded_portrait', image: refImage }],
-          soulName,
-          appearance,
-          tagline,
-          traits,
-          cachedModel: cachedWorkingAnchorVisionModel,
-          onModelSuccess: (model) => {
-            cachedWorkingAnchorVisionModel = model;
-          },
-          onModelFailure: (model) => {
-            if (cachedWorkingAnchorVisionModel === model) {
-              cachedWorkingAnchorVisionModel = null;
+        if (hasAiAuthForComplete) {
+          try {
+            const analyzedSpec = await synthesizeVisualAnchorSpec({
+              aiClient: activeAi,
+              images: [{ label: 'uploaded_portrait', image: refImage }],
+              soulName,
+              appearance,
+              tagline,
+              traits,
+              cachedModel: cachedWorkingAnchorVisionModel,
+              onModelSuccess: (model) => {
+                cachedWorkingAnchorVisionModel = model;
+              },
+              onModelFailure: (model) => {
+                if (cachedWorkingAnchorVisionModel === model) {
+                  cachedWorkingAnchorVisionModel = null;
+                }
+              },
+            });
+            resolvedSpec = analyzedSpec.visualAnchorSpec;
+          } catch (visionErr) {
+            if (!appearance) {
+              throw visionErr;
             }
-          },
-        });
-        resolvedSpec = analyzedSpec.visualAnchorSpec;
+            resolvedSpec = buildLocalVisualAnchorSpecFromText({
+              soulName,
+              appearance,
+              tagline,
+              traits,
+            });
+          }
+        } else {
+          resolvedSpec = buildLocalVisualAnchorSpecFromText({
+            soulName,
+            appearance,
+            tagline,
+            traits,
+          });
+        }
       }
 
       const rawExistingAnchors =

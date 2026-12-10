@@ -831,6 +831,8 @@ export interface AnalyzeVisualAnchorsResult {
   externalTurnaroundPrompt: string;
   visualSeed: number;
   analyzedAngles: string[];
+  modelUsed?: string;
+  fallbackUsed?: boolean;
 }
 
 export interface GeneratedAnchorViewPayload {

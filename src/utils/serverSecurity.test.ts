@@ -1195,7 +1195,7 @@ test('POST /api/ai/image enforces JWT auth (401), CORS, IDOR, 503 unconfigured c
     );
     assert.equal(cfCalls[0].authHeader, 'Bearer cf-secret-token-should-never-leak');
     assert.equal(cfCalls[0].body.steps, 4);
-    assert.equal(cfCalls[0].body.seed, 424242);
+    assert.equal('seed' in cfCalls[0].body, false);
     assert.ok(
       String(cfCalls[0].body.prompt).includes(lockedAnchorConfig.visualAnchorSpec),
       'Expected locked visualAnchorSpec to be prepended to scene prompt'
@@ -1389,6 +1389,7 @@ test('POST /api/ai/image rejects unlocked/incomplete visual anchors with 400 and
       },
       body: JSON.stringify({
         mode: 'profile_and_anchors',
+        model: '@cf/stabilityai/stable-diffusion-xl-base-1.0',
         soulId: 'soul-anchor-1',
         soulName: 'Maren',
         appearance: 'Chestnut bob, hazel eyes, charcoal knit',
@@ -1415,9 +1416,9 @@ test('POST /api/ai/image rejects unlocked/incomplete visual anchors with 400 and
     assert.equal(typeof flowAJson.visualSeed, 'number');
     assert.ok((flowAJson.visualSeed ?? 0) > 0);
 
-    // Ordered Vision fallback chain starts on gemini-2.5-flash-lite
+    // Ordered Vision fallback chain starts on gemini-3.5-flash-lite
     assert.equal(geminiCalls.length, 1);
-    assert.equal(geminiCalls[0].model, 'gemini-2.5-flash-lite');
+    assert.equal(geminiCalls[0].model, 'gemini-3.5-flash-lite');
 
     // 1 profile generation + 4 torso-up anchor generations = 5 Cloudflare calls, ALL sharing identical deterministic seed
     assert.equal(cfRequests.length, 5);
@@ -1504,7 +1505,7 @@ test('POST /api/ai/image rejects unlocked/incomplete visual anchors with 400 and
     assert.equal(completeJson.visualSeed, flowAJson.visualSeed);
     assert.deepEqual(Object.keys(completeJson.anchors || {}).sort(), ['back', 'left', 'right']);
     assert.equal(cfRequests.length, 3);
-    assert.ok(cfRequests.every((r) => r.body.seed === flowAJson.visualSeed));
+    assert.ok(cfRequests.every((r) => !('seed' in r.body)));
   } finally {
     await close();
   }
@@ -1696,7 +1697,7 @@ test('Turnaround 2x2 quadrant swap helper preserves bijective 4-angle mapping', 
   });
 });
 
-test('POST /api/ai/anchors/analyze falls back through gemini-2.5-flash-lite -> gemini-3.1-flash-lite-preview -> gemini-2.5-flash, caches working model, and returns 502 (never 404) when all fail', async () => {
+test('POST /api/ai/anchors/analyze falls back through gemini-3.5-flash-lite -> gemini-2.5-flash-lite -> gemini-3.1-flash-lite-preview, caches working model, and returns 502 (never 404) when all fail without appearance text', async () => {
   const samplePngBytes = Buffer.from(
     '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489',
     'hex'
@@ -1710,7 +1711,7 @@ test('POST /api/ai/anchors/analyze falls back through gemini-2.5-flash-lite -> g
     models: {
       generateContent: async (req: { model: string }) => {
         triedModels.push(req.model);
-        if (failAllModels || req.model === 'gemini-2.5-flash-lite') {
+        if (failAllModels || req.model === 'gemini-3.5-flash-lite') {
           const err = new Error(`models/${req.model} is not found for API version v1beta`);
           (err as Error & { status?: number }).status = 404;
           throw err;
@@ -1731,7 +1732,7 @@ test('POST /api/ai/anchors/analyze falls back through gemini-2.5-flash-lite -> g
 
   const { baseUrl, close } = await startEphemeralServer(app);
   try {
-    // 1. First request tries gemini-2.5-flash-lite (404), falls back to gemini-3.1-flash-lite-preview (200)
+    // 1. First request tries gemini-3.5-flash-lite (404), falls back to gemini-2.5-flash-lite (200)
     const firstRes = await fetch(`${baseUrl}/api/ai/anchors/analyze`, {
       method: 'POST',
       headers: {
@@ -1748,14 +1749,14 @@ test('POST /api/ai/anchors/analyze falls back through gemini-2.5-flash-lite -> g
       visualAnchorSpec?: string;
       modelUsed?: string;
     };
-    assert.equal(firstJson.modelUsed, 'gemini-3.1-flash-lite-preview');
+    assert.equal(firstJson.modelUsed, 'gemini-2.5-flash-lite');
     assert.ok(firstJson.visualAnchorSpec?.includes('slate grey eyes'));
     assert.deepEqual(triedModels, [
+      'gemini-3.5-flash-lite',
       'gemini-2.5-flash-lite',
-      'gemini-3.1-flash-lite-preview',
     ]);
 
-    // 2. Second request uses cached working model (gemini-3.1-flash-lite-preview) directly
+    // 2. Second request uses cached working model (gemini-2.5-flash-lite) directly
     triedModels.length = 0;
     const cachedRes = await fetch(`${baseUrl}/api/ai/anchors/analyze`, {
       method: 'POST',
@@ -1769,9 +1770,9 @@ test('POST /api/ai/anchors/analyze falls back through gemini-2.5-flash-lite -> g
       }),
     });
     assert.equal(cachedRes.status, 200);
-    assert.deepEqual(triedModels, ['gemini-3.1-flash-lite-preview']);
+    assert.deepEqual(triedModels, ['gemini-2.5-flash-lite']);
 
-    // 3. When all models in chain fail with 404, server returns 502 Bad Gateway (never 404) with clear upstream message
+    // 3. When all models in chain fail with 404 (and no appearance/bio fallback text provided), server returns 502 Bad Gateway
     triedModels.length = 0;
     failAllModels = true;
     const allFailRes = await fetch(`${baseUrl}/api/ai/anchors/analyze`, {
@@ -1789,10 +1790,11 @@ test('POST /api/ai/anchors/analyze falls back through gemini-2.5-flash-lite -> g
     const failJson = (await allFailRes.json()) as { error?: string };
     assert.ok(failJson.error?.includes('is not found'));
     assert.deepEqual(triedModels, [
-      'gemini-3.1-flash-lite-preview',
       'gemini-2.5-flash-lite',
-      'gemini-2.5-flash',
+      'gemini-3.5-flash-lite',
+      'gemini-3.1-flash-lite-preview',
     ]);
+    assert.equal(triedModels.includes('gemini-2.5-flash'), false);
   } finally {
     await close();
   }
@@ -1915,6 +1917,7 @@ test('POST /api/ai/image trims CF env vars, parses JSON result.image and binary 
       'https://api.cloudflare.com/client/v4/accounts/cf-trimmed-acct-9999/ai/run/@cf/black-forest-labs/flux-1-schnell'
     );
     assert.equal(cfCalls[0].authHeader, 'Bearer cf-trimmed-token-secret');
+    assert.equal('seed' in cfCalls[0].body, false);
 
     // 2. Binary image/jpeg response from SDXL
     cfCalls.length = 0;
@@ -2083,7 +2086,7 @@ test('POST /api/ai/anchors/analyze succeeds in text-only mode (0 images + appear
     assert.ok(textOnlyJson.visualAnchorSpec?.includes('Sharp jawline'));
     assert.ok(textOnlyJson.externalTurnaroundPrompt?.includes('Lyra'));
     assert.ok(textOnlyJson.externalTurnaroundPrompt?.includes('Bottom-Right Panel'));
-    assert.equal(textOnlyJson.modelUsed, 'gemini-2.5-flash-lite');
+    assert.equal(textOnlyJson.modelUsed, 'gemini-3.5-flash-lite');
 
     // Verify Gemini request parts contained ONLY text prompt and ZERO inlineData image parts
     const lastParts = capturedParts[capturedParts.length - 1];
@@ -2218,7 +2221,7 @@ test('POST /api/ai/anchors/analyze accepts data:image/jpeg;base64 payloads direc
     };
     assert.equal(outboundFetchCount, 0, 'Must never call fetch for data:image/jpeg;base64 payloads');
     assert.deepEqual(okJson.analyzedAngles, ['portrait']);
-    assert.equal(okJson.modelUsed, 'gemini-2.5-flash-lite');
+    assert.equal(okJson.modelUsed, 'gemini-3.5-flash-lite');
     assert.ok(okJson.visualAnchorSpec?.includes('hazel eyes'));
     assert.ok(okJson.externalTurnaroundPrompt?.includes('Aria'));
 
@@ -2232,7 +2235,7 @@ test('POST /api/ai/anchors/analyze accepts data:image/jpeg;base64 payloads direc
       data: sampleJpegBase64,
     });
 
-    // 2. When all models in chain fail, 502 response surfaces the exact underlying err.message
+    // 2. When all models in chain fail (without appearance/bio fallback), 502 response surfaces the exact underlying err.message
     shouldFailUpstream = true;
     capturedRequests.length = 0;
     const failRes = await fetch(`${baseUrl}/api/ai/anchors/analyze`, {
@@ -2258,8 +2261,181 @@ test('POST /api/ai/anchors/analyze accepts data:image/jpeg;base64 payloads direc
     );
     assert.deepEqual(
       capturedRequests.map((r) => r.model),
-      ['gemini-2.5-flash-lite', 'gemini-3.1-flash-lite-preview', 'gemini-2.5-flash']
+      ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite', 'gemini-3.1-flash-lite-preview']
     );
+    assert.equal(capturedRequests.some((r) => r.model === 'gemini-2.5-flash'), false);
+  } finally {
+    await close();
+  }
+});
+
+test("POST /api/ai/image omits seed from @cf/black-forest-labs/flux-1-schnell, passes seed to SDXL, and retries without seed on unevaluated properties 'seed' errors", async () => {
+  const samplePngBytes = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489',
+    'hex'
+  );
+  const frontDataUrl = `data:image/png;base64,${samplePngBytes.toString('base64')}`;
+
+  const lockedAnchorConfig = {
+    anchors: {
+      front: frontDataUrl,
+      left: frontDataUrl,
+      right: frontDataUrl,
+      back: frontDataUrl,
+    },
+    visualAnchorSpec: 'Oval face, amber eyes, messy chestnut hair, charcoal knit',
+    visualSeed: 445566,
+    anchorLocked: true,
+  };
+
+  const cfCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+  let rejectSdxlSeedOnce = false;
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+    cfCalls.push({ url, body });
+
+    if (rejectSdxlSeedOnce && typeof body.seed === 'number') {
+      rejectSdxlSeedOnce = false;
+      return new Response(
+        JSON.stringify({
+          success: false,
+          errors: [{ message: "Additional or unevaluated properties 'seed' at '/' not allowed" }],
+        }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    return new Response(samplePngBytes, {
+      status: 200,
+      headers: { 'Content-Type': 'image/png' },
+    });
+  };
+
+  const app = createSoulEngineApp({
+    verifyJwt: async (jwt: string) =>
+      jwt === 'flux-seed-jwt' ? { userId: 'cf-seed-user', email: 'seed@example.com' } : null,
+    verifySoulOwnership: async () => true,
+    fetchFn: mockFetch,
+    cloudflareConfig: {
+      accountId: 'cf-seed-acct-9999',
+      apiToken: 'cf-seed-token-secret',
+    },
+  });
+
+  const { baseUrl, close } = await startEphemeralServer(app);
+  try {
+    // 1. Flux.1 Schnell never receives seed (only { prompt, steps }) even when visualSeed is locked
+    const fluxRes = await fetch(`${baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer flux-seed-jwt',
+      },
+      body: JSON.stringify({
+        mode: 'scene',
+        model: '@cf/black-forest-labs/flux-1-schnell',
+        prompt: 'Rainy cafe window seat',
+        steps: 4,
+        anchorConfig: lockedAnchorConfig,
+      }),
+    });
+    assert.equal(fluxRes.status, 200);
+    assert.equal(cfCalls.length, 1);
+    assert.ok(cfCalls[0].url.endsWith('/ai/run/@cf/black-forest-labs/flux-1-schnell'));
+    assert.deepEqual(Object.keys(cfCalls[0].body).sort(), ['prompt', 'steps']);
+    assert.equal('seed' in cfCalls[0].body, false);
+    assert.equal(cfCalls[0].body.steps, 4);
+
+    // 2. SDXL receives seed by default, and retries without seed if Cloudflare returns unevaluated properties 'seed'
+    cfCalls.length = 0;
+    rejectSdxlSeedOnce = true;
+    const sdxlRes = await fetch(`${baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer flux-seed-jwt',
+      },
+      body: JSON.stringify({
+        mode: 'scene',
+        model: '@cf/stabilityai/stable-diffusion-xl-base-1.0',
+        prompt: 'Warm lantern library corner',
+        anchorConfig: lockedAnchorConfig,
+      }),
+    });
+    assert.equal(sdxlRes.status, 200);
+    assert.equal(cfCalls.length, 2);
+    assert.equal(cfCalls[0].body.seed, 445566);
+    assert.equal('seed' in cfCalls[1].body, false);
+    assert.ok(cfCalls[1].url.endsWith('/ai/run/@cf/stabilityai/stable-diffusion-xl-base-1.0'));
+  } finally {
+    await close();
+  }
+});
+
+test('POST /api/ai/anchors/analyze uses gemini-3.5-flash-lite chain and falls back gracefully with 200 OK using appearance/bio text when Vision calls fail', async () => {
+  const sampleJpegBytes = Buffer.from([
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+    0x00, 0x01, 0x00, 0x00, 0xff, 0xd9,
+  ]);
+  const sampleJpegDataUrl = `data:image/jpeg;base64,${sampleJpegBytes.toString('base64')}`;
+  const triedModels: string[] = [];
+
+  const failingAiClient = {
+    models: {
+      generateContent: async (req: { model: string }) => {
+        triedModels.push(req.model);
+        throw new Error(`503 Service Unavailable for ${req.model}`);
+      },
+    },
+  };
+
+  const app = createSoulEngineApp({
+    verifyJwt: async (jwt: string) =>
+      jwt === 'fallback-jwt' ? { userId: 'fallback-user', email: 'fb@example.com' } : null,
+    verifySoulOwnership: async () => true,
+    aiClient: failingAiClient as unknown as NonNullable<Parameters<typeof createSoulEngineApp>[0]>['aiClient'],
+  });
+
+  const { baseUrl, close } = await startEphemeralServer(app);
+  try {
+    const res = await fetch(`${baseUrl}/api/ai/anchors/analyze`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer fallback-jwt',
+      },
+      body: JSON.stringify({
+        soulName: 'Vesper',
+        appearance: 'Silver shoulder-length bob, amber eyes, charcoal trench coat',
+        bio: 'Quiet archivist based in Oslo',
+        traits: ['Observant', 'Wry'],
+        portrait: sampleJpegDataUrl,
+      }),
+    });
+
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as {
+      visualAnchorSpec?: string;
+      externalTurnaroundPrompt?: string;
+      modelUsed?: string;
+      fallbackUsed?: boolean;
+      analyzedAngles?: string[];
+    };
+    assert.deepEqual(triedModels, [
+      'gemini-3.5-flash-lite',
+      'gemini-2.5-flash-lite',
+      'gemini-3.1-flash-lite-preview',
+    ]);
+    assert.equal(triedModels.includes('gemini-2.5-flash'), false);
+    assert.equal(json.modelUsed, 'appearance-fallback');
+    assert.equal(json.fallbackUsed, true);
+    assert.deepEqual(json.analyzedAngles, ['portrait']);
+    assert.ok(json.visualAnchorSpec?.includes('Silver shoulder-length bob'));
+    assert.ok(json.visualAnchorSpec?.includes('Quiet archivist based in Oslo'));
+    assert.ok(json.externalTurnaroundPrompt?.includes('Vesper'));
+    assert.ok(json.externalTurnaroundPrompt?.includes('2x2 grid'));
   } finally {
     await close();
   }
