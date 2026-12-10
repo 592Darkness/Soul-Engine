@@ -5,7 +5,7 @@ import type {
   TextLengthPreference,
   TextPunctuationStyle,
   TextSlangLevel,
-} from '../types/soul';
+} from '../types/soul.ts';
 
 export function describeCadenceRules(cadence?: SoulCadenceProfile): string {
   if (!cadence) return '';

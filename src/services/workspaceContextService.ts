@@ -2,8 +2,8 @@ import {
   fetchWithGoogleAuth,
   getValidGoogleAccessToken,
   addDiagnosticLog,
-} from '../utils/googleOAuthManager';
-import { getSafeLocalStorage, readSafeStorageItem, writeSafeStorageItem } from '../utils/safeStorage';
+} from '../utils/googleOAuthManager.ts';
+import { getSafeLocalStorage, readSafeStorageItem, writeSafeStorageItem } from '../utils/safeStorage.ts';
 
 // ============================================================================
 // Types for Live Google Workspace Context & Actions

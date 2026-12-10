@@ -18,17 +18,17 @@ import {
   type SoulServicePermissions,
   type UserPersona,
   type VoiceNoteAttachment,
-} from '../types/soul';
-import { normalizeMindMap } from './mindMapEngine';
-import { getActiveMessageText } from './memoryEngine';
-import { mergeSoulBundleIntoState, type HydratedSoulBundle } from './soulCache';
+} from '../types/soul.ts';
+import { normalizeMindMap } from './mindMapEngine.ts';
+import { getActiveMessageText } from './memoryEngine.ts';
+import { mergeSoulBundleIntoState, type HydratedSoulBundle } from './soulCache.ts';
 import {
   mergeChatMessagePreservingAudio,
   mergeMessageListPreservingAudio,
   mergeVoiceNotePreservingAudio,
-} from './messageMerge';
-import { normalizeVoiceNoteFrequency } from './voiceNoteTriggers';
-import { normalizeTtsModel } from '../constants/modelRegistry';
+} from './messageMerge.ts';
+import { normalizeVoiceNoteFrequency } from './voiceNoteTriggers.ts';
+import { normalizeTtsModel } from '../constants/modelRegistry.ts';
 
 export {
   mergeChatMessagePreservingAudio,

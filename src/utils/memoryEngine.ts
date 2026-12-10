@@ -12,8 +12,8 @@ import type {
   Soul,
   SoulServicePermissions,
   UserPersona,
-} from '../types/soul';
-import type { WorkspaceContextSnapshot } from '../services/workspaceContextService';
+} from '../types/soul.ts';
+import type { WorkspaceContextSnapshot } from '../services/workspaceContextService.ts';
 import {
   LOREBOOK_STOPWORDS,
   MAX_MIND_MAP_ANCHORS_PER_LAYER,
@@ -26,17 +26,17 @@ import {
   isSemanticListMatch,
   mergeCumulativeMindMapWithOverflow,
   normalizeMindMap,
-} from './mindMapEngine';
-import { describeCadenceRules } from './cadenceRules';
-import { resolveSoulPermissions } from './liveContextCompiler';
+} from './mindMapEngine.ts';
+import { describeCadenceRules } from './cadenceRules.ts';
+import { resolveSoulPermissions } from './liveContextCompiler.ts';
 import {
   buildVoiceNotePromptDirective,
   normalizeVoiceNoteFrequency,
-} from './voiceNoteTriggers';
+} from './voiceNoteTriggers.ts';
 import {
   UNTRUSTED_DATA_SYSTEM_RULE,
   wrapUntrustedExternalData,
-} from './promptSanitizer';
+} from './promptSanitizer.ts';
 
 export {
   LOREBOOK_STOPWORDS,

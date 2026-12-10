@@ -1,4 +1,4 @@
-import type { AnchorAngle, AvatarConfig, SoulVisualAnchors } from '../types/soul';
+import type { AnchorAngle, AvatarConfig, SoulVisualAnchors } from '../types/soul.ts';
 
 export const ANCHOR_ANGLES: readonly AnchorAngle[] = ['front', 'left', 'right', 'back'];
 

@@ -5,7 +5,7 @@ import {
   readSafeStorageItem,
   removeSafeStorageItem,
   writeSafeStorageItem,
-} from '../utils/safeStorage';
+} from '../utils/safeStorage.ts';
 
 export interface SupabaseAuthConfig {
   supabaseUrl: string;

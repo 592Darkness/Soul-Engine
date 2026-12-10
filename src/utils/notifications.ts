@@ -1,6 +1,6 @@
-import type { Soul } from '../types/soul';
-import { getSupabaseClient } from '../services/supabaseClient';
-import { isWithinQuietHours } from './memoryEngine';
+import type { Soul } from '../types/soul.ts';
+import { getSupabaseClient } from '../services/supabaseClient.ts';
+import { isWithinQuietHours } from './memoryEngine.ts';
 
 export interface SoulNotificationPayload {
   title: string;

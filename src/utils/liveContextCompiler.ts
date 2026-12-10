@@ -1,7 +1,7 @@
 import {
   sanitizeEmailRecipient,
   type WorkspaceContextSnapshot,
-} from '../services/workspaceContextService';
+} from '../services/workspaceContextService.ts';
 import {
   DEFAULT_SOUL_PERMISSIONS,
   type PersonalContextHubState,
@@ -11,8 +11,8 @@ import {
   type ServicePermissionLevel,
   type Soul,
   type SoulServicePermissions,
-} from '../types/soul';
-import { wrapUntrustedExternalData } from './promptSanitizer';
+} from '../types/soul.ts';
+import { wrapUntrustedExternalData } from './promptSanitizer.ts';
 
 export type ContextSourceKey = keyof SoulServicePermissions;
 

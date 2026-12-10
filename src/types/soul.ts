@@ -1,4 +1,4 @@
-import type { GeminiVoiceId } from '../constants/geminiVoices';
+import type { GeminiVoiceId } from '../constants/geminiVoices.ts';
 
 export type VoiceName = GeminiVoiceId;
 

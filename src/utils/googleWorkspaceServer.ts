@@ -1,9 +1,9 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { sanitizeOutgoingHeaders } from './ssrfGuard';
+import { sanitizeOutgoingHeaders } from './ssrfGuard.ts';
 import {
   sanitizeErrorMessage,
   validateGoogleWorkspaceProxyUrl,
-} from './serverSecurity';
+} from './serverSecurity.ts';
 
 export const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 export const TOKEN_REFRESH_BUFFER_MS = 60_000;

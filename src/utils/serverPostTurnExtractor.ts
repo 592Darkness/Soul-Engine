@@ -1,7 +1,7 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { DEFAULT_TEXT_MODEL } from '../constants/modelRegistry';
-import type { CalendarEvent, ChatMessage, MemoryCategory, MemoryItem, MemoryTier, MindMapState, Soul } from '../types/soul';
+import { DEFAULT_TEXT_MODEL } from '../constants/modelRegistry.ts';
+import type { CalendarEvent, ChatMessage, MemoryCategory, MemoryItem, MemoryTier, MindMapState, Soul } from '../types/soul.ts';
 import {
   filterActiveCalendarEvents,
   filterDurableExtractedMemories,
@@ -9,12 +9,12 @@ import {
   isCalendarEventExpired,
   mergeMemoryOnWrite,
   resolveLocalTimeZone,
-} from './memoryEngine';
+} from './memoryEngine.ts';
 import {
   condenseMindMapAnchor,
   mergeCumulativeMindMapWithOverflow,
-} from './mindMapEngine';
-import { withAutoRetry } from './retryEngine';
+} from './mindMapEngine.ts';
+import { withAutoRetry } from './retryEngine.ts';
 import {
   deserializeCalendarEventRow,
   deserializeMemoryRow,
@@ -25,8 +25,8 @@ import {
   serializeJournalRow,
   serializeMemoryRow,
   serializeMindMapRow,
-} from './supabaseSyncUtils';
-import { isRateLimitOrQuotaError } from './ttsModelFallback';
+} from './supabaseSyncUtils.ts';
+import { isRateLimitOrQuotaError } from './ttsModelFallback.ts';
 
 export interface PostTurnExtractionPayload {
   soulId?: string;

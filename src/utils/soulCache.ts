@@ -7,9 +7,9 @@ import type {
   MemoryItem,
   Soul,
   SoulEngineState,
-} from '../types/soul';
-import { getSafeLocalStorage } from './safeStorage';
-import { mergeMessageListPreservingAudio } from './messageMerge';
+} from '../types/soul.ts';
+import { getSafeLocalStorage } from './safeStorage.ts';
+import { mergeMessageListPreservingAudio } from './messageMerge.ts';
 
 export const SOUL_SWR_CACHE_PREFIX = 'soul_engine_swr_v1_';
 export const SOUL_SWR_INDEX_PREFIX = 'soul_engine_swr_idx_v1_';

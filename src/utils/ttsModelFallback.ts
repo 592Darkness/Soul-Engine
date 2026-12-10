@@ -1,5 +1,5 @@
-import { normalizeCoreVoice } from '../constants/geminiVoices';
-import { normalizeTtsModel } from '../constants/modelRegistry';
+import { normalizeCoreVoice } from '../constants/geminiVoices.ts';
+import { normalizeTtsModel } from '../constants/modelRegistry.ts';
 
 export const VOICE_NOTE_PRIMARY_TTS_MODEL = 'gemini-2.5-flash-preview-tts';
 export const VOICE_NOTE_FALLBACK_TTS_MODEL = 'gemini-2.5-pro-preview-tts';

@@ -1,4 +1,4 @@
-import type { ChatMessage, VoiceNoteAttachment } from '../types/soul';
+import type { ChatMessage, VoiceNoteAttachment } from '../types/soul.ts';
 
 function pickNonEmptyString(value: unknown): string {
   return typeof value === 'string' && value.trim() ? value.trim() : '';

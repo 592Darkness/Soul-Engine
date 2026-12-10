@@ -3,7 +3,7 @@ import type {
   MindMapEvolutionEntry,
   MindMapLayerKey,
   MindMapState,
-} from '../types/soul';
+} from '../types/soul.ts';
 
 export const MAX_MIND_MAP_ANCHORS_PER_LAYER = 5;
 export const MAX_MIND_MAP_WORDS_PER_ANCHOR = 22;

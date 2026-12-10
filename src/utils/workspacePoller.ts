@@ -6,8 +6,8 @@ import {
   getSupabaseAdminClient,
   readServerWorkspaceEnv,
   type WorkspaceServerDeps,
-} from './googleWorkspaceServer';
-import type { CloudUserSettingsPayload } from './supabaseSyncUtils';
+} from './googleWorkspaceServer.ts';
+import type { CloudUserSettingsPayload } from './supabaseSyncUtils.ts';
 
 export const WORKSPACE_POLL_INTERVAL_MS = 10 * 60_000;
 const SNAPSHOT_MAX_AGE_MS = 15 * 60_000;

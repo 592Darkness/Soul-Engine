@@ -1,4 +1,4 @@
-import type { SoulEngineState } from '../types/soul';
+import type { SoulEngineState } from '../types/soul.ts';
 
 export const INITIAL_SOUL_ENGINE_STATE: SoulEngineState = {
   souls: [],

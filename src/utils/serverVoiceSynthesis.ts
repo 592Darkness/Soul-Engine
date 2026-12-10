@@ -1,8 +1,8 @@
 import type { GoogleGenAI } from '@google/genai';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { normalizeCoreVoice } from '../constants/geminiVoices';
-import { normalizeTtsModel } from '../constants/modelRegistry';
-import { buildTtsPromptParts, executeLockedVoiceTtsWithFallback } from './ttsModelFallback';
+import { normalizeCoreVoice } from '../constants/geminiVoices.ts';
+import { normalizeTtsModel } from '../constants/modelRegistry.ts';
+import { buildTtsPromptParts, executeLockedVoiceTtsWithFallback } from './ttsModelFallback.ts';
 
 export const SOUL_ASSETS_BUCKET = 'soul-assets';
 

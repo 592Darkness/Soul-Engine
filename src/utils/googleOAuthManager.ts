@@ -1,5 +1,5 @@
-import { getSupabaseClient, loadAuthConfig } from '../services/supabaseClient';
-import { getSafeSessionStorage, removeSafeStorageItem } from './safeStorage';
+import { getSupabaseClient, loadAuthConfig } from '../services/supabaseClient.ts';
+import { getSafeSessionStorage, removeSafeStorageItem } from './safeStorage.ts';
 
 export type GoogleWorkspaceServiceId = 'gmail' | 'calendar' | 'tasks' | 'drive' | 'contacts';
 

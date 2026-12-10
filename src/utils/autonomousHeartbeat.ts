@@ -5,7 +5,7 @@ import type * as webPush from 'web-push';
 import {
   DEFAULT_TEXT_MODEL,
   TEXT_GENERATION_MODELS,
-} from '../constants/modelRegistry';
+} from '../constants/modelRegistry.ts';
 import type {
   AppSettings,
   CalendarEvent,
@@ -17,14 +17,14 @@ import type {
   UserPersona,
   VoiceNoteAttachment,
   VoiceNoteFrequency,
-} from '../types/soul';
-import { INITIAL_SOUL_ENGINE_STATE } from '../data/emptyState';
+} from '../types/soul.ts';
+import { INITIAL_SOUL_ENGINE_STATE } from '../data/emptyState.ts';
 import {
   createWorkspaceServerDeps,
   getOrRefreshWorkspaceTokenForUser,
   getSupabaseAdminClient,
   readServerWorkspaceEnv,
-} from './googleWorkspaceServer';
+} from './googleWorkspaceServer.ts';
 import {
   MAX_ACTIVE_NON_PINNED_MEMORIES,
   buildSoulSystemInstruction,
@@ -38,17 +38,17 @@ import {
   matchJournalEntries,
   retrieveRelevantMemories,
   selectExpiredTransientMemoriesForDiaryRollUp,
-} from './memoryEngine';
-import { mergeCumulativeMindMapWithOverflow } from './mindMapEngine';
-import { buildSoulNotificationPayload } from './notifications';
+} from './memoryEngine.ts';
+import { mergeCumulativeMindMapWithOverflow } from './mindMapEngine.ts';
+import { buildSoulNotificationPayload } from './notifications.ts';
 import {
   parseLooseJsonObject,
   sweepUnextractedRecentTurns,
-} from './serverPostTurnExtractor';
+} from './serverPostTurnExtractor.ts';
 import {
   synthesizeLockedVoiceWav,
   uploadVoiceNoteWavToSupabaseStorage,
-} from './serverVoiceSynthesis';
+} from './serverVoiceSynthesis.ts';
 import {
   deserializeCalendarEventRow,
   deserializeDiaryRow,
@@ -60,17 +60,17 @@ import {
   serializeJournalRow,
   serializeMindMapRow,
   type CloudUserSettingsPayload,
-} from './supabaseSyncUtils';
+} from './supabaseSyncUtils.ts';
 import {
   extractVoiceNoteDirective,
   normalizeVoiceNoteFrequency,
   stripLeadingTimestampBracket,
-} from './voiceNoteTriggers';
-import { getCachedWorkspaceSnapshotForUser } from './workspacePoller';
+} from './voiceNoteTriggers.ts';
+import { getCachedWorkspaceSnapshotForUser } from './workspacePoller.ts';
 import {
   UNTRUSTED_DATA_SYSTEM_RULE,
   wrapUntrustedExternalData,
-} from './promptSanitizer';
+} from './promptSanitizer.ts';
 
 const HEARTBEAT_INTERVAL_MS = 60_000;
 const NIGHTLY_CHECK_INTERVAL_MS = 5 * 60_000;

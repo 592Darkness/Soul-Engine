@@ -21,12 +21,12 @@ import {
   isAbortError,
   unwrapApiErrorMessage,
   withAutoRetry,
-} from './src/utils/retryEngine';
+} from './src/utils/retryEngine.ts';
 import {
   fetchWithSsrfProtection,
   sanitizeOutgoingHeaders,
   validateExternalHttpUrl,
-} from './src/utils/ssrfGuard';
+} from './src/utils/ssrfGuard.ts';
 import {
   ALL_VOICE_IDS,
   CORE_LIVE_VOICES,
@@ -34,12 +34,12 @@ import {
   getVoiceMeta,
   isValidVoiceId,
   normalizeCoreVoice,
-} from './src/constants/geminiVoices';
+} from './src/constants/geminiVoices.ts';
 import {
   DEFAULT_TEXT_MODEL,
   TEXT_GENERATION_MODELS,
   normalizeTtsModel,
-} from './src/constants/modelRegistry';
+} from './src/constants/modelRegistry.ts';
 import {
   createWorkspaceServerDeps,
   exchangeWorkspaceCodeForUser,
@@ -50,15 +50,15 @@ import {
   revokeWorkspaceTokensForUser,
   stripWorkspaceSecretsFromClientResponse,
   verifySupabaseUserJwt,
-} from './src/utils/googleWorkspaceServer';
-import { startAutonomousHeartbeatLoop } from './src/utils/autonomousHeartbeat';
+} from './src/utils/googleWorkspaceServer.ts';
+import { startAutonomousHeartbeatLoop } from './src/utils/autonomousHeartbeat.ts';
 import {
   buildTtsPromptParts,
   executeLockedVoiceTtsWithFallback,
   isFatalAuthError,
   isModelNotFoundOrUnsupportedError,
   isRateLimitOrQuotaError,
-} from './src/utils/ttsModelFallback';
+} from './src/utils/ttsModelFallback.ts';
 import {
   ALLOWED_IMAGE_MIME_TYPES,
   createCorsMiddleware,
@@ -76,22 +76,22 @@ import {
   validateChatRequestPayload,
   validateImageAttachmentMimeAndSize,
   verifyOAuthStateToken,
-} from './src/utils/serverSecurity';
+} from './src/utils/serverSecurity.ts';
 import {
   createLeadingTimestampStreamSanitizer,
   stripLeadingTimestampBracket,
-} from './src/utils/voiceNoteTriggers';
+} from './src/utils/voiceNoteTriggers.ts';
 import {
   filterDurableExtractedMemories,
   graduateMemoriesToLorebook as graduateMemoriesToLorebookEngine,
   type GraduationResult,
-} from './src/utils/memoryEngine';
+} from './src/utils/memoryEngine.ts';
 import {
   MAX_MIND_MAP_ANCHORS_PER_LAYER,
   MAX_MIND_MAP_WORDS_PER_ANCHOR,
   condenseMindMapAnchor,
-} from './src/utils/mindMapEngine';
-import { normalizePostTurnExtractionResult } from './src/utils/serverPostTurnExtractor';
+} from './src/utils/mindMapEngine.ts';
+import { normalizePostTurnExtractionResult } from './src/utils/serverPostTurnExtractor.ts';
 import {
   ANCHOR_ANGLES,
   ANCHOR_LOCK_REQUIRED_ERROR,
@@ -102,7 +102,7 @@ import {
   extractVisualAnchorFields,
   isVisualAnchorComplete,
   normalizeVisualSeed,
-} from './src/utils/visualAnchor';
+} from './src/utils/visualAnchor.ts';
 import type {
   AnchorAngle,
   AvatarConfig,
@@ -110,7 +110,7 @@ import type {
   MemoryItem,
   Soul,
   SoulVisualAnchors,
-} from './src/types/soul';
+} from './src/types/soul.ts';
 
 dotenv.config();
 

@@ -1,4 +1,4 @@
-import type { VoiceNoteFrequency } from '../types/soul';
+import type { VoiceNoteFrequency } from '../types/soul.ts';
 
 export const VALID_VOICE_NOTE_FREQUENCIES: readonly VoiceNoteFrequency[] = [
   'off',
