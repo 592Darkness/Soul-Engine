@@ -769,6 +769,14 @@ export function deserializeMessageRow(row: Partial<SupabaseMessageRow>): ChatMes
       colAudioUrl ||
       undefined;
     const { voice_note: _ignoredSnake, ...cleanRaw } = raw;
+    const cleanCallTranscript =
+      typeof cleanRaw.callTranscript === 'string' && cleanRaw.callTranscript.trim()
+        ? cleanRaw.callTranscript.trim()
+        : undefined;
+    const cleanCallDurationSec =
+      typeof cleanRaw.callDurationSec === 'number' && Number.isFinite(cleanRaw.callDurationSec)
+        ? Math.max(0, Math.round(cleanRaw.callDurationSec))
+        : undefined;
     return {
       ...cleanRaw,
       id,
@@ -779,6 +787,8 @@ export function deserializeMessageRow(row: Partial<SupabaseMessageRow>): ChatMes
       createdAt: createdMs,
       ...(resolvedAudioUrl && !cleanRaw.audioUrl && !voiceNote ? { audioUrl: resolvedAudioUrl } : {}),
       ...(voiceNote ? { voiceNote } : {}),
+      ...(cleanCallTranscript ? { callTranscript: cleanCallTranscript } : {}),
+      ...(cleanCallDurationSec !== undefined ? { callDurationSec: cleanCallDurationSec } : {}),
     };
   }
 

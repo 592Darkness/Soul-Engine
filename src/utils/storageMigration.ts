@@ -206,6 +206,12 @@ function migrateMessage(raw: unknown): ChatMessage | null {
     ...(Array.isArray(m.actionProposals)
       ? { actionProposals: m.actionProposals as ProposedActionState[] }
       : {}),
+    ...(typeof m.callTranscript === 'string' && m.callTranscript.trim()
+      ? { callTranscript: m.callTranscript.trim() }
+      : {}),
+    ...(typeof m.callDurationSec === 'number' && Number.isFinite(m.callDurationSec)
+      ? { callDurationSec: Math.max(0, Math.round(m.callDurationSec)) }
+      : {}),
   };
 }
 

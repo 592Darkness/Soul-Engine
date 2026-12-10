@@ -23,6 +23,7 @@ import { UserProfileMenu } from './components/UserProfileMenu';
 import {
   consolidateSoulMemories,
   embedTexts,
+  extractPostTurnTracking,
   generateDailyDiary,
 } from './services/geminiClient';
 import {
@@ -46,6 +47,10 @@ import {
 } from './utils/notifications';
 import { voiceNoteAudio } from './utils/voiceNoteAudio';
 import { subscribeOAuthState } from './utils/googleOAuthManager';
+import {
+  processLiveCallCompletion,
+  type LiveCallSessionSummary,
+} from './utils/liveCallTranscript';
 import type { ChatMessage, Soul } from './types/soul';
 import { ControlCenterSidebar } from './components/ControlCenterSidebar';
 import { ChatView } from './components/ChatView';
@@ -358,6 +363,43 @@ export default function App() {
     setMobileInspectorOpen(false);
     setCallOpen(true);
   }, []);
+
+  const handleLiveCallComplete = useCallback(
+    (summary: LiveCallSessionSummary) => {
+      const callSoul = state.souls.find((s) => s.id === summary.soulId);
+      if (!callSoul) return;
+      void processLiveCallCompletion({
+        summary,
+        soul: callSoul,
+        userName: activePersona.name,
+        timeZone: state.settings.timeZone,
+        embeddingModel: state.settings.embeddingModel,
+        existingMemories: state.memories,
+        calendarEvents: state.calendarEvents,
+        appendMessage,
+        extractTracking: extractPostTurnTracking,
+        embedTexts,
+        applyExtraction: applyPostTurnExtraction,
+      }).then((result) => {
+        if (result.persisted && result.extracted) {
+          showToast(`Saved call recap & updated memories for ${callSoul.name}.`);
+        } else if (result.persisted) {
+          showToast(`Saved call recap with ${callSoul.name}.`);
+        }
+      });
+    },
+    [
+      state.souls,
+      state.settings.timeZone,
+      state.settings.embeddingModel,
+      state.memories,
+      state.calendarEvents,
+      activePersona.name,
+      appendMessage,
+      applyPostTurnExtraction,
+      showToast,
+    ]
+  );
 
   const handleConsolidateForSoul = async (soul: Soul, recentMessages: ChatMessage[]) => {
     if (isConsolidating || recentMessages.length < 2) return;
@@ -1147,7 +1189,9 @@ export default function App() {
             soul={activeSoul}
             userName={activePersona.name}
             model={state.settings.liveCallModel}
+            timeZone={state.settings.timeZone}
             onClose={() => setCallOpen(false)}
+            onCallComplete={handleLiveCallComplete}
           />
         </Suspense>
       )}

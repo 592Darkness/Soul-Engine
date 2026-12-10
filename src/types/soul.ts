@@ -322,6 +322,8 @@ export interface ChatMessage {
   urlPreviews?: UrlPreviewCard[];
   thoughtBubble?: string;
   actionProposals?: ProposedActionState[];
+  callTranscript?: string;
+  callDurationSec?: number;
 }
 
 export interface ChatBranch {

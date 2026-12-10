@@ -1831,7 +1831,11 @@ export function useSoulEngineStore(
     purgeExpiredLocalEventsInternal();
   }, [purgeExpiredLocalEventsInternal]);
 
-  const applyPostTurnExtraction = (soulId: string, extraction: PostTurnExtractionResult) => {
+  const applyPostTurnExtraction = (
+    soulId: string,
+    extraction: PostTurnExtractionResult,
+    options?: { memoryEmbeddingsBySummary?: Record<string, number[]> }
+  ) => {
     const now = Date.now();
     const nowDate = new Date(now);
     const currentSoul = stateRef.current.souls.find((s) => s.id === soulId);
@@ -1852,13 +1856,18 @@ export function useSoulEngineStore(
           rawMem?.importance === 1 || rawMem?.importance === 2 || rawMem?.importance === 3
             ? rawMem.importance
             : (2 as const);
+        const cleanSummary = String(rawMem?.summary || '').trim();
+        const vec = cleanSummary
+          ? options?.memoryEmbeddingsBySummary?.[cleanSummary.toLowerCase()]
+          : undefined;
         return {
           soulId,
-          summary: String(rawMem?.summary || '').trim(),
+          summary: cleanSummary,
           category: cat,
           tier,
           importance: imp,
           pinned: false,
+          ...(Array.isArray(vec) && vec.length > 0 ? { embedding: vec } : {}),
         };
       })
     );
@@ -1937,6 +1946,12 @@ export function useSoulEngineStore(
         openThreads: extraction.newThreads,
         resolvedThreads: extraction.resolvedThreads,
         learnedFacts: extraction.learnedFacts,
+        ...(extraction.emotionalTrajectory
+          ? { emotionalTrajectory: extraction.emotionalTrajectory }
+          : {}),
+        ...(extraction.relationshipDynamic
+          ? { relationshipDynamic: extraction.relationshipDynamic }
+          : {}),
         evolutionSummary: extraction.evolutionSummary,
       },
       {
@@ -1959,6 +1974,8 @@ export function useSoulEngineStore(
       nextMindMap.activeGoals.length !== currentSoul.mindMap.activeGoals.length ||
       nextMindMap.openThreads.length !== currentSoul.mindMap.openThreads.length ||
       nextMindMap.learnedFacts.length !== currentSoul.mindMap.learnedFacts.length ||
+      nextMindMap.emotionalTrajectory !== currentSoul.mindMap.emotionalTrajectory ||
+      nextMindMap.relationshipDynamic !== currentSoul.mindMap.relationshipDynamic ||
       createdOverflowJournals.length > 0;
 
     const cleanNextSharedNotes = (extraction.updatedSharedNotes || '').trim();

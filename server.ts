@@ -326,6 +326,23 @@ export function buildLiveCallCandidateChain(requestedModel?: unknown): string[] 
   return chain;
 }
 
+export function buildLiveCallSessionConfig(params: {
+  voiceName: string;
+  systemInstruction: string;
+}) {
+  return {
+    responseModalities: [Modality.AUDIO],
+    inputAudioTranscription: {},
+    outputAudioTranscription: {},
+    speechConfig: {
+      voiceConfig: {
+        prebuiltVoiceConfig: { voiceName: params.voiceName },
+      },
+    },
+    systemInstruction: params.systemInstruction,
+  };
+}
+
 // ============================================================================
 // Community Souls Feed (Empty by default; user-published Souls only)
 // ============================================================================
@@ -1370,6 +1387,8 @@ app.post(['/api/ai/extract', '/api/memory/post-turn-extract'], aiRateLimit, asyn
       userName,
       userMessage,
       assistantReply,
+      callTranscript,
+      callDurationSec,
       currentDateTimeISO,
       timeZone,
       existingMemories,
@@ -1381,8 +1400,10 @@ app.post(['/api/ai/extract', '/api/memory/post-turn-extract'], aiRateLimit, asyn
     } = req.body as {
       soulName: string;
       userName: string;
-      userMessage: string;
-      assistantReply: string;
+      userMessage?: string;
+      assistantReply?: string;
+      callTranscript?: string;
+      callDurationSec?: number;
       currentDateTimeISO?: string;
       timeZone?: string;
       existingMemories?: string[];
@@ -1399,8 +1420,8 @@ app.post(['/api/ai/extract', '/api/memory/post-turn-extract'], aiRateLimit, asyn
       }>;
     };
 
-    if (!assistantReply?.trim() && !userMessage?.trim()) {
-      res.status(400).json({ error: 'User message or assistant reply is required.' });
+    if (!assistantReply?.trim() && !userMessage?.trim() && !callTranscript?.trim()) {
+      res.status(400).json({ error: 'User message, assistant reply, or call transcript is required.' });
       return;
     }
 
@@ -1418,6 +1439,12 @@ app.post(['/api/ai/extract', '/api/memory/post-turn-extract'], aiRateLimit, asyn
         )
         .join('\n') || 'None';
 
+    const exchangeBlock = callTranscript?.trim()
+      ? `Live Voice Call Transcript (Duration: ${typeof callDurationSec === 'number' ? `${callDurationSec}s` : 'live'}; analyze ALL spoken turns):
+${callTranscript.trim()}`
+      : `${userName || 'User'}: ${userMessage || '(no text)'}
+${soulName}: ${assistantReply || '(no text)'}`;
+
     const promptText = `You are a quiet background memory & task lifecycle extractor for "${soulName}" chatting with "${userName || 'User'}".
 Current local reference time: ${currentDateTimeISO || new Date().toISOString()} (${timeZone || 'America/Guyana'}).
 
@@ -1433,18 +1460,18 @@ ${eventsList}
 ${(existingMemories || []).slice(0, 24).map((m) => `- ${m}`).join('\n') || 'None'}
 
 Latest Exchange to Analyze:
-${userName || 'User'}: ${userMessage || '(no text)'}
-${soulName}: ${assistantReply || '(no text)'}
+${exchangeBlock}
 
 Instructions:
-1. DURABLE EXTRACTION FILTER (Critical): Extract ONLY genuinely new durable personal facts, preferences, milestones, commitments, emotional patterns, or relationship context into newMemories (0-3 items), newGoals (0-2), newThreads (0-2), learnedFacts (0-3). Strictly REJECT transient session play-by-play (temporary UI debugging steps, page refreshes, retry/timeout chatter, momentary reaction logs like "laughed"/"said hi", or trivial chitchat) from being saved as permanent memories. Keep every newGoals/newThreads/learnedFacts anchor concise (<= ${MAX_MIND_MAP_WORDS_PER_ANCHOR} words, natural concrete phrasing) and avoid duplicates of any existing item above.
+1. DURABLE EXTRACTION FILTER (Critical): Extract ONLY genuinely new durable personal facts, preferences, milestones, commitments, inside jokes, emotional patterns, or relationship context into newMemories (0-4 items), newGoals (0-2), newThreads (0-2), learnedFacts (0-3). Strictly REJECT transient session play-by-play (temporary UI debugging steps, page refreshes, retry/timeout chatter, momentary reaction logs like "laughed"/"said hi", or trivial chitchat) from being saved as permanent memories. Keep every newGoals/newThreads/learnedFacts anchor concise (<= ${MAX_MIND_MAP_WORDS_PER_ANCHOR} words, natural concrete phrasing) and avoid duplicates of any existing item above.
 2. Only add newCalendarEvents (0-2) if a concrete future commitment/reminder/appointment has a clear date/time that you can resolve to an ISO 8601 timestamp relative to ${currentDateTimeISO || new Date().toISOString()} (${timeZone || 'America/Guyana'}).
 3. COMPLETION & PRUNING (Critical): Detect BOTH:
    - Explicit confirmation ("I finished that", "done with the ceiling repair", "sent the invoice", "checked it off")
    - Implicit contextual completion ("just got back from Zoe's event", "client loved the site we just launched", discussing a newly uploaded portrait that resolves a portrait/setup thread).
    List finished items in completedGoals (matching Active Goals), resolvedThreads (matching Open Threads), and completedEventIds (exact event "id" from Active Schedule Events, primarily local events).
 4. LIVING TRACKER (sharedNotes): Set sharedNotesChanged=true ONLY if a new ongoing tracker/reminder should be added OR completed/done bullets/lines should be stripped from sharedNotes. When sharedNotesChanged=true, output the clean complete updatedSharedNotes keeping remaining active items intact and removing finished ones cleanly (output "" if all notes are now cleared). If nothing changed in sharedNotes, set sharedNotesChanged=false and updatedSharedNotes="".
-5. Set evolutionSummary to a brief 1-sentence log note if any item was added or pruned, else "".`;
+5. Set emotionalTrajectory to a concise updated emotional trajectory note (<= ${MAX_MIND_MAP_WORDS_PER_ANCHOR} words) ONLY if the emotional tone or bond notably shifted, else "".
+6. Set evolutionSummary to a brief 1-sentence log note if any item was added or pruned, else "".`;
 
     const runWithLite = async () => {
       const response = await generateGeminiWithFallback(
@@ -1491,6 +1518,7 @@ Instructions:
                 completedEventIds: { type: Type.ARRAY, items: { type: Type.STRING } },
                 sharedNotesChanged: { type: Type.BOOLEAN },
                 updatedSharedNotes: { type: Type.STRING },
+                emotionalTrajectory: { type: Type.STRING },
                 evolutionSummary: { type: Type.STRING },
               },
               required: [
@@ -1534,6 +1562,7 @@ Return ONLY valid JSON with keys:
   "completedEventIds": string[],
   "sharedNotesChanged": boolean,
   "updatedSharedNotes": string,
+  "emotionalTrajectory": string,
   "evolutionSummary": string
 }`,
       });
@@ -4990,17 +5019,10 @@ liveCallWss.on('connection', (clientWs, req) => {
       return Promise.race([
         liveAi.live.connect({
           model: liveModel,
-          config: {
-            responseModalities: [Modality.AUDIO],
-            inputAudioTranscription: {},
-            outputAudioTranscription: {},
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: voiceToUse },
-              },
-            },
+          config: buildLiveCallSessionConfig({
+            voiceName: voiceToUse,
             systemInstruction: buildLiveInstruction(activeLanguage),
-          },
+          }),
           callbacks: {
             onopen: () => {
               handshakeOpen = true;
@@ -5011,12 +5033,7 @@ liveCallWss.on('connection', (clientWs, req) => {
             onmessage: (message: LiveServerMessage) => {
               if (closed || clientWs.readyState !== WebSocket.OPEN) return;
               const content = message.serverContent;
-              if (content?.inputTranscription?.text) {
-                clientWs.send(JSON.stringify({ inputTranscript: content.inputTranscription.text }));
-              }
-              if (content?.outputTranscription?.text) {
-                clientWs.send(JSON.stringify({ outputTranscript: content.outputTranscription.text }));
-              }
+              // Dispatch audio chunks first for lowest-latency 24kHz playback
               for (const part of content?.modelTurn?.parts ?? []) {
                 if (part.inlineData?.data) {
                   clientWs.send(JSON.stringify({ audio: part.inlineData.data }));
@@ -5024,6 +5041,12 @@ liveCallWss.on('connection', (clientWs, req) => {
               }
               if (content?.interrupted) {
                 clientWs.send(JSON.stringify({ interrupted: true }));
+              }
+              if (content?.inputTranscription?.text) {
+                clientWs.send(JSON.stringify({ inputTranscript: content.inputTranscription.text }));
+              }
+              if (content?.outputTranscription?.text) {
+                clientWs.send(JSON.stringify({ outputTranscript: content.outputTranscription.text }));
               }
               if (content?.turnComplete) {
                 clientWs.send(JSON.stringify({ turnComplete: true }));

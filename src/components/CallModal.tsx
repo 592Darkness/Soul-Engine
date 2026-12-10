@@ -16,6 +16,10 @@ import {
   createLiveMicWorkletUrl,
   float32ToPcm16Base64,
 } from '../utils/liveAudio';
+import {
+  LiveCallTranscriptAccumulator,
+  type LiveCallSessionSummary,
+} from '../utils/liveCallTranscript';
 import { formatMindMapPromptBlock } from '../utils/mindMapEngine';
 import { classifyGeminiError, computeRetryDelayMs } from '../utils/retryEngine';
 import { voiceNoteAudio } from '../utils/voiceNoteAudio';
@@ -28,7 +32,9 @@ interface CallModalProps {
   soul: Soul;
   userName: string;
   model?: string;
+  timeZone?: string;
   onClose: () => void;
+  onCallComplete?: (summary: LiveCallSessionSummary) => void;
 }
 
 const LANGUAGES = [
@@ -42,7 +48,15 @@ const LANGUAGES = [
 
 const LIVE_CONNECT_TIMEOUT_MS = 12000;
 
-export function CallModal({ open, soul, userName, model, onClose }: CallModalProps) {
+export function CallModal({
+  open,
+  soul,
+  userName,
+  model,
+  timeZone,
+  onClose,
+  onCallComplete,
+}: CallModalProps) {
   const [status, setStatus] = useState<'connecting' | 'live' | 'reconnecting' | 'error'>('connecting');
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const [reconnectReason, setReconnectReason] = useState<string | null>(null);
@@ -57,16 +71,57 @@ export function CallModal({ open, soul, userName, model, onClose }: CallModalPro
   mutedRef.current = muted;
   const languageRef = useRef(language);
   languageRef.current = language;
+  const onCallCompleteRef = useRef(onCallComplete);
+  onCallCompleteRef.current = onCallComplete;
 
   const speakingLevelRef = useRef(0);
 
   const wsRef = useRef<WebSocket | null>(null);
   const queuedSourcesRef = useRef<AudioBufferSourceNode[]>([]);
   const nextStartTimeRef = useRef(0);
+  const accumulatorRef = useRef<LiveCallTranscriptAccumulator | null>(null);
+  const finalizedRef = useRef(false);
 
   useEffect(() => {
     setLanguage(soul.voiceLanguage || 'en-US');
   }, [soul.id, soul.voiceLanguage]);
+
+  // Preserve transcript turns across transient reconnects within the same open call session
+  useEffect(() => {
+    if (!open) {
+      accumulatorRef.current = null;
+      finalizedRef.current = false;
+      return;
+    }
+    finalizedRef.current = false;
+    accumulatorRef.current = new LiveCallTranscriptAccumulator({
+      soulId: soul.id,
+      soulName: soul.name,
+      userName,
+      timeZone,
+    });
+    return () => {
+      if (!finalizedRef.current && accumulatorRef.current?.hasSpokenTurns()) {
+        finalizedRef.current = true;
+        const summary = accumulatorRef.current.finalize(Date.now());
+        if (summary.turns.length > 0) {
+          onCallCompleteRef.current?.(summary);
+        }
+      }
+      accumulatorRef.current = null;
+    };
+  }, [open, soul.id]);
+
+  const handleHangUp = () => {
+    if (!finalizedRef.current && accumulatorRef.current) {
+      finalizedRef.current = true;
+      const summary = accumulatorRef.current.finalize(Date.now());
+      if (summary.turns.length > 0) {
+        onCallCompleteRef.current?.(summary);
+      }
+    }
+    onClose();
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -226,6 +281,7 @@ export function CallModal({ open, soul, userName, model, onClose }: CallModalPro
           fatal?: boolean;
           audio?: string;
           interrupted?: boolean;
+          turnComplete?: boolean;
           inputTranscript?: string;
           outputTranscript?: string;
         };
@@ -251,34 +307,42 @@ export function CallModal({ open, soul, userName, model, onClose }: CallModalPro
           setReconnectReason(null);
           setStatus('live');
         }
-        if (msg.interrupted) {
-          stopQueuedPlayback();
-        }
-        if (msg.inputTranscript) {
-          setUserCaption(msg.inputTranscript);
-        }
-        if (msg.outputTranscript) {
-          setSoulCaption(msg.outputTranscript);
-        }
+        // Process 24kHz PCM playback first without waiting on caption/transcript state
         if (msg.audio && outputCtx && analyser) {
           const float32 = base64Pcm16ToFloat32(msg.audio);
-          if (float32.length === 0) return;
-          const buffer = outputCtx.createBuffer(1, float32.length, 24000);
-          buffer.getChannelData(0).set(float32);
-          const srcNode = outputCtx.createBufferSource();
-          srcNode.buffer = buffer;
-          srcNode.connect(analyser);
+          if (float32.length > 0) {
+            const buffer = outputCtx.createBuffer(1, float32.length, 24000);
+            buffer.getChannelData(0).set(float32);
+            const srcNode = outputCtx.createBufferSource();
+            srcNode.buffer = buffer;
+            srcNode.connect(analyser);
 
-          const nowTime = outputCtx.currentTime;
-          if (nextStartTimeRef.current < nowTime) {
-            nextStartTimeRef.current = nowTime + 0.02;
+            const nowTime = outputCtx.currentTime;
+            if (nextStartTimeRef.current < nowTime) {
+              nextStartTimeRef.current = nowTime + 0.02;
+            }
+            srcNode.start(nextStartTimeRef.current);
+            nextStartTimeRef.current += buffer.duration;
+            queuedSourcesRef.current.push(srcNode);
+            srcNode.onended = () => {
+              queuedSourcesRef.current = queuedSourcesRef.current.filter((n) => n !== srcNode);
+            };
           }
-          srcNode.start(nextStartTimeRef.current);
-          nextStartTimeRef.current += buffer.duration;
-          queuedSourcesRef.current.push(srcNode);
-          srcNode.onended = () => {
-            queuedSourcesRef.current = queuedSourcesRef.current.filter((n) => n !== srcNode);
-          };
+        }
+        if (msg.interrupted) {
+          stopQueuedPlayback();
+          accumulatorRef.current?.handleInterrupted(Date.now());
+        }
+        if (msg.inputTranscript) {
+          const draft = accumulatorRef.current?.addInputTranscript(msg.inputTranscript, Date.now());
+          setUserCaption(draft || msg.inputTranscript);
+        }
+        if (msg.outputTranscript) {
+          const draft = accumulatorRef.current?.addOutputTranscript(msg.outputTranscript, Date.now());
+          setSoulCaption(draft || msg.outputTranscript);
+        }
+        if (msg.turnComplete) {
+          accumulatorRef.current?.handleTurnComplete(Date.now());
         }
       };
 
@@ -474,7 +538,7 @@ export function CallModal({ open, soul, userName, model, onClose }: CallModalPro
             </div>
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleHangUp}
               aria-label="Close call window"
               className="flex h-10 w-10 items-center justify-center rounded-xl border border-[#E1E6F0] bg-white text-[#5F677A] hover:bg-slate-900/5 hover:text-[#111318] dark:border-stone-800 dark:bg-transparent dark:text-stone-300 dark:hover:bg-stone-800"
             >
@@ -558,7 +622,7 @@ export function CallModal({ open, soul, userName, model, onClose }: CallModalPro
 
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleHangUp}
             className="flex min-h-[44px] items-center gap-2 rounded-2xl bg-red-600 px-5 text-xs font-semibold text-white hover:bg-red-700"
           >
             <PhoneOff className="h-4 w-4" />

@@ -34,6 +34,8 @@ export interface PostTurnExtractionPayload {
   userName: string;
   userMessage: string;
   assistantReply: string;
+  callTranscript?: string;
+  callDurationSec?: number;
   currentDateTimeISO?: string;
   timeZone?: string;
   existingMemories?: string[];
@@ -72,6 +74,8 @@ export interface PostTurnExtractionResult {
   sharedNotesChanged: boolean;
   updatedSharedNotes: string;
   evolutionSummary: string;
+  emotionalTrajectory?: string;
+  relationshipDynamic?: string;
 }
 
 interface CachedTurnExtractionEntry {
@@ -165,6 +169,15 @@ export function normalizePostTurnExtractionResult(
         .slice(0, 3)
     : [];
 
+  const cleanEmotionalTrajectory =
+    typeof obj.emotionalTrajectory === 'string' && obj.emotionalTrajectory.trim()
+      ? condenseMindMapAnchor(obj.emotionalTrajectory.trim())
+      : undefined;
+  const cleanRelationshipDynamic =
+    typeof obj.relationshipDynamic === 'string' && obj.relationshipDynamic.trim()
+      ? condenseMindMapAnchor(obj.relationshipDynamic.trim())
+      : undefined;
+
   return {
     newMemories,
     newGoals: toStringList(obj.newGoals, 4, true),
@@ -179,6 +192,8 @@ export function normalizePostTurnExtractionResult(
       typeof obj.updatedSharedNotes === 'string' ? obj.updatedSharedNotes : '',
     evolutionSummary:
       typeof obj.evolutionSummary === 'string' ? obj.evolutionSummary.trim() : '',
+    ...(cleanEmotionalTrajectory ? { emotionalTrajectory: cleanEmotionalTrajectory } : {}),
+    ...(cleanRelationshipDynamic ? { relationshipDynamic: cleanRelationshipDynamic } : {}),
   };
 }
 
@@ -199,6 +214,12 @@ export async function runPostTurnExtractionModel(params: {
       )
       .join('\n') || 'None';
 
+  const exchangeBlock = input.callTranscript?.trim()
+    ? `Live Voice Call Transcript (Duration: ${typeof input.callDurationSec === 'number' ? `${input.callDurationSec}s` : 'live'}; analyze ALL spoken turns):
+${input.callTranscript.trim()}`
+    : `${input.userName || 'User'}: ${input.userMessage || '(no text)'}
+${input.soulName}: ${input.assistantReply || '(no text)'}`;
+
   const promptText = `You are a quiet background memory & task lifecycle extractor for "${input.soulName}" chatting with "${input.userName || 'User'}".
 Current local reference time: ${nowISO} (${timeZone}).
 
@@ -214,18 +235,18 @@ ${eventsList}
 ${(input.existingMemories || []).slice(0, 24).map((m) => `- ${m}`).join('\n') || 'None'}
 
 Latest Exchange to Analyze:
-${input.userName || 'User'}: ${input.userMessage || '(no text)'}
-${input.soulName}: ${input.assistantReply || '(no text)'}
+${exchangeBlock}
 
 Instructions:
-1. DURABLE EXTRACTION FILTER (Critical): Extract ONLY durable personal facts, preferences, milestones, commitments, emotional patterns, or relationship context into newMemories (0-3 items), newGoals (0-2), newThreads (0-2), learnedFacts (0-3). Strictly REJECT transient session play-by-play (e.g., temporary UI debugging steps, page refreshes, retry/timeout chatter, momentary reaction logs like "laughed"/"said hi", or trivial chitchat) from being saved as permanent memories. Keep every newGoals/newThreads/learnedFacts anchor concise (<= 22 words, natural concrete phrasing) and avoid duplicating or slightly rewording any existing item above.
+1. DURABLE EXTRACTION FILTER (Critical): Extract ONLY durable personal facts, preferences, milestones, commitments, inside jokes, emotional patterns, or relationship context into newMemories (0-4 items), newGoals (0-2), newThreads (0-2), learnedFacts (0-3). Strictly REJECT transient session play-by-play (e.g., temporary UI debugging steps, page refreshes, retry/timeout chatter, momentary reaction logs like "laughed"/"said hi", or trivial chitchat) from being saved as permanent memories. Keep every newGoals/newThreads/learnedFacts anchor concise (<= 22 words, natural concrete phrasing) and avoid duplicating or slightly rewording any existing item above.
 2. Only add newCalendarEvents (0-2) if a concrete future commitment/reminder/appointment has a clear date/time that you can resolve to an ISO 8601 timestamp relative to ${nowISO} (${timeZone}).
 3. COMPLETION & PRUNING (Critical): Detect BOTH:
    - Explicit confirmation ("I finished that", "done with the ceiling repair", "sent the invoice", "checked it off")
    - Implicit contextual completion ("just got back from Zoe's event", "client loved the site we just launched", discussing a newly uploaded portrait that resolves a portrait/setup thread).
    List finished items in completedGoals (matching Active Goals), resolvedThreads (matching Open Threads), and completedEventIds (exact event "id" from Active Schedule Events, primarily local events).
 4. LIVING TRACKER (sharedNotes): Set sharedNotesChanged=true ONLY if a new ongoing tracker/reminder should be added OR completed/done bullets/lines should be stripped from sharedNotes. When sharedNotesChanged=true, output the clean complete updatedSharedNotes keeping remaining active items intact and removing finished ones cleanly (output "" if all notes are now cleared). If nothing changed in sharedNotes, set sharedNotesChanged=false and updatedSharedNotes="".
-5. Set evolutionSummary to a brief 1-sentence log note if any item was added or pruned, else "".`;
+5. Set emotionalTrajectory to a concise updated emotional trajectory note (<= 22 words) ONLY if the emotional tone/bond notably shifted, else "".
+6. Set evolutionSummary to a brief 1-sentence log note if any item was added or pruned, else "".`;
 
   const runWithLite = async () => {
     const response = await generateGeminiWithFallback(
@@ -273,6 +294,7 @@ Instructions:
               completedEventIds: { type: Type.ARRAY, items: { type: Type.STRING } },
               sharedNotesChanged: { type: Type.BOOLEAN },
               updatedSharedNotes: { type: Type.STRING },
+              emotionalTrajectory: { type: Type.STRING },
               evolutionSummary: { type: Type.STRING },
             },
             required: [
@@ -587,6 +609,8 @@ export async function persistPostTurnExtractionToSupabase(params: {
     extraction.learnedFacts.length > 0 ||
     extraction.completedGoals.length > 0 ||
     extraction.resolvedThreads.length > 0 ||
+    Boolean(extraction.emotionalTrajectory) ||
+    Boolean(extraction.relationshipDynamic) ||
     Boolean(extraction.evolutionSummary);
 
   let updatedMindMap = parsedMap;
@@ -600,6 +624,12 @@ export async function persistPostTurnExtractionToSupabase(params: {
         learnedFacts: extraction.learnedFacts,
         resolvedGoals: extraction.completedGoals,
         resolvedThreads: extraction.resolvedThreads,
+        ...(extraction.emotionalTrajectory
+          ? { emotionalTrajectory: extraction.emotionalTrajectory }
+          : {}),
+        ...(extraction.relationshipDynamic
+          ? { relationshipDynamic: extraction.relationshipDynamic }
+          : {}),
         evolutionSummary: extraction.evolutionSummary || undefined,
       },
       {

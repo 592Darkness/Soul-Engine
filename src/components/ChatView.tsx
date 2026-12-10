@@ -1,8 +1,10 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCheck,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Code2,
   Edit3,
   ExternalLink,
@@ -283,6 +285,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const stagePortraitInputRef = useRef<HTMLInputElement | null>(null);
   const menuWrapRef = useRef<HTMLDivElement | null>(null);
   const [uploadingStagePortrait, setUploadingStagePortrait] = useState(false);
+  const [expandedCallMsgIds, setExpandedCallMsgIds] = useState<Record<string, boolean>>({});
 
   const stageInfo = useMemo(() => resolveSoulPortraitStage(activeSoul), [activeSoul]);
 
@@ -2532,6 +2535,48 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             />
                           );
                         }
+                      }
+
+                      if (msg.callTranscript) {
+                        const isExpanded = Boolean(expandedCallMsgIds[msg.id]);
+                        return (
+                          <div className="space-y-1.5 min-w-[200px]">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 font-medium text-xs sm:text-[13px]">
+                                <Phone className="w-3.5 h-3.5 text-[#D94A56] shrink-0" />
+                                <span>{activeText}</span>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              aria-expanded={isExpanded}
+                              onClick={() =>
+                                setExpandedCallMsgIds((prev) => ({
+                                  ...prev,
+                                  [msg.id]: !prev[msg.id],
+                                }))
+                              }
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-[#D94A56] hover:underline"
+                            >
+                              {isExpanded ? (
+                                <>
+                                  <ChevronUp className="w-3.5 h-3.5" />
+                                  <span>Hide transcript</span>
+                                </>
+                              ) : (
+                                <>
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                  <span>View transcript</span>
+                                </>
+                              )}
+                            </button>
+                            {isExpanded && (
+                              <div className="mt-1 rounded-xl border border-[#E1E6F0] dark:border-[#2E2E3A] bg-[#F4F6FB] dark:bg-[#0E0E11] px-2.5 py-2 text-[11px] leading-relaxed text-[#2C3240] dark:text-[#D5D5DF] whitespace-pre-wrap max-h-60 overflow-y-auto">
+                                {msg.callTranscript}
+                              </div>
+                            )}
+                          </div>
+                        );
                       }
 
                       return renderWhatsAppText(activeText);

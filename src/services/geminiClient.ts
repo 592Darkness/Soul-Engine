@@ -575,6 +575,8 @@ export interface PostTurnExtractionResult {
   sharedNotesChanged: boolean;
   updatedSharedNotes: string;
   evolutionSummary: string;
+  emotionalTrajectory?: string;
+  relationshipDynamic?: string;
 }
 
 export async function extractPostTurnTracking(params: {
@@ -585,6 +587,8 @@ export async function extractPostTurnTracking(params: {
   userName: string;
   userMessage: string;
   assistantReply: string;
+  callTranscript?: string;
+  callDurationSec?: number;
   currentDateTimeISO: string;
   timeZone: string;
   existingMemories: string[];
@@ -632,6 +636,12 @@ export async function extractPostTurnTracking(params: {
     sharedNotesChanged: Boolean(res.sharedNotesChanged),
     updatedSharedNotes: typeof res.updatedSharedNotes === 'string' ? res.updatedSharedNotes : '',
     evolutionSummary: typeof res.evolutionSummary === 'string' ? res.evolutionSummary : '',
+    ...(typeof res.emotionalTrajectory === 'string' && res.emotionalTrajectory.trim()
+      ? { emotionalTrajectory: res.emotionalTrajectory.trim() }
+      : {}),
+    ...(typeof res.relationshipDynamic === 'string' && res.relationshipDynamic.trim()
+      ? { relationshipDynamic: res.relationshipDynamic.trim() }
+      : {}),
   };
 }
 
