@@ -2137,3 +2137,132 @@ test('POST /api/ai/anchors/analyze succeeds in text-only mode (0 images + appear
   }
 });
 
+test('POST /api/ai/anchors/analyze accepts data:image/jpeg;base64 payloads directly without calling fetch and surfaces descriptive err.message on 502 upstream failure', async () => {
+  const sampleJpegBytes = Buffer.from([
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+    0x00, 0x01, 0x00, 0x00, 0xff, 0xd9,
+  ]);
+  const sampleJpegBase64 = sampleJpegBytes.toString('base64');
+  const sampleJpegDataUrl = `data:image/jpeg;base64,${sampleJpegBase64}`;
+
+  let outboundFetchCount = 0;
+  const mockFetch: typeof fetch = async () => {
+    outboundFetchCount += 1;
+    throw new Error('Unexpected outbound fetch during data URL anchor analysis');
+  };
+
+  let shouldFailUpstream = false;
+  const capturedRequests: Array<{
+    model: string;
+    config?: Record<string, unknown>;
+    parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
+  }> = [];
+
+  const mockAiClient = {
+    models: {
+      generateContent: async (req: {
+        model: string;
+        config?: Record<string, unknown>;
+        contents: Array<{
+          role: string;
+          parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
+        }>;
+      }) => {
+        capturedRequests.push({
+          model: req.model,
+          config: req.config,
+          parts: req.contents[0].parts,
+        });
+        if (shouldFailUpstream) {
+          throw new Error(
+            'Upstream Vision error: 429 RESOURCE_EXHAUSTED quota exceeded for image analysis'
+          );
+        }
+        return {
+          text: 'Heart-shaped face, warm olive skin, hazel eyes, dark arched brows, wavy chestnut hair past shoulders, charcoal turtleneck.',
+        };
+      },
+    },
+  };
+
+  const app = createSoulEngineApp({
+    verifyJwt: async (jwt: string) =>
+      jwt === 'data-url-jwt' ? { userId: 'user-data-url', email: 'data@example.com' } : null,
+    verifySoulOwnership: async () => true,
+    aiClient: mockAiClient as unknown as NonNullable<Parameters<typeof createSoulEngineApp>[0]>['aiClient'],
+    fetchFn: mockFetch,
+  });
+
+  const { baseUrl, close } = await startEphemeralServer(app);
+  try {
+    // 1. Accepts data:image/jpeg;base64,... directly into Gemini Vision inlineData with ZERO outbound fetch calls
+    const okRes = await fetch(`${baseUrl}/api/ai/anchors/analyze`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer data-url-jwt',
+      },
+      body: JSON.stringify({
+        soulName: 'Aria',
+        appearance: 'Wavy chestnut hair, hazel eyes, charcoal turtleneck',
+        portrait: sampleJpegDataUrl,
+      }),
+    });
+
+    assert.equal(okRes.status, 200);
+    const okJson = (await okRes.json()) as {
+      visualAnchorSpec?: string;
+      analyzedAngles?: string[];
+      modelUsed?: string;
+      externalTurnaroundPrompt?: string;
+    };
+    assert.equal(outboundFetchCount, 0, 'Must never call fetch for data:image/jpeg;base64 payloads');
+    assert.deepEqual(okJson.analyzedAngles, ['portrait']);
+    assert.equal(okJson.modelUsed, 'gemini-2.5-flash-lite');
+    assert.ok(okJson.visualAnchorSpec?.includes('hazel eyes'));
+    assert.ok(okJson.externalTurnaroundPrompt?.includes('Aria'));
+
+    const sentReq = capturedRequests[0];
+    assert.ok(sentReq, 'Expected generateContent to be called');
+    assert.equal(sentReq.config?.responseMimeType, undefined, 'Must not use brittle responseMimeType');
+    assert.equal(sentReq.config?.responseSchema, undefined, 'Must not use brittle responseSchema');
+    const inlinePart = sentReq.parts.find((p) => Boolean(p.inlineData));
+    assert.deepEqual(inlinePart?.inlineData, {
+      mimeType: 'image/jpeg',
+      data: sampleJpegBase64,
+    });
+
+    // 2. When all models in chain fail, 502 response surfaces the exact underlying err.message
+    shouldFailUpstream = true;
+    capturedRequests.length = 0;
+    const failRes = await fetch(`${baseUrl}/api/ai/anchors/analyze`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer data-url-jwt',
+      },
+      body: JSON.stringify({
+        soulName: 'Aria',
+        portrait: sampleJpegDataUrl,
+      }),
+    });
+
+    assert.equal(failRes.status, 502);
+    assert.equal(outboundFetchCount, 0);
+    const failJson = (await failRes.json()) as { error?: string };
+    assert.ok(
+      failJson.error?.includes(
+        'Upstream Vision error: 429 RESOURCE_EXHAUSTED quota exceeded for image analysis'
+      ),
+      `Expected exact underlying err.message in 502 response, got: ${failJson.error}`
+    );
+    assert.deepEqual(
+      capturedRequests.map((r) => r.model),
+      ['gemini-2.5-flash-lite', 'gemini-3.1-flash-lite-preview', 'gemini-2.5-flash']
+    );
+  } finally {
+    await close();
+  }
+});
+
+

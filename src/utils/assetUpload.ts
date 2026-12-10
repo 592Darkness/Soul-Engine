@@ -290,6 +290,179 @@ export async function compressPortraitForLocalStorage(
   };
 }
 
+function extractSupabaseStorageTarget(
+  rawUrl: string
+): { bucket: string; path: string } | null {
+  try {
+    const parsed = new URL(rawUrl);
+    const match = parsed.pathname.match(
+      /\/storage\/v1\/object\/(?:public|authenticated|sign)\/([^/]+)\/(.+)$/
+    );
+    if (!match) return null;
+    const bucket = decodeURIComponent(match[1]);
+    const path = decodeURIComponent(match[2]);
+    if (!bucket || !path) return null;
+    return { bucket, path };
+  } catch {
+    return null;
+  }
+}
+
+async function encodeImageSourceToJpegDataUrl(
+  source: CanvasImageSource,
+  srcWidth: number,
+  srcHeight: number,
+  maxEdge: number,
+  quality: number
+): Promise<string | null> {
+  if (typeof document === 'undefined') return null;
+  const { width, height } = computeScaledDimensions(srcWidth, srcHeight, maxEdge);
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, width, height);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(source, 0, 0, width, height);
+
+  const dataUrl = canvas.toDataURL('image/jpeg', quality);
+  return dataUrl.startsWith('data:image/jpeg;base64,') ? dataUrl : null;
+}
+
+async function encodeBlobToJpegDataUrl(
+  blob: Blob,
+  maxEdge: number,
+  quality: number
+): Promise<string | null> {
+  try {
+    const loaded = await loadImageElementFromBlob(blob);
+    try {
+      const encoded = await encodeImageSourceToJpegDataUrl(
+        loaded.source,
+        loaded.width,
+        loaded.height,
+        maxEdge,
+        quality
+      );
+      if (encoded) return encoded;
+    } finally {
+      loaded.cleanup();
+    }
+  } catch {
+    // Fall through to FileReader data URL below if canvas decode is unavailable
+  }
+
+  try {
+    const rawDataUrl = await blobToDataUrl(blob);
+    return rawDataUrl.startsWith('data:image/') ? rawDataUrl : null;
+  } catch {
+    return null;
+  }
+}
+
+function loadCrossOriginImageToJpegDataUrl(
+  url: string,
+  maxEdge: number,
+  quality: number
+): Promise<string | null> {
+  if (typeof Image === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = async () => {
+      try {
+        const dataUrl = await encodeImageSourceToJpegDataUrl(
+          img,
+          img.naturalWidth || img.width || maxEdge,
+          img.naturalHeight || img.height || maxEdge,
+          maxEdge,
+          quality
+        );
+        resolve(dataUrl);
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+}
+
+/**
+ * Converts a portrait URL (Supabase Storage URL, HTTPS URL, blob URL, or data URL)
+ * into a client-side `data:image/jpeg;base64,...` payload via authenticated Supabase
+ * Storage download / browser fetch and offscreen `<canvas>` `toDataURL('image/jpeg', 0.9)`.
+ */
+export async function convertPortraitToJpegDataUrl(
+  source: string | null | undefined,
+  options?: {
+    maxEdge?: number;
+    quality?: number;
+  }
+): Promise<string | null> {
+  const trimmed = String(source || '').trim();
+  if (!trimmed) return null;
+
+  const maxEdge = options?.maxEdge ?? MAX_LOCAL_PORTRAIT_DIM;
+  const quality = options?.quality ?? 0.9;
+
+  if (trimmed.startsWith('data:image/')) {
+    const blob = dataUrlToBlob(trimmed);
+    if (blob) {
+      const converted = await encodeBlobToJpegDataUrl(blob, maxEdge, quality);
+      if (converted) return converted;
+    }
+    return trimmed;
+  }
+
+  const supabaseTarget = extractSupabaseStorageTarget(trimmed);
+  const client = getSupabaseClient();
+
+  if (supabaseTarget && client) {
+    try {
+      const { data, error } = await client.storage
+        .from(supabaseTarget.bucket)
+        .download(supabaseTarget.path);
+      if (!error && data) {
+        const converted = await encodeBlobToJpegDataUrl(data, maxEdge, quality);
+        if (converted) return converted;
+      }
+    } catch {
+      // Fall back to authenticated/public fetch below
+    }
+  }
+
+  try {
+    let res = await fetch(trimmed);
+    if (!res.ok && supabaseTarget && client) {
+      const { data: sessionData } = await client.auth
+        .getSession()
+        .catch(() => ({ data: { session: null } }));
+      const token = sessionData?.session?.access_token;
+      if (token) {
+        res = await fetch(trimmed, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      }
+    }
+    if (res.ok) {
+      const blob = await res.blob();
+      if (blob.size > 0) {
+        const converted = await encodeBlobToJpegDataUrl(blob, maxEdge, quality);
+        if (converted) return converted;
+      }
+    }
+  } catch {
+    // Fall back to CORS Image + canvas below
+  }
+
+  return await loadCrossOriginImageToJpegDataUrl(trimmed, maxEdge, quality);
+}
+
 function sanitizePathSegment(value: string, fallback: string): string {
   const clean = value.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
   return clean || fallback;

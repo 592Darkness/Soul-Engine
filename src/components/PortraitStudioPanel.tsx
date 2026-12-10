@@ -31,6 +31,7 @@ import {
   generateProfileAndAnchors,
 } from '../services/geminiClient';
 import {
+  convertPortraitToJpegDataUrl,
   extract2x2TurnaroundQuadrants,
   uploadOrCompressPortrait,
   uploadPortraitDataUrl,
@@ -314,20 +315,56 @@ export const PortraitStudioPanel: React.FC<{
     setErrorMsg(null);
     setSuccessMsg(null);
     setStagedSheet(null);
-    setAnchorBusyLabel('Analyzing custom portrait & generating 4 studio anchors…');
+    setAnchorBusyLabel('Analyzing custom portrait…');
 
     try {
-      const analyzed = await analyzeSoulVisualAnchors({
-        soulId: apiSoulId,
-        soulName: soul.name,
-        appearance: soul.appearance,
-        tagline: soul.tagline,
-        traits: traitLabels,
-        visualSeed: soul.avatarConfig?.visualSeed,
-        anchors,
-        portrait: refPortrait,
-        signal: ac.signal,
-      });
+      const convertedPortrait = await convertPortraitToJpegDataUrl(refPortrait);
+      const portraitPayload =
+        convertedPortrait || (refPortrait.startsWith('data:image/') ? refPortrait : undefined);
+
+      let resolvedSpec = (soul.avatarConfig?.visualAnchorSpec || '').trim();
+      let resolvedSeed =
+        soul.avatarConfig?.visualSeed ??
+        deriveDeterministicVisualSeed(apiSoulId || soul.name || refPortrait);
+      let usedFallbackSpec = false;
+
+      try {
+        const analyzed = await analyzeSoulVisualAnchors({
+          soulId: apiSoulId,
+          soulName: soul.name,
+          appearance: soul.appearance,
+          bio: soul.backstory,
+          tagline: soul.tagline,
+          traits: traitLabels,
+          visualSeed: soul.avatarConfig?.visualSeed,
+          portrait: portraitPayload,
+          signal: ac.signal,
+        });
+        if (analyzed.visualAnchorSpec?.trim()) {
+          resolvedSpec = analyzed.visualAnchorSpec.trim();
+        }
+        if (analyzed.visualSeed) {
+          resolvedSeed = analyzed.visualSeed;
+        }
+      } catch (analyzeErr) {
+        if ((analyzeErr as Error).name === 'AbortError' || ac.signal.aborted) {
+          throw analyzeErr;
+        }
+        console.warn(
+          '[PortraitStudio] Anchor analysis failed, falling back to existing appearance/bio text:',
+          analyzeErr
+        );
+        usedFallbackSpec = true;
+        if (!resolvedSpec) {
+          resolvedSpec =
+            (soul.appearance || '').trim() ||
+            (soul.backstory || '').trim() ||
+            (soul.tagline || '').trim() ||
+            buildSmartPortraitPrompt(soul);
+        }
+      }
+
+      setAnchorBusyLabel('Generating 4 studio anchors…');
 
       const completed = await completeSoulVisualAnchors({
         soulId: apiSoulId,
@@ -335,9 +372,9 @@ export const PortraitStudioPanel: React.FC<{
         appearance: soul.appearance,
         tagline: soul.tagline,
         traits: traitLabels,
-        visualAnchorSpec: analyzed.visualAnchorSpec,
-        visualSeed: analyzed.visualSeed,
-        portraitImage: refPortrait,
+        visualAnchorSpec: resolvedSpec,
+        visualSeed: resolvedSeed,
+        portraitImage: portraitPayload,
         angles: [...ANCHOR_ANGLES],
         model: SDXL_MODEL_ID,
         steps: 4,
@@ -366,13 +403,17 @@ export const PortraitStudioPanel: React.FC<{
         avatarConfig: {
           ...soul.avatarConfig,
           anchors: nextAnchors,
-          visualAnchorSpec: completed.visualAnchorSpec || analyzed.visualAnchorSpec,
-          visualSeed: completed.visualSeed || analyzed.visualSeed,
+          visualAnchorSpec: completed.visualAnchorSpec || resolvedSpec,
+          visualSeed: completed.visualSeed || resolvedSeed,
           anchorLocked: true,
         },
       });
 
-      setSuccessMsg('All 4 studio anchors generated and locked. Profile portrait preserved.');
+      setSuccessMsg(
+        usedFallbackSpec
+          ? 'All 4 studio anchors generated using appearance notes and locked. Profile portrait preserved.'
+          : 'All 4 studio anchors generated and locked. Profile portrait preserved.'
+      );
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
         setErrorMsg(
@@ -395,7 +436,7 @@ export const PortraitStudioPanel: React.FC<{
     const buildLocalPrompt = () => {
       return buildExternalTurnaroundPrompt({
         soulName: soul.name,
-        appearance: soul.appearance,
+        appearance: soul.appearance || soul.backstory,
         visualAnchorSpec,
         traits: traitLabels,
       });
@@ -404,17 +445,24 @@ export const PortraitStudioPanel: React.FC<{
     try {
       const refImage = customPortraitUrl || anchors.front;
       if (!visualAnchorSpec) {
-        setAnchorBusyLabel('Synthesizing tailored turnaround prompt…');
+        setAnchorBusyLabel('Analyzing custom portrait…');
         try {
+          const convertedPortrait = refImage
+            ? await convertPortraitToJpegDataUrl(refImage)
+            : null;
+          const portraitPayload =
+            convertedPortrait ||
+            (refImage && refImage.startsWith('data:image/') ? refImage : undefined);
+
           const analyzed = await analyzeSoulVisualAnchors({
             soulId: apiSoulId,
             soulName: soul.name,
             appearance: soul.appearance,
+            bio: soul.backstory,
             tagline: soul.tagline,
             traits: traitLabels,
             visualSeed: soul.avatarConfig?.visualSeed,
-            anchors,
-            portrait: refImage,
+            portrait: portraitPayload,
           });
           promptToCopy = analyzed.externalTurnaroundPrompt || buildLocalPrompt();
           if (analyzed.visualAnchorSpec) {
@@ -601,15 +649,28 @@ export const PortraitStudioPanel: React.FC<{
 
   const analyzeAndLockFourAnchors = async (candidateAnchors: SoulVisualAnchors) => {
     if (!hasAllFourAnchors(candidateAnchors)) return;
-    setAnchorBusyLabel('Analyzing all 4 anchor views with Gemini 2.5 Flash Vision…');
+    setAnchorBusyLabel('Analyzing all 4 anchor views with Gemini Vision…');
+    const convertedEntries = await Promise.all(
+      ANCHOR_ANGLES.map(async (angle) => {
+        const raw = candidateAnchors[angle];
+        if (!raw) return [angle, undefined] as const;
+        const converted = await convertPortraitToJpegDataUrl(raw);
+        return [angle, converted || (raw.startsWith('data:image/') ? raw : undefined)] as const;
+      })
+    );
+    const payloadAnchors = Object.fromEntries(
+      convertedEntries.filter(([, value]) => Boolean(value))
+    ) as SoulVisualAnchors;
+
     const analyzed = await analyzeSoulVisualAnchors({
       soulId: apiSoulId,
       soulName: soul.name,
       appearance: soul.appearance,
+      bio: soul.backstory,
       tagline: soul.tagline,
       traits: traitLabels,
       visualSeed: soul.avatarConfig?.visualSeed,
-      anchors: candidateAnchors,
+      anchors: Object.keys(payloadAnchors).length > 0 ? payloadAnchors : undefined,
     });
 
     onUpdateSoulPatch(soul.id, {

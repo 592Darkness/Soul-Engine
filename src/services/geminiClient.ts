@@ -74,6 +74,7 @@ async function fetchJsonWithRetry<T>(
     signal?: AbortSignal;
     onRetryStatus?: (status: RetryStatusInfo | null) => void;
     accessToken?: string;
+    maxRetries?: number;
   }
 ): Promise<T> {
   return withAutoRetry(
@@ -115,6 +116,7 @@ async function fetchJsonWithRetry<T>(
     },
     {
       signal: options?.signal,
+      maxRetries: options?.maxRetries ?? 2,
       onRetry: (info) => {
         options?.onRetryStatus?.({
           attempt: info.attempt,
@@ -859,6 +861,7 @@ export async function analyzeSoulVisualAnchors(params: {
   soulId?: string;
   soulName?: string;
   appearance?: string;
+  bio?: string;
   tagline?: string;
   traits?: string[];
   visualSeed?: number;
@@ -875,7 +878,7 @@ export async function analyzeSoulVisualAnchors(params: {
       body: JSON.stringify(body),
     },
     'Visual anchor identity analysis failed.',
-    { signal }
+    { signal, maxRetries: 0 }
   );
 }
 
@@ -910,7 +913,7 @@ export async function generateProfileAndAnchors(params: {
       }),
     },
     'Profile and 4-angle anchor generation failed.',
-    { signal }
+    { signal, maxRetries: 1 }
   );
 
   const toPayload = (item: { imageBase64: string; mimeType: string; modelUsed?: string }): GeneratedAnchorViewPayload => {
@@ -971,7 +974,7 @@ export async function completeSoulVisualAnchors(params: {
       }),
     },
     'Could not generate missing torso-up anchors.',
-    { signal }
+    { signal, maxRetries: 1 }
   );
 
   const mapped: Partial<Record<AnchorAngle, GeneratedAnchorViewPayload>> = {};

@@ -19,6 +19,7 @@ import {
   FatalApiError,
   formatGeminiErrorPayload,
   isAbortError,
+  unwrapApiErrorMessage,
   withAutoRetry,
 } from './src/utils/retryEngine';
 import {
@@ -1872,9 +1873,12 @@ async function resolveInlineImageInput(
     throw new AnchorInputError('Image attachment string cannot be empty.', 400);
   }
 
-  const dataUrlMatch = trimmed.match(/^data:([^;]+);base64,(.+)$/i);
+  const dataUrlMatch = trimmed.match(/^data:([^;,]+)(?:;[^,]*)?;base64,([\s\S]+)$/i);
   if (dataUrlMatch) {
     let mime = dataUrlMatch[1].trim().toLowerCase();
+    if (mime === 'image/jpg') {
+      mime = 'image/jpeg';
+    }
     const cleanB64 = normalizeBase64Payload(dataUrlMatch[2]);
     if (!mime || mime === 'application/octet-stream' || mime === 'binary/octet-stream') {
       const buf = Buffer.from(cleanB64, 'base64');
@@ -1991,9 +1995,15 @@ function formatAnchorVisionUpstreamError(
     return formatApiError(err, true);
   }
   const formatted = formatApiError(err, true);
+  const rawErrMsg =
+    err instanceof Error ? unwrapApiErrorMessage(err.message) || err.message : '';
+  const sanitizedRawMsg =
+    rawErrMsg.trim() && !rawErrMsg.trim().startsWith('{')
+      ? sanitizeErrorMessage(rawErrMsg.trim(), '')
+      : '';
   const upstreamDetail =
+    sanitizedRawMsg ||
     formatted.message ||
-    (err instanceof Error ? err.message : '') ||
     sanitizeErrorMessage(err, 'All upstream Gemini Vision models failed to analyze images.');
   // Never emit raw 404 from /api/ai/anchors/analyze so upstream model errors are not confused with missing Express routes.
   return {
@@ -2115,10 +2125,24 @@ async function synthesizeVisualAnchorSpec(params: {
     }
   }
 
+  const rawErrMessage =
+    lastErr instanceof Error
+      ? lastErr.message
+      : typeof lastErr === 'string'
+        ? lastErr
+        : String(lastErr || '');
+  const unwrappedRaw = unwrapApiErrorMessage(rawErrMessage).trim();
   const formattedLast = formatApiError(lastErr, true);
+  const exactDetail =
+    (unwrappedRaw && !unwrappedRaw.startsWith('{')
+      ? sanitizeErrorMessage(unwrappedRaw, '')
+      : '') ||
+    (rawErrMessage.trim() && !rawErrMessage.trim().startsWith('{')
+      ? sanitizeErrorMessage(rawErrMessage.trim(), '')
+      : '');
   const upstreamMessage =
+    exactDetail ||
     formattedLast.message ||
-    (lastErr instanceof Error ? lastErr.message : String(lastErr || '')) ||
     'All upstream Gemini Vision models failed to analyze visual anchors.';
 
   throw new AnchorVisionUpstreamError(upstreamMessage, 502);
@@ -2851,7 +2875,17 @@ app.post('/api/ai/image', aiRateLimit, async (req, res) => {
 
       let refImage: ResolvedInlineImage | null = null;
       if (body.portraitImage) {
-        refImage = await resolveInlineImageInput(body.portraitImage, activeFetch);
+        try {
+          refImage = await resolveInlineImageInput(body.portraitImage, activeFetch);
+        } catch (imgErr) {
+          if (!resolvedSpec) {
+            throw imgErr;
+          }
+          console.warn(
+            '[CompleteAnchors] Optional portraitImage could not be resolved; continuing with visualAnchorSpec:',
+            imgErr instanceof Error ? imgErr.message : imgErr
+          );
+        }
       }
 
       if (!resolvedSpec) {
