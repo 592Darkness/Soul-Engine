@@ -408,11 +408,16 @@ test('Security: CORS and HTTP security headers enforce restrictive boundaries wi
   assert.equal(isOriginAllowed('https://evil-attacker.com', 'soul-engine.railway.app', allowed), false);
 
   // CSP directives include required services and forbid unsafe sinks
-  const csp = buildContentSecurityPolicy();
+  const csp = buildContentSecurityPolicy({ env: {} });
   assert.ok(csp.includes("default-src 'self'"));
   assert.ok(csp.includes("frame-ancestors 'none'"));
   assert.ok(csp.includes("object-src 'none'"));
   assert.ok(csp.includes('https://accounts.google.com'));
+
+  const studioCsp = buildContentSecurityPolicy({
+    env: { CSP_HEADER_VALUE: "frame-ancestors 'self' https://aistudio.google.com;" },
+  });
+  assert.ok(studioCsp.includes("frame-ancestors 'self' https://aistudio.google.com"));
 });
 
 test('Security: Prompt injection isolation wraps untrusted external data and neutralizes delimiter escapes', () => {

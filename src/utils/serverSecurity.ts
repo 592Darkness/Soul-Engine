@@ -204,11 +204,15 @@ export function buildContentSecurityPolicy(options?: {
     }
   }
 
+  const frameAncestors = env.CSP_HEADER_VALUE
+    ? env.CSP_HEADER_VALUE.trim().replace(/;$/, '')
+    : "frame-ancestors 'none'";
+
   const directives = [
     "default-src 'self'",
     "base-uri 'self'",
     "object-src 'none'",
-    "frame-ancestors 'none'",
+    frameAncestors,
     "script-src 'self' 'unsafe-inline' https://accounts.google.com https://apis.google.com",
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com https://accounts.google.com",
     "font-src 'self' https://fonts.gstatic.com data:",
@@ -230,7 +234,9 @@ export function createSecurityHeadersMiddleware(
   return (req: express.Request, res: express.Response, next: express.NextFunction) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('X-Frame-Options', 'DENY');
+    if (!env.CSP_HEADER_VALUE) {
+      res.setHeader('X-Frame-Options', 'DENY');
+    }
     res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), payment=()');
     res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     res.setHeader(
