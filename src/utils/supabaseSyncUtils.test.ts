@@ -32,6 +32,7 @@ import {
   deserializeSoulRow,
   hydrateBootCloudStateIntoLocal,
   hydrateCloudStateIntoLocal,
+  mergeChatMessagePreservingAudio,
   mergeMetadataPatchWithExistingSoulData,
   planLocalToCloudMigration,
   sanitizeUserSettingsForCloud,
@@ -52,9 +53,13 @@ import {
   type CloudStateSnapshot,
   type JoinedSupabaseSoulRow,
 } from './supabaseSyncUtils';
+import { mergeSoulBundleIntoState } from './soulCache';
 import {
+  insertMessage,
   isMergeSoulMetadataRpcMissingError,
   resetMergeSoulMetadataRpcCacheForTests,
+  resetMessagesAudioColumnsCacheForTests,
+  upsertMessagesBatch,
   upsertSoulMetadataOnly,
 } from '../services/supabaseStorageService';
 
@@ -962,4 +967,146 @@ test('upsertSoulMetadataOnly falls back to standard .update() on 404/PGRST202 an
   assert.equal(updatedPayloads[1]?.name, 'Aria Second Save');
 
   resetMergeSoulMetadataRpcCacheForTests();
+});
+
+test('upsertMessagesBatch and insertMessage retry without optional audio columns on 400/PGRST204 and cache session flag', async () => {
+  resetMessagesAudioColumnsCacheForTests();
+  const upsertAttempts: Array<Array<Record<string, unknown>>> = [];
+  let failAudioColumns = true;
+
+  const mockClient = {
+    from: () => ({
+      upsert: async (rowsOrRow: Array<Record<string, unknown>> | Record<string, unknown>) => {
+        const list = Array.isArray(rowsOrRow) ? rowsOrRow : [rowsOrRow];
+        upsertAttempts.push(list);
+        const hasAudioCols = list.some((r) => 'audio_url' in r || 'audio_duration' in r);
+        if (failAudioColumns && hasAudioCols) {
+          return {
+            error: {
+              status: 400,
+              code: 'PGRST204',
+              message: "Could not find the 'audio_url' column of 'messages' in the schema cache",
+            },
+          };
+        }
+        return { error: null };
+      },
+    }),
+  } as unknown as Parameters<typeof upsertMessagesBatch>[0];
+
+  const vnMsg = {
+    id: 'msg-vn-retry',
+    role: 'soul' as const,
+    speakerSoulId: 'soul-alpha',
+    variants: ['Voice note text still saved'],
+    activeVariantIndex: 0,
+    createdAt: 1700000030000,
+    voiceNote: {
+      audioUrl: 'https://cdn.example.com/voice-notes/soul-alpha/msg-vn-retry.wav',
+      durationSec: 4.8,
+      transcript: 'Voice note text still saved',
+      voiceName: 'Kore',
+    },
+  };
+
+  await upsertMessagesBatch(mockClient, 'user-123', [{ soulId: 'soul-alpha', msg: vnMsg }]);
+  assert.equal(upsertAttempts.length, 2);
+  assert.equal('audio_url' in upsertAttempts[0][0], true);
+  assert.equal('audio_url' in upsertAttempts[1][0], false);
+  assert.equal('audio_duration' in upsertAttempts[1][0], false);
+  assert.equal(upsertAttempts[1][0].content, 'Voice note text still saved');
+
+  // Subsequent insertMessage skips optional audio columns directly using cached session flag
+  await insertMessage(mockClient, 'user-123', 'soul-alpha', {
+    ...vnMsg,
+    id: 'msg-vn-retry-2',
+  });
+  assert.equal(upsertAttempts.length, 3);
+  assert.equal('audio_url' in upsertAttempts[2][0], false);
+
+  resetMessagesAudioColumnsCacheForTests();
+  failAudioColumns = false;
+  await insertMessage(mockClient, 'user-123', 'soul-alpha', {
+    ...vnMsg,
+    id: 'msg-vn-full',
+  });
+  assert.equal(upsertAttempts.length, 4);
+  assert.equal('audio_url' in upsertAttempts[3][0], true);
+  assert.equal(upsertAttempts[3][0].audio_duration, 4.8);
+});
+
+test('mergeChatMessagePreservingAudio, mergeSoulBundleIntoState & hydrateCloudStateIntoLocal never wipe local voice note audio', () => {
+  const soul = makeTestSoul({ id: 'soul-vn-keep', name: 'Aria' });
+  const localMsg = {
+    id: 'msg-local-vn',
+    role: 'soul' as const,
+    speakerSoulId: soul.id,
+    variants: ['Here is a voice note'],
+    activeVariantIndex: 0,
+    createdAt: 1700000040000,
+    audioUrl: 'blob:https://app.test/audio-123',
+    voiceNote: {
+      audioUrl: 'blob:https://app.test/audio-123',
+      audioDataUrl: 'data:audio/wav;base64,QUJD',
+      durationSec: 6.2,
+      transcript: 'Here is a voice note',
+      voiceName: 'Kore',
+    },
+  };
+
+  const remoteRowWithoutAudio = {
+    id: 'msg-local-vn',
+    role: 'soul' as const,
+    speakerSoulId: soul.id,
+    variants: ['Here is a voice note'],
+    activeVariantIndex: 0,
+    createdAt: 1700000040000,
+    audioUrl: undefined,
+    voiceNote: undefined,
+  };
+
+  const reconciled = mergeChatMessagePreservingAudio(localMsg, remoteRowWithoutAudio);
+  assert.equal(reconciled.audioUrl, 'blob:https://app.test/audio-123');
+  assert.equal(reconciled.voiceNote?.audioUrl, 'blob:https://app.test/audio-123');
+  assert.equal(reconciled.voiceNote?.audioDataUrl, 'data:audio/wav;base64,QUJD');
+  assert.equal(reconciled.voiceNote?.durationSec, 6.2);
+
+  const prevState: SoulEngineState = {
+    ...INITIAL_SOUL_ENGINE_STATE,
+    souls: [soul],
+    activeSoulId: soul.id,
+    threads: {
+      [soul.id]: [localMsg],
+    },
+  };
+
+  const bundleMerged = mergeSoulBundleIntoState(prevState, {
+    version: 1,
+    soulId: soul.id,
+    soul,
+    messages: [remoteRowWithoutAudio],
+    hasOlderMessages: false,
+    memories: [],
+    journals: [],
+    diaries: [],
+    calendarEvents: [],
+    branches: [],
+    cachedAt: 1700000045000,
+    mutationEpoch: 0,
+  });
+  assert.equal(bundleMerged.threads[soul.id][0].voiceNote?.audioDataUrl, 'data:audio/wav;base64,QUJD');
+  assert.equal(bundleMerged.threads[soul.id][0].voiceNote?.durationSec, 6.2);
+
+  const cloudHydrated = hydrateCloudStateIntoLocal(
+    {
+      souls: [soul],
+      threads: { [soul.id]: [remoteRowWithoutAudio] },
+      groups: [],
+      mindMaps: {},
+      settingsRow: null,
+    },
+    prevState
+  );
+  assert.equal(cloudHydrated.threads[soul.id][0].audioUrl, 'blob:https://app.test/audio-123');
+  assert.equal(cloudHydrated.threads[soul.id][0].voiceNote?.durationSec, 6.2);
 });

@@ -1,6 +1,12 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { getSupabaseClient, type UserProfileData } from './supabaseClient';
-import { getSafeLocalStorage, readSafeStorageItem, writeSafeStorageItem } from '../utils/safeStorage';
+import {
+  getSafeLocalStorage,
+  getSafeSessionStorage,
+  readSafeStorageItem,
+  removeSafeStorageItem,
+  writeSafeStorageItem,
+} from '../utils/safeStorage';
 import type {
   CalendarEvent,
   ChatBranch,
@@ -938,6 +944,31 @@ end $$;
 
 notify pgrst, 'reload schema';`;
 
+function createSupabaseSyncError(err: unknown, message: string): Error & {
+  code?: unknown;
+  status?: unknown;
+  statusCode?: unknown;
+  details?: unknown;
+  hint?: unknown;
+} {
+  const wrapped = new Error(message) as Error & {
+    code?: unknown;
+    status?: unknown;
+    statusCode?: unknown;
+    details?: unknown;
+    hint?: unknown;
+  };
+  if (err && typeof err === 'object') {
+    const rec = err as Record<string, unknown>;
+    if (rec.code !== undefined) wrapped.code = rec.code;
+    if (rec.status !== undefined) wrapped.status = rec.status;
+    if (rec.statusCode !== undefined) wrapped.statusCode = rec.statusCode;
+    if (rec.details !== undefined) wrapped.details = rec.details;
+    if (rec.hint !== undefined) wrapped.hint = rec.hint;
+  }
+  return wrapped;
+}
+
 async function withSupabaseRetry<T>(operation: () => Promise<T>, maxAttempts = 3): Promise<T> {
   let lastErr: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -947,18 +978,116 @@ async function withSupabaseRetry<T>(operation: () => Promise<T>, maxAttempts = 3
       lastErr = err;
       const classified = classifySupabaseSyncError(err);
       if (!classified.retryable || attempt >= maxAttempts) {
-        throw new Error(classified.message);
+        throw createSupabaseSyncError(err, classified.message);
       }
       const backoffMs = Math.min(4000, 350 * Math.pow(2, attempt - 1));
       await new Promise((r) => setTimeout(r, backoffMs));
     }
   }
-  throw new Error(classifySupabaseSyncError(lastErr).message);
+  throw createSupabaseSyncError(lastErr, classifySupabaseSyncError(lastErr).message);
 }
 
 function assertNoError(result: { error: unknown | null }) {
   if (result.error) {
     throw result.error;
+  }
+}
+
+const MESSAGES_AUDIO_COLS_UNSUPPORTED_SESSION_KEY =
+  'soul_engine_messages_audio_cols_unsupported_v1';
+const MESSAGES_SELECT_WITH_AUDIO =
+  'id, user_id, soul_id, role, content, voice_note, audio_url, audio_duration, data, created_at' as const;
+const MESSAGES_SELECT_LEGACY =
+  'id, user_id, soul_id, role, content, voice_note, data, created_at' as const;
+let messagesAudioColumnsSupported: boolean | null = null;
+
+function isMessagesAudioColumnsDisabledInSession(): boolean {
+  const session = getSafeSessionStorage();
+  if (!session) return false;
+  return readSafeStorageItem(session, MESSAGES_AUDIO_COLS_UNSUPPORTED_SESSION_KEY) === '1';
+}
+
+export function markMessagesAudioColumnsUnsupported(): void {
+  messagesAudioColumnsSupported = false;
+  writeSafeStorageItem(getSafeSessionStorage(), MESSAGES_AUDIO_COLS_UNSUPPORTED_SESSION_KEY, '1');
+}
+
+export function resetMessagesAudioColumnsCacheForTests(): void {
+  messagesAudioColumnsSupported = null;
+  removeSafeStorageItem(getSafeSessionStorage(), MESSAGES_AUDIO_COLS_UNSUPPORTED_SESSION_KEY);
+}
+
+function areMessagesAudioColumnsSupported(): boolean {
+  if (messagesAudioColumnsSupported === null && isMessagesAudioColumnsDisabledInSession()) {
+    messagesAudioColumnsSupported = false;
+  }
+  return messagesAudioColumnsSupported !== false;
+}
+
+export function isMessagesAudioColumnMismatchError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') {
+    const raw = String(err || '').toLowerCase();
+    return raw.includes('audio_url') || raw.includes('audio_duration') || raw.includes('pgrst204');
+  }
+  const e = err as {
+    code?: unknown;
+    status?: unknown;
+    statusCode?: unknown;
+    message?: unknown;
+    details?: unknown;
+    hint?: unknown;
+  };
+  const code = String(e.code || '').toUpperCase();
+  const status = Number(e.status ?? e.statusCode ?? 0);
+  const msg = `${String(e.message || '')} ${String(e.details || '')} ${String(e.hint || '')}`.toLowerCase();
+  return (
+    code === 'PGRST204' ||
+    code === '42703' ||
+    status === 400 ||
+    msg.includes('audio_url') ||
+    msg.includes('audio_duration') ||
+    msg.includes('pgrst204')
+  );
+}
+
+function stripOptionalAudioColumnsFromMessageRows(
+  rows: SupabaseMessageRow[]
+): Array<Omit<SupabaseMessageRow, 'audio_url' | 'audio_duration'>> {
+  return rows.map(({ audio_url: _u, audio_duration: _d, ...rest }) => rest);
+}
+
+async function upsertMessagesWithAudioFallback(
+  client: SupabaseClient,
+  rows: SupabaseMessageRow[]
+): Promise<void> {
+  if (!rows.length) return;
+  if (!areMessagesAudioColumnsSupported()) {
+    await upsertInChunks(
+      client,
+      'messages',
+      stripOptionalAudioColumnsFromMessageRows(rows),
+      'user_id,id'
+    );
+    return;
+  }
+
+  const hasAudioCols = rows.some(
+    (row) => row.audio_url !== undefined || row.audio_duration !== undefined
+  );
+  try {
+    await upsertInChunks(client, 'messages', rows, 'user_id,id');
+  } catch (err) {
+    if (hasAudioCols && isMessagesAudioColumnMismatchError(err)) {
+      await upsertInChunks(
+        client,
+        'messages',
+        stripOptionalAudioColumnsFromMessageRows(rows),
+        'user_id,id'
+      );
+      markMessagesAudioColumnsUnsupported();
+      return;
+    }
+    throw err;
   }
 }
 
@@ -1016,11 +1145,32 @@ export async function fetchUserCloudState(
         .select('id, user_id, name, category, data, created_at, updated_at')
         .eq('user_id', userId)
         .order('updated_at', { ascending: false }),
-      client
-        .from('messages')
-        .select('id, user_id, soul_id, role, content, voice_note, data, created_at')
-        .eq('user_id', userId)
-        .order('created_at', { ascending: true }),
+      (async () => {
+        const selectCols = areMessagesAudioColumnsSupported()
+          ? MESSAGES_SELECT_WITH_AUDIO
+          : MESSAGES_SELECT_LEGACY;
+        const primary = await client
+          .from('messages')
+          .select(selectCols)
+          .eq('user_id', userId)
+          .order('created_at', { ascending: true });
+        if (
+          primary.error &&
+          selectCols === MESSAGES_SELECT_WITH_AUDIO &&
+          isMessagesAudioColumnMismatchError(primary.error)
+        ) {
+          const fallback = await client
+            .from('messages')
+            .select(MESSAGES_SELECT_LEGACY)
+            .eq('user_id', userId)
+            .order('created_at', { ascending: true });
+          if (!fallback.error) {
+            markMessagesAudioColumnsUnsupported();
+          }
+          return fallback;
+        }
+        return primary;
+      })(),
       client
         .from('groups')
         .select('id, user_id, title, data, created_at, updated_at')
@@ -1096,7 +1246,7 @@ export async function fetchUserCloudState(
       .filter((s): s is Soul => Boolean(s));
 
     const threads: Record<string, ChatMessage[]> = {};
-    for (const row of (messagesRes.data || []) as SupabaseMessageRow[]) {
+    for (const row of (messagesRes.data || []) as unknown as SupabaseMessageRow[]) {
       const msg = deserializeMessageRow(row);
       if (!msg || !row.soul_id) continue;
       if (!threads[row.soul_id]) {
@@ -1197,20 +1347,40 @@ export async function fetchPaginatedSoulMessages(
 ): Promise<{ messages: ChatMessage[]; hasOlderMessages: boolean }> {
   const limit = Math.max(1, options?.limit ?? SOUL_LATEST_MESSAGES_LIMIT);
   return withSupabaseRetry(async () => {
-    let query = client
-      .from('messages')
-      .select('id, user_id, soul_id, role, content, voice_note, data, created_at')
-      .eq('user_id', userId)
-      .eq('soul_id', soulId);
+    const runSelect = async (
+      selectCols: typeof MESSAGES_SELECT_WITH_AUDIO | typeof MESSAGES_SELECT_LEGACY
+    ) => {
+      let query = client
+        .from('messages')
+        .select(selectCols)
+        .eq('user_id', userId)
+        .eq('soul_id', soulId);
 
-    if (options?.beforeCreatedAtIso) {
-      query = query.lt('created_at', options.beforeCreatedAtIso);
+      if (options?.beforeCreatedAtIso) {
+        query = query.lt('created_at', options.beforeCreatedAtIso);
+      }
+
+      return query.order('created_at', { ascending: false }).limit(limit + 1);
+    };
+
+    const selectCols = areMessagesAudioColumnsSupported()
+      ? MESSAGES_SELECT_WITH_AUDIO
+      : MESSAGES_SELECT_LEGACY;
+    let res = await runSelect(selectCols);
+    if (
+      res.error &&
+      selectCols === MESSAGES_SELECT_WITH_AUDIO &&
+      isMessagesAudioColumnMismatchError(res.error)
+    ) {
+      const fallbackRes = await runSelect(MESSAGES_SELECT_LEGACY);
+      if (!fallbackRes.error) {
+        markMessagesAudioColumnsUnsupported();
+      }
+      res = fallbackRes;
     }
-
-    const res = await query.order('created_at', { ascending: false }).limit(limit + 1);
     assertNoError(res);
 
-    const rawRows = (res.data || []) as SupabaseMessageRow[];
+    const rawRows = (res.data || []) as unknown as SupabaseMessageRow[];
     const hasOlderMessages = rawRows.length > limit;
     const pageRows = hasOlderMessages ? rawRows.slice(0, limit) : rawRows;
 
@@ -1458,7 +1628,7 @@ export async function runFirstTimeLocalMigration(
     childTasks.push(upsertInChunks(client, 'mind_maps', plan.mindMapsToUpsert, 'user_id,soul_id'));
   }
   if (plan.messagesToUpsert.length > 0) {
-    childTasks.push(upsertInChunks(client, 'messages', plan.messagesToUpsert, 'user_id,id'));
+    childTasks.push(upsertMessagesWithAudioFallback(client, plan.messagesToUpsert));
   }
   if (plan.groupMessagesToUpsert.length > 0) {
     childTasks.push(upsertInChunks(client, 'group_messages', plan.groupMessagesToUpsert, 'user_id,id'));
@@ -1502,6 +1672,17 @@ const MERGE_SOUL_METADATA_RETRY_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 let mergeSoulMetadataRpcSupported: boolean | null = null;
 
 function isMergeRpcDisabledInStorage(): boolean {
+  const session = getSafeSessionStorage();
+  if (session) {
+    const sessionRaw = readSafeStorageItem(session, MERGE_SOUL_METADATA_UNSUPPORTED_STORAGE_KEY);
+    if (sessionRaw) {
+      const ts = Number(sessionRaw);
+      if (Number.isFinite(ts) && Date.now() - ts < MERGE_SOUL_METADATA_RETRY_COOLDOWN_MS) {
+        return true;
+      }
+      removeSafeStorageItem(session, MERGE_SOUL_METADATA_UNSUPPORTED_STORAGE_KEY);
+    }
+  }
   const storage = getSafeLocalStorage();
   if (!storage) return false;
   try {
@@ -1520,20 +1701,23 @@ function isMergeRpcDisabledInStorage(): boolean {
 
 export function markMergeSoulMetadataRpcUnsupported(): void {
   mergeSoulMetadataRpcSupported = false;
+  const nowStr = String(Date.now());
+  writeSafeStorageItem(
+    getSafeSessionStorage(),
+    MERGE_SOUL_METADATA_UNSUPPORTED_STORAGE_KEY,
+    nowStr
+  );
   writeSafeStorageItem(
     getSafeLocalStorage(),
     MERGE_SOUL_METADATA_UNSUPPORTED_STORAGE_KEY,
-    String(Date.now())
+    nowStr
   );
 }
 
 export function resetMergeSoulMetadataRpcCacheForTests(): void {
   mergeSoulMetadataRpcSupported = null;
-  try {
-    getSafeLocalStorage()?.removeItem(MERGE_SOUL_METADATA_UNSUPPORTED_STORAGE_KEY);
-  } catch {
-    // ignore
-  }
+  removeSafeStorageItem(getSafeSessionStorage(), MERGE_SOUL_METADATA_UNSUPPORTED_STORAGE_KEY);
+  removeSafeStorageItem(getSafeLocalStorage(), MERGE_SOUL_METADATA_UNSUPPORTED_STORAGE_KEY);
 }
 
 export function isMergeSoulMetadataRpcMissingError(err: unknown): boolean {
@@ -1670,17 +1854,7 @@ export async function upsertMessagesBatch(
 ): Promise<void> {
   if (!items.length) return;
   const rows = items.map((item) => serializeMessageRow(userId, item.soulId, item.msg));
-  try {
-    await upsertInChunks(client, 'messages', rows, 'user_id,id');
-  } catch (err) {
-    const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-    if (msg.includes('audio_url') || msg.includes('audio_duration') || msg.includes('pgrst204')) {
-      const legacyRows = rows.map(({ audio_url: _u, audio_duration: _d, ...rest }) => rest);
-      await upsertInChunks(client, 'messages', legacyRows, 'user_id,id');
-      return;
-    }
-    throw err;
-  }
+  await upsertMessagesWithAudioFallback(client, rows);
 }
 
 export async function upsertGroupsBatch(
@@ -1793,10 +1967,7 @@ export async function insertMessage(
   msg: ChatMessage
 ): Promise<void> {
   const row = serializeMessageRow(userId, soulId, msg);
-  await withSupabaseRetry(async () => {
-    const res = await client.from('messages').upsert(row, { onConflict: 'user_id,id' });
-    assertNoError(res);
-  });
+  await upsertMessagesWithAudioFallback(client, [row]);
 }
 
 export async function upsertMessage(
@@ -1840,7 +2011,7 @@ export async function clearSoulMessages(
 
   if (replacementMessages.length > 0) {
     const rows = replacementMessages.map((m) => serializeMessageRow(userId, soulId, m));
-    await upsertInChunks(client, 'messages', rows, 'user_id,id');
+    await upsertMessagesWithAudioFallback(client, rows);
   }
 }
 
@@ -2270,7 +2441,7 @@ export async function syncFullBackupSnapshotToCloud(
     }
   }
   if (msgRows.length > 0) {
-    childTasks.push(upsertInChunks(client, 'messages', msgRows, 'user_id,id'));
+    childTasks.push(upsertMessagesWithAudioFallback(client, msgRows));
   }
 
   if (state.groups.length > 0) {

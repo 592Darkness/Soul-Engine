@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import {
   buildVoiceNotePromptDirective,
   computeWavDurationSecFromBase64,
+  createLeadingTimestampStreamSanitizer,
   extractVoiceNoteDirective,
   getVoiceNoteFrequencyProbability,
   isExplicitVoiceNoteRequest,
   normalizeVoiceNoteFrequency,
+  stripLeadingTimestampBracket,
   stripStreamingVoiceNoteMarker,
   stripVoiceNoteTags,
 } from './voiceNoteTriggers';
@@ -130,4 +132,36 @@ test('computeWavDurationSecFromBase64 calculates PCM WAV length accurately', () 
   const oneSecondWav = Buffer.alloc(48044, 0).toString('base64');
   assert.equal(computeWavDurationSecFromBase64(oneSecondWav, 24000), 1);
   assert.equal(computeWavDurationSecFromBase64(''), 0);
+});
+
+test('stripLeadingTimestampBracket removes echoed leading [HH:MM AM/PM] prefixes without touching normal brackets', () => {
+  assert.equal(stripLeadingTimestampBracket('[3:24 PM] Hey there!'), 'Hey there!');
+  assert.equal(stripLeadingTimestampBracket('[09:05 pm]Hey there!'), 'Hey there!');
+  assert.equal(stripLeadingTimestampBracket('[23:59] Still awake?'), 'Still awake?');
+  assert.equal(stripLeadingTimestampBracket('[23:59:12] Still awake?'), 'Still awake?');
+  assert.equal(stripLeadingTimestampBracket('  [9:05 AM]  [9:06 AM] Sorry'), 'Sorry');
+  assert.equal(stripLeadingTimestampBracket('[VOICE_NOTE]'), '[VOICE_NOTE]');
+  assert.equal(stripLeadingTimestampBracket('Meet me at [10:00 AM] sharp'), 'Meet me at [10:00 AM] sharp');
+});
+
+test('createLeadingTimestampStreamSanitizer strips chunked timestamp prefixes cleanly and leaves normal text unbuffered', () => {
+  const echoed = createLeadingTimestampStreamSanitizer();
+  const emitted: string[] = [];
+  for (const delta of ['[', '3:24', ' PM]', ' ', 'Hey', ' friend!']) {
+    const out = echoed.push(delta);
+    if (out) emitted.push(out);
+  }
+  const tail = echoed.flush();
+  if (tail) emitted.push(tail);
+  assert.equal(emitted.join(''), 'Hey friend!');
+
+  const immediate = createLeadingTimestampStreamSanitizer();
+  assert.equal(immediate.push('Hey'), 'Hey');
+  assert.equal(immediate.push(' [10:00 AM]'), ' [10:00 AM]');
+  assert.equal(immediate.flush(), '');
+
+  const bracket = createLeadingTimestampStreamSanitizer();
+  assert.equal(bracket.push('['), '');
+  assert.equal(bracket.push('VOICE_NOTE] hi'), '[VOICE_NOTE] hi');
+  assert.equal(bracket.flush(), '');
 });

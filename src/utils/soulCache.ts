@@ -9,6 +9,7 @@ import type {
   SoulEngineState,
 } from '../types/soul';
 import { getSafeLocalStorage } from './safeStorage';
+import { mergeMessageListPreservingAudio } from './messageMerge';
 
 export const SOUL_SWR_CACHE_PREFIX = 'soul_engine_swr_v1_';
 export const SOUL_SWR_INDEX_PREFIX = 'soul_engine_swr_idx_v1_';
@@ -315,7 +316,7 @@ export function mergeSoulBundleIntoState(
     : [bundle.soul, ...prevState.souls];
 
   const existingThread = prevState.threads[bundle.soulId] || [];
-  let mergedMessages = [...bundle.messages].sort((a, b) => a.createdAt - b.createdAt);
+  let mergedMessages = mergeMessageListPreservingAudio(existingThread, bundle.messages);
 
   if (options?.preserveAlreadyLoadedOlderMessages && existingThread.length > mergedMessages.length) {
     const oldestFreshTs = mergedMessages[0]?.createdAt ?? Number.POSITIVE_INFINITY;

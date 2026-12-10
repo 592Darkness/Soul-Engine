@@ -133,3 +133,92 @@ export function computeWavDurationSecFromBase64(base64Audio: string, sampleRate 
     return 0;
   }
 }
+
+const LEADING_TIMESTAMP_BRACKET_RE =
+  /^\s*(?:\[\d{1,2}:\d{2}(?::\d{2})?\s*(?:AM|PM)?\]\s*)+/i;
+const PARTIAL_LEADING_TIMESTAMP_RE =
+  /^\[\d{0,2}(?::\d{0,2}(?::\d{0,2})?)?(?:\s*(?:A|P|AM|PM)?)?$/i;
+
+/**
+ * Removes echoed leading `[HH:MM AM/PM]` or `[HH:MM]` bracketed timestamp
+ * prefixes injected from conversation history before saving or displaying.
+ */
+export function stripLeadingTimestampBracket(rawText: string): string {
+  if (!rawText) return '';
+  if (!LEADING_TIMESTAMP_BRACKET_RE.test(rawText)) {
+    return rawText;
+  }
+  return rawText.replace(LEADING_TIMESTAMP_BRACKET_RE, '');
+}
+
+/**
+ * Buffers only the first few characters of a streamed reply when it begins with
+ * `[` so an echoed `[HH:MM AM/PM] ` prefix can be stripped before streaming to UI.
+ * Normal replies flush with zero buffering delay.
+ */
+export function createLeadingTimestampStreamSanitizer(): {
+  push: (delta: string) => string;
+  flush: () => string;
+} {
+  let resolved = false;
+  let buffer = '';
+
+  return {
+    push(delta: string): string {
+      if (!delta) return '';
+      if (resolved) return delta;
+
+      buffer += delta;
+      const trimmedStart = buffer.replace(/^\s+/, '');
+      if (!trimmedStart) {
+        if (buffer.length >= 8) {
+          resolved = true;
+          const out = buffer;
+          buffer = '';
+          return out;
+        }
+        return '';
+      }
+
+      if (!trimmedStart.startsWith('[')) {
+        resolved = true;
+        const out = buffer;
+        buffer = '';
+        return out;
+      }
+
+      if (LEADING_TIMESTAMP_BRACKET_RE.test(buffer)) {
+        const after = stripLeadingTimestampBracket(buffer);
+        // If only the timestamp + spaces arrived so far (or another bracket is starting), wait briefly up to 36 chars
+        if (after.length > 0 && !after.startsWith('[')) {
+          resolved = true;
+          buffer = '';
+          return after;
+        }
+        if (buffer.length >= 36) {
+          resolved = true;
+          buffer = '';
+          return after;
+        }
+        return '';
+      }
+
+      // If no closing bracket yet, keep buffering ONLY while it could still be `[HH:MM(:SS) AM/PM]`
+      if (!trimmedStart.includes(']') && PARTIAL_LEADING_TIMESTAMP_RE.test(trimmedStart) && buffer.length < 24) {
+        return '';
+      }
+
+      resolved = true;
+      const out = buffer;
+      buffer = '';
+      return out;
+    },
+    flush(): string {
+      if (resolved || !buffer) return '';
+      resolved = true;
+      const out = stripLeadingTimestampBracket(buffer);
+      buffer = '';
+      return out;
+    },
+  };
+}

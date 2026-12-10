@@ -22,7 +22,18 @@ import {
 import { normalizeMindMap } from './mindMapEngine';
 import { getActiveMessageText } from './memoryEngine';
 import { mergeSoulBundleIntoState, type HydratedSoulBundle } from './soulCache';
+import {
+  mergeChatMessagePreservingAudio,
+  mergeMessageListPreservingAudio,
+  mergeVoiceNotePreservingAudio,
+} from './messageMerge';
 import { normalizeVoiceNoteFrequency } from './voiceNoteTriggers';
+
+export {
+  mergeChatMessagePreservingAudio,
+  mergeMessageListPreservingAudio,
+  mergeVoiceNotePreservingAudio,
+};
 
 export interface SupabaseProfileRow {
   id: string;
@@ -1135,11 +1146,19 @@ export function hydrateCloudStateIntoLocal(
       ? mergeById(remote.branches, remoteSettings?.branches || [])
       : (remoteSettings?.branches ?? localState.branches);
 
+  const mergedThreads: Record<string, ChatMessage[]> = {};
+  for (const [soulId, remoteMsgs] of Object.entries(remote.threads || {})) {
+    mergedThreads[soulId] = mergeMessageListPreservingAudio(
+      localState.threads[soulId] || [],
+      remoteMsgs
+    );
+  }
+
   return {
     ...localState,
     souls,
     activeSoulId,
-    threads: remote.threads,
+    threads: mergedThreads,
     groups: remote.groups,
     activeGroupId,
     personas,

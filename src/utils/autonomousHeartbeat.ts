@@ -60,6 +60,7 @@ import {
 import {
   extractVoiceNoteDirective,
   normalizeVoiceNoteFrequency,
+  stripLeadingTimestampBracket,
 } from './voiceNoteTriggers';
 import { getCachedWorkspaceSnapshotForUser } from './workspacePoller';
 import {
@@ -119,9 +120,10 @@ export function resolveAutonomousOutreachTextAndVoiceTrigger(params: {
   hasVoiceNoteTag: boolean;
   shouldSynthesizeVoiceNote: boolean;
 } {
-  const { isVoiceNote: hasVoiceNoteTag, cleanText } = extractVoiceNoteDirective(
+  const { isVoiceNote: hasVoiceNoteTag, cleanText: rawCleanText } = extractVoiceNoteDirective(
     (params.rawText || '').trim()
   );
+  const cleanText = stripLeadingTimestampBracket(rawCleanText).trim();
   const voiceProb = getAutonomousVoiceNoteProbability(params.voiceNoteFrequency);
   const roll = typeof params.randomRoll === 'number' ? params.randomRoll : Math.random();
   const shouldSynthesizeVoiceNote =

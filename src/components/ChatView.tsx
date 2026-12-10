@@ -35,6 +35,7 @@ import {
   getVoiceNoteFrequencyProbability,
   isExplicitVoiceNoteRequest,
   normalizeVoiceNoteFrequency,
+  stripLeadingTimestampBracket,
   stripStreamingVoiceNoteMarker,
   stripVoiceNoteTags,
 } from '../utils/voiceNoteTriggers';
@@ -851,7 +852,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           setRetryStatus(null);
           const idx = partial.indexOf('[[PROPOSED_ACTION');
           const visible = idx >= 0 ? partial.slice(0, idx).trimEnd() : partial;
-          setStreamingText(stripStreamingVoiceNoteMarker(visible));
+          setStreamingText(stripLeadingTimestampBracket(stripStreamingVoiceNoteMarker(visible)));
         },
         onRetryStatus: (st) => setRetryStatus(st),
       });
@@ -861,9 +862,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
         resolveSoulPermissions(speaker)
       );
       const { isVoiceNote: modelRequestedVoiceNote, cleanText: strippedVoiceText } =
-        extractVoiceNoteDirective(cleanText);
+        extractVoiceNoteDirective(stripLeadingTimestampBracket(cleanText));
       const cleanReply =
-        strippedVoiceText ||
+        stripLeadingTimestampBracket(strippedVoiceText).trim() ||
         (proposals.length > 0 ? 'Proposed a Workspace action below for your approval.' : '');
       if (!cleanReply) {
         throw new Error('The model returned an empty reply. Please try again.');
@@ -885,7 +886,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
       let voiceNoteAttachment: ChatMessage['voiceNote'] | undefined = serverVoiceNote
         ? {
             ...serverVoiceNote,
-            transcript: stripVoiceNoteTags(serverVoiceNote.transcript || cleanReply),
+            transcript: stripLeadingTimestampBracket(
+              stripVoiceNoteTags(serverVoiceNote.transcript || cleanReply)
+            ),
           }
         : undefined;
       if (!voiceNoteAttachment && shouldGenerateVoiceNote && !signal.aborted) {
@@ -2172,7 +2175,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
         {messages.map((msg, idx) => {
           const isUser = msg.role === 'user';
           const speaker = (msg.speakerSoulId && soulsById[msg.speakerSoulId]) || fallbackSoul;
-          const activeText = stripVoiceNoteTags(getActiveMessageText(msg));
+          const rawActiveText = stripVoiceNoteTags(getActiveMessageText(msg));
+          const activeText = isUser ? rawActiveText : stripLeadingTimestampBracket(rawActiveText);
           const isEditing = editingId === msg.id;
           const canRetryMessage = isUser && idx > lastSoulMessageIndex;
           const isActionMenuOpen = actionMenuMsgId === msg.id && canRetryMessage && !isEditing;
@@ -2442,7 +2446,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
                               id={msg.id}
                               src={voiceNoteSrc}
                               durationSec={voiceNoteData.durationSec}
-                              transcript={stripVoiceNoteTags(voiceNoteData.transcript || activeText)}
+                              transcript={
+                                isUser
+                                  ? stripVoiceNoteTags(voiceNoteData.transcript || activeText)
+                                  : stripLeadingTimestampBracket(
+                                      stripVoiceNoteTags(voiceNoteData.transcript || activeText)
+                                    )
+                              }
                               voiceName={voiceNoteData.voiceName}
                               title={`${speaker?.name || 'Soul'} Voice Note`}
                               isUserBubble={isUser}

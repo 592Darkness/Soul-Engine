@@ -67,6 +67,10 @@ import {
   validateChatRequestPayload,
   verifyOAuthStateToken,
 } from './src/utils/serverSecurity';
+import {
+  createLeadingTimestampStreamSanitizer,
+  stripLeadingTimestampBracket,
+} from './src/utils/voiceNoteTriggers';
 
 dotenv.config();
 
@@ -641,6 +645,8 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
         },
       });
 
+      const timestampSanitizer = createLeadingTimestampStreamSanitizer();
+
       for await (const chunk of stream) {
         if (clientClosed) break;
         const chunkReason =
@@ -650,10 +656,19 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
           finishReason = String(chunkReason);
         }
         if (chunk.text) {
-          fullText += chunk.text;
-          sendEvent({ chunk: chunk.text });
+          const sanitizedDelta = timestampSanitizer.push(chunk.text);
+          if (sanitizedDelta) {
+            fullText += sanitizedDelta;
+            sendEvent({ chunk: sanitizedDelta });
+          }
         }
         collectGroundingSources(chunk.candidates);
+      }
+
+      const flushedRemainder = timestampSanitizer.flush();
+      if (flushedRemainder && !clientClosed) {
+        fullText += flushedRemainder;
+        sendEvent({ chunk: flushedRemainder });
       }
     };
 
@@ -739,7 +754,7 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
         finishReason = String(responseReason);
       }
 
-      const fallbackText = extractResponseText(fallbackResponse).trim();
+      const fallbackText = stripLeadingTimestampBracket(extractResponseText(fallbackResponse)).trim();
       if (fallbackText) {
         fullText = fallbackText;
         sendEvent({ chunk: fallbackText });
@@ -1361,7 +1376,7 @@ app.post('/api/soul/thought', aiRateLimit, async (req, res) => {
       { signal: ac.signal }
     );
 
-    res.json({ message: (response.text || '').trim() });
+    res.json({ message: stripLeadingTimestampBracket((response.text || '').trim()).trim() });
   } catch (err) {
     const formatted = formatApiError(err);
     res.status(formatted.status).json({ error: formatted.message });

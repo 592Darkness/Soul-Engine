@@ -71,6 +71,7 @@ import {
   deserializeMessageRow,
   hydrateBootCloudStateIntoLocal,
   hydrateCloudStateIntoLocal,
+  mergeChatMessagePreservingAudio,
   sanitizeUserSettingsForCloud,
   type SupabaseMessageRow,
 } from '../utils/supabaseSyncUtils';
@@ -691,24 +692,33 @@ export function useSoulEngineStore(
       .on(
         'postgres_changes',
         {
-          event: 'INSERT',
+          event: '*',
           schema: 'public',
           table: 'messages',
           filter: `user_id=eq.${userId}`,
         },
         (payload) => {
+          if (payload.eventType === 'DELETE') return;
           const row = payload.new as Partial<SupabaseMessageRow> | null;
           if (!row) return;
           const soulId = String(row.soul_id || '').trim();
           const incoming = deserializeMessageRow(row);
           if (!soulId || !incoming) return;
 
-          const existingThread = stateRef.current.threads[soulId] || [];
-          if (existingThread.some((m) => m.id === incoming.id)) return;
-
           const next = commitState((prev) => {
             const current = prev.threads[soulId] || [];
-            if (current.some((m) => m.id === incoming.id)) return prev;
+            const existingIdx = current.findIndex((m) => m.id === incoming.id);
+            if (existingIdx >= 0) {
+              const reconciled = mergeChatMessagePreservingAudio(current[existingIdx], incoming);
+              const updatedThread = current.map((m, i) => (i === existingIdx ? reconciled : m));
+              return {
+                ...prev,
+                threads: {
+                  ...prev.threads,
+                  [soulId]: updatedThread,
+                },
+              };
+            }
             const merged = [...current, incoming].sort((a, b) => a.createdAt - b.createdAt);
             return {
               ...prev,
@@ -844,14 +854,27 @@ export function useSoulEngineStore(
         if (page.messages.length > 0) {
           updatedState = commitState((prev) => {
             const existing = prev.threads[soulId] || [];
-            const seen = new Set(existing.map((m) => m.id));
-            const older = page.messages.filter((m) => !seen.has(m.id));
-            if (older.length === 0) return prev;
+            const byId = new Map(existing.map((m) => [m.id, m]));
+            let changed = false;
+            for (const msg of page.messages) {
+              const prevMsg = byId.get(msg.id);
+              if (prevMsg) {
+                const mergedMsg = mergeChatMessagePreservingAudio(prevMsg, msg);
+                if (mergedMsg !== prevMsg) {
+                  byId.set(msg.id, mergedMsg);
+                  changed = true;
+                }
+              } else {
+                byId.set(msg.id, msg);
+                changed = true;
+              }
+            }
+            if (!changed) return prev;
             return {
               ...prev,
               threads: {
                 ...prev.threads,
-                [soulId]: [...older, ...existing].sort((a, b) => a.createdAt - b.createdAt),
+                [soulId]: Array.from(byId.values()).sort((a, b) => a.createdAt - b.createdAt),
               },
             };
           });
