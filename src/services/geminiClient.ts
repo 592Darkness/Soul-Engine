@@ -134,11 +134,15 @@ export interface CleanGeminiTurn {
 export function serializeChatContentsForApi(
   rawContents: Array<{
     role?: string;
+    content?: unknown;
+    text?: unknown;
     parts?:
       | string
       | Record<string, unknown>
       | Array<
           | string
+          | null
+          | undefined
           | {
               text?: string;
               thought?: unknown;
@@ -155,18 +159,50 @@ export function serializeChatContentsForApi(
   if (Array.isArray(rawContents)) {
     for (const turn of rawContents) {
       if (!turn) continue;
+      if (typeof turn === 'string') {
+        const cleanText = String(turn).replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim();
+        if (cleanText) {
+          const last = cleaned[cleaned.length - 1];
+          if (last && last.role === 'user') {
+            last.parts.push({ text: cleanText });
+          } else {
+            cleaned.push({ role: 'user', parts: [{ text: cleanText }] });
+          }
+        }
+        continue;
+      }
+
+      const rawRole = typeof turn.role === 'string' ? turn.role.trim().toLowerCase() : 'user';
+      if (rawRole === 'system' || rawRole === 'developer') {
+        continue;
+      }
+      const role: 'user' | 'model' =
+        rawRole === 'model' || rawRole === 'assistant' || rawRole === 'soul' ? 'model' : 'user';
+
+      const rawSource =
+        turn.parts !== undefined && turn.parts !== null
+          ? turn.parts
+          : turn.content !== undefined && turn.content !== null
+            ? turn.content
+            : turn.text !== undefined && turn.text !== null
+              ? turn.text
+              : undefined;
+
       const rawParts =
-        typeof turn.parts === 'string'
-          ? [{ text: turn.parts }]
-          : Array.isArray(turn.parts)
-            ? turn.parts
-            : turn.parts && typeof turn.parts === 'object'
-              ? [turn.parts]
-              : [];
+        rawSource === undefined
+          ? []
+          : typeof rawSource === 'string'
+            ? [{ text: rawSource }]
+            : Array.isArray(rawSource)
+              ? rawSource
+              : typeof rawSource === 'object'
+                ? [rawSource]
+                : [];
 
       const validParts: CleanGeminiPart[] = [];
 
       for (const rawPart of rawParts) {
+        if (rawPart === null || rawPart === undefined) continue;
         if (typeof rawPart === 'string') {
           const cleanText = rawPart.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim();
           if (cleanText) {
@@ -174,7 +210,7 @@ export function serializeChatContentsForApi(
           }
           continue;
         }
-        if (!rawPart || typeof rawPart !== 'object' || Array.isArray(rawPart)) continue;
+        if (typeof rawPart !== 'object' || Array.isArray(rawPart)) continue;
         const p = rawPart as Record<string, unknown>;
         if (p.thought === true || (typeof p.thought === 'string' && p.thought.length > 0)) {
           continue;
@@ -198,7 +234,6 @@ export function serializeChatContentsForApi(
 
       if (validParts.length === 0) continue;
 
-      const role: 'user' | 'model' = turn.role === 'model' ? 'model' : 'user';
       const last = cleaned[cleaned.length - 1];
       if (last && last.role === role) {
         last.parts.push(...validParts);
@@ -212,11 +247,15 @@ export function serializeChatContentsForApi(
     cleaned.unshift({ role: 'user', parts: [{ text: 'Hey' }] });
   }
 
-  if (cleaned.length === 0 && typeof fallbackUserMessage === 'string') {
-    const cleanFallback = fallbackUserMessage.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim();
-    if (cleanFallback) {
-      cleaned.push({ role: 'user', parts: [{ text: cleanFallback }] });
-    }
+  const cleanFallback =
+    typeof fallbackUserMessage === 'string'
+      ? fallbackUserMessage.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim()
+      : '';
+
+  if (cleaned.length === 0 && cleanFallback) {
+    cleaned.push({ role: 'user', parts: [{ text: cleanFallback }] });
+  } else if (cleaned.length > 0 && cleaned[cleaned.length - 1].role !== 'user' && cleanFallback) {
+    cleaned.push({ role: 'user', parts: [{ text: cleanFallback }] });
   }
 
   return cleaned;

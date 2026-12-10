@@ -870,8 +870,10 @@ export function buildSoulSystemInstruction(params: {
 
 export function normalizeConversationContents(
   turns: Array<{
-    role: 'user' | 'model';
-    parts: Array<{
+    role: 'user' | 'model' | string;
+    content?: unknown;
+    text?: unknown;
+    parts?: Array<{
       text?: string;
       thought?: unknown;
       thoughtSignature?: unknown;
@@ -890,13 +892,27 @@ export function normalizeConversationContents(
 
   for (const turn of turns) {
     if (!turn) continue;
+    const rawRole = typeof turn.role === 'string' ? turn.role.trim().toLowerCase() : 'user';
+    if (rawRole === 'system' || rawRole === 'developer') continue;
+    const role: 'user' | 'model' =
+      rawRole === 'model' || rawRole === 'assistant' || rawRole === 'soul' ? 'model' : 'user';
+
+    const rawSource =
+      turn.parts !== undefined && turn.parts !== null
+        ? turn.parts
+        : turn.content !== undefined && turn.content !== null
+          ? turn.content
+          : turn.text !== undefined && turn.text !== null
+            ? turn.text
+            : undefined;
+
     const rawParts: unknown[] =
-      typeof turn.parts === 'string'
-        ? [{ text: turn.parts }]
-        : Array.isArray(turn.parts)
-          ? turn.parts
-          : turn.parts && typeof turn.parts === 'object'
-            ? [turn.parts]
+      typeof rawSource === 'string'
+        ? [{ text: rawSource }]
+        : Array.isArray(rawSource)
+          ? rawSource
+          : rawSource && typeof rawSource === 'object'
+            ? [rawSource]
             : [];
     if (rawParts.length === 0) continue;
 
@@ -904,12 +920,13 @@ export function normalizeConversationContents(
       [];
 
     for (const rawPart of rawParts) {
+      if (rawPart === null || rawPart === undefined) continue;
       if (typeof rawPart === 'string') {
         const cleanText = rawPart.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim();
         if (cleanText) validParts.push({ text: cleanText });
         continue;
       }
-      if (!rawPart || typeof rawPart !== 'object' || Array.isArray(rawPart)) continue;
+      if (typeof rawPart !== 'object' || Array.isArray(rawPart)) continue;
       const p = rawPart as {
         text?: unknown;
         thought?: unknown;
@@ -947,7 +964,6 @@ export function normalizeConversationContents(
 
     if (validParts.length === 0) continue;
 
-    const role: 'user' | 'model' = turn.role === 'model' ? 'model' : 'user';
     const last = normalized[normalized.length - 1];
     if (last && last.role === role) {
       last.parts.push(...validParts);

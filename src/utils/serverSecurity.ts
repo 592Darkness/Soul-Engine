@@ -522,13 +522,55 @@ function buildChatPayloadDebugShape(body: unknown, rawTurns?: unknown[]): ChatPa
   };
 }
 
+function collectTurnPartKeys(turn: unknown): string[] {
+  if (!turn || typeof turn !== 'object' || Array.isArray(turn)) return [];
+  const turnRec = turn as Record<string, unknown>;
+  const rawSource =
+    turnRec.parts !== undefined && turnRec.parts !== null
+      ? turnRec.parts
+      : turnRec.content !== undefined && turnRec.content !== null
+        ? turnRec.content
+        : turnRec.text;
+  const partsArr = Array.isArray(rawSource)
+    ? rawSource
+    : rawSource !== undefined && rawSource !== null
+      ? [rawSource]
+      : [];
+  const keys = new Set<string>();
+  for (const part of partsArr.slice(0, 16)) {
+    if (part && typeof part === 'object' && !Array.isArray(part)) {
+      for (const k of Object.keys(part as Record<string, unknown>)) {
+        keys.add(k);
+      }
+    } else if (part !== undefined) {
+      keys.add(`_${describeValueType(part)}`);
+    }
+  }
+  return Array.from(keys);
+}
+
+function formatTurnDiagnostic(params: {
+  totalTurns: number;
+  lastRole: string;
+  partKeys: string[];
+}): string {
+  const keysLabel = params.partKeys.length > 0 ? params.partKeys.join(',') : 'none';
+  return `(totalTurns=${params.totalTurns}, lastRole=${params.lastRole || 'none'}, partKeys=${keysLabel})`;
+}
+
 function extractRawConversationTurns(
   record: Record<string, unknown>
 ): { ok: true; rawTurns: unknown[] } | { ok: false; error: string } {
   const hasNonEmptyContents =
     record.contents !== undefined &&
     record.contents !== null &&
-    !(Array.isArray(record.contents) && record.contents.length === 0 && record.message !== undefined);
+    !(
+      Array.isArray(record.contents) &&
+      record.contents.length === 0 &&
+      (record.messages !== undefined ||
+        record.history !== undefined ||
+        record.message !== undefined)
+    );
 
   if (hasNonEmptyContents) {
     if (typeof record.contents === 'string') {
@@ -543,52 +585,108 @@ function extractRawConversationTurns(
     if (typeof record.contents === 'object') {
       return { ok: true, rawTurns: [record.contents] };
     }
-    return { ok: false, error: 'Conversation contents are required.' };
+    return {
+      ok: false,
+      error: `Invalid conversation turn parts: unsupported contents type ${describeValueType(record.contents)} (totalTurns=0, lastRole=none, partKeys=none)`,
+    };
+  }
+
+  if (record.messages !== undefined && record.messages !== null) {
+    const turns: unknown[] = [];
+    if (typeof record.messages === 'string') {
+      turns.push({ role: 'user', parts: [{ text: record.messages }] });
+    } else if (Array.isArray(record.messages)) {
+      turns.push(...record.messages);
+    } else if (typeof record.messages === 'object') {
+      turns.push(record.messages);
+    } else {
+      return {
+        ok: false,
+        error: `Invalid conversation turn parts: unsupported messages type ${describeValueType(record.messages)} (totalTurns=0, lastRole=none, partKeys=none)`,
+      };
+    }
+    if (record.message !== undefined && record.message !== null) {
+      turns.push(
+        typeof record.message === 'string'
+          ? { role: 'user', parts: [{ text: record.message }] }
+          : record.message
+      );
+    }
+    return { ok: true, rawTurns: turns };
   }
 
   if (record.history !== undefined || record.message !== undefined) {
     const turns: unknown[] = [];
-    if (record.history !== undefined) {
+    if (record.history !== undefined && record.history !== null) {
       if (!Array.isArray(record.history)) {
-        return { ok: false, error: 'Conversation contents are required.' };
+        return {
+          ok: false,
+          error: `Invalid conversation turn parts: history must be an array (totalTurns=0, lastRole=none, partKeys=none)`,
+        };
       }
       turns.push(...record.history);
     }
-    if (record.message !== undefined) {
+    if (record.message !== undefined && record.message !== null) {
       if (typeof record.message === 'string') {
         turns.push({ role: 'user', parts: [{ text: record.message }] });
       } else if (Array.isArray(record.message)) {
         turns.push({ role: 'user', parts: record.message });
-      } else if (record.message && typeof record.message === 'object') {
+      } else if (typeof record.message === 'object') {
         const msgRec = record.message as Record<string, unknown>;
-        if ('parts' in msgRec || 'role' in msgRec) {
+        if ('parts' in msgRec || 'content' in msgRec || 'role' in msgRec || 'text' in msgRec) {
           turns.push({
             role: msgRec.role ?? 'user',
-            parts:
-              msgRec.parts !== undefined
-                ? msgRec.parts
-                : typeof msgRec.text === 'string'
-                  ? [{ text: msgRec.text }]
-                  : [],
+            ...(msgRec.parts !== undefined ? { parts: msgRec.parts } : {}),
+            ...(msgRec.content !== undefined ? { content: msgRec.content } : {}),
+            ...(msgRec.text !== undefined ? { text: msgRec.text } : {}),
           });
         } else {
           turns.push({ role: 'user', parts: [msgRec] });
         }
       } else {
-        return { ok: false, error: 'Invalid conversation turn parts.' };
+        return {
+          ok: false,
+          error: `Invalid conversation turn parts: unsupported message type ${describeValueType(record.message)} (totalTurns=${turns.length}, lastRole=user, partKeys=none)`,
+        };
       }
     }
     return { ok: true, rawTurns: turns };
   }
 
-  return { ok: false, error: 'Conversation contents are required.' };
+  return {
+    ok: false,
+    error:
+      'Invalid conversation turn parts: missing contents, messages, or history (totalTurns=0, lastRole=none, partKeys=none)',
+  };
+}
+
+function normalizeTurnRole(
+  rawRole: unknown
+): { action: 'keep'; role: 'user' | 'model' } | { action: 'drop' } | { action: 'invalid'; label: string } {
+  if (rawRole === undefined || rawRole === null) {
+    return { action: 'invalid', label: describeValueType(rawRole) };
+  }
+  if (typeof rawRole !== 'string') {
+    return { action: 'invalid', label: describeValueType(rawRole) };
+  }
+  const lowered = rawRole.trim().toLowerCase();
+  if (lowered === 'system' || lowered === 'developer') {
+    return { action: 'drop' };
+  }
+  if (lowered === 'user' || lowered === 'human') {
+    return { action: 'keep', role: 'user' };
+  }
+  if (lowered === 'model' || lowered === 'assistant' || lowered === 'soul') {
+    return { action: 'keep', role: 'model' };
+  }
+  return { action: 'invalid', label: lowered || 'empty' };
 }
 
 export function validateChatRequestPayload(body: unknown): ChatRequestValidationResult {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return {
       valid: false,
-      error: 'Request body must be a JSON object.',
+      error: `Request body must be a JSON object (bodyType=${describeValueType(body)}).`,
       debugShape: buildChatPayloadDebugShape(body),
     };
   }
@@ -597,6 +695,7 @@ export function validateChatRequestPayload(body: unknown): ChatRequestValidation
 
   if (
     record.systemInstruction !== undefined &&
+    record.systemInstruction !== null &&
     (typeof record.systemInstruction !== 'string' || record.systemInstruction.length > 60000)
   ) {
     return {
@@ -606,7 +705,7 @@ export function validateChatRequestPayload(body: unknown): ChatRequestValidation
     };
   }
 
-  if (record.soulId !== undefined && typeof record.soulId !== 'string') {
+  if (record.soulId !== undefined && record.soulId !== null && typeof record.soulId !== 'string') {
     return {
       valid: false,
       error: 'Invalid soulId parameter.',
@@ -625,11 +724,21 @@ export function validateChatRequestPayload(body: unknown): ChatRequestValidation
 
   const rawTurns = extracted.rawTurns;
   const debugShape = buildChatPayloadDebugShape(body, rawTurns);
+  const lastRawTurn = rawTurns[rawTurns.length - 1];
+  const lastRawRole =
+    lastRawTurn && typeof lastRawTurn === 'object' && !Array.isArray(lastRawTurn)
+      ? String((lastRawTurn as Record<string, unknown>).role ?? 'none')
+      : describeValueType(lastRawTurn);
+  const lastRawPartKeys = collectTurnPartKeys(lastRawTurn);
 
   if (rawTurns.length === 0) {
     return {
       valid: false,
-      error: 'Conversation contents are required.',
+      error: `Invalid conversation turn parts: empty turn list ${formatTurnDiagnostic({
+        totalTurns: 0,
+        lastRole: 'none',
+        partKeys: [],
+      })}`,
       debugShape,
     };
   }
@@ -644,47 +753,91 @@ export function validateChatRequestPayload(body: unknown): ChatRequestValidation
   let imageCount = 0;
   let totalImageBytes = 0;
   const preMergedTurns: NormalizedChatTurn[] = [];
+  let explicitFinalEmptyUser = false;
 
   for (let turnIdx = 0; turnIdx < rawTurns.length; turnIdx += 1) {
     const turn = rawTurns[turnIdx];
+    const isFinalRawTurn = turnIdx === rawTurns.length - 1;
+
+    if (typeof turn === 'string') {
+      const cleanText = turn.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim();
+      if (cleanText.length > 0) {
+        preMergedTurns.push({ role: 'user', parts: [{ text: cleanText }] });
+      } else if (isFinalRawTurn) {
+        explicitFinalEmptyUser = true;
+      }
+      continue;
+    }
+
     if (!turn || typeof turn !== 'object' || Array.isArray(turn)) {
       return {
         valid: false,
-        error: 'Each conversation turn must be an object.',
+        error: `Invalid conversation turn parts: turn ${turnIdx} is ${describeValueType(turn)} ${formatTurnDiagnostic({
+          totalTurns: rawTurns.length,
+          lastRole: lastRawRole,
+          partKeys: lastRawPartKeys,
+        })}`,
         debugShape,
       };
     }
 
     const turnRec = turn as Record<string, unknown>;
-    if (turnRec.role !== 'user' && turnRec.role !== 'model') {
+    const roleResult = normalizeTurnRole(turnRec.role);
+    if (roleResult.action === 'drop') {
+      continue;
+    }
+    if (roleResult.action === 'invalid') {
       return {
         valid: false,
-        error: 'Invalid conversation turn role.',
+        error: `Invalid conversation turn role: unsupported role "${roleResult.label}" at turn ${turnIdx} ${formatTurnDiagnostic({
+          totalTurns: rawTurns.length,
+          lastRole: lastRawRole,
+          partKeys: collectTurnPartKeys(turnRec),
+        })}`,
         debugShape,
       };
     }
 
+    const normalizedRole = roleResult.role;
+    const turnPartKeys = collectTurnPartKeys(turnRec);
+    const rawSource =
+      turnRec.parts !== undefined && turnRec.parts !== null
+        ? turnRec.parts
+        : turnRec.content !== undefined && turnRec.content !== null
+          ? turnRec.content
+          : turnRec.text !== undefined && turnRec.text !== null
+            ? turnRec.text
+            : undefined;
+
     let rawParts: unknown[];
-    if (typeof turnRec.parts === 'string') {
-      rawParts = [{ text: turnRec.parts }];
-    } else if (Array.isArray(turnRec.parts)) {
-      rawParts = turnRec.parts;
-    } else if (turnRec.parts && typeof turnRec.parts === 'object') {
-      rawParts = [turnRec.parts];
-    } else if (turnRec.parts === undefined && typeof turnRec.text === 'string') {
-      rawParts = [{ text: turnRec.text }];
+    if (rawSource === undefined) {
+      rawParts = [];
+    } else if (typeof rawSource === 'string') {
+      rawParts = [{ text: rawSource }];
+    } else if (Array.isArray(rawSource)) {
+      rawParts = rawSource;
+    } else if (typeof rawSource === 'object') {
+      rawParts = [rawSource];
     } else {
       return {
         valid: false,
-        error: 'Invalid conversation turn parts.',
+        error: `Invalid conversation turn parts: unsupported parts type ${describeValueType(rawSource)} at turn ${turnIdx} ${formatTurnDiagnostic({
+          totalTurns: rawTurns.length,
+          lastRole: normalizedRole,
+          partKeys: turnPartKeys,
+        })}`,
         debugShape,
       };
     }
 
-    if (rawParts.length > 128) {
+    if (rawParts.length > 256) {
       return {
         valid: false,
-        error: 'Invalid conversation turn parts.',
+        error: `Invalid conversation turn parts: raw parts count ${rawParts.length} exceeds limit at turn ${turnIdx} ${formatTurnDiagnostic({
+          totalTurns: rawTurns.length,
+          lastRole: normalizedRole,
+          partKeys: turnPartKeys,
+        })}`,
         debugShape,
       };
     }
@@ -692,6 +845,10 @@ export function validateChatRequestPayload(body: unknown): ChatRequestValidation
     const validParts: NormalizedChatPart[] = [];
 
     for (const part of rawParts) {
+      if (part === null || part === undefined) {
+        continue;
+      }
+
       if (typeof part === 'string') {
         const cleanText = part.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim();
         if (cleanText.length > 0) {
@@ -700,10 +857,14 @@ export function validateChatRequestPayload(body: unknown): ChatRequestValidation
         continue;
       }
 
-      if (!part || typeof part !== 'object' || Array.isArray(part)) {
+      if (typeof part !== 'object' || Array.isArray(part)) {
         return {
           valid: false,
-          error: 'Conversation part must be an object.',
+          error: `Invalid conversation turn parts: part must be an object or string (got ${describeValueType(part)}) at turn ${turnIdx} ${formatTurnDiagnostic({
+            totalTurns: rawTurns.length,
+            lastRole: normalizedRole,
+            partKeys: turnPartKeys,
+          })}`,
           debugShape,
         };
       }
@@ -718,11 +879,15 @@ export function validateChatRequestPayload(body: unknown): ChatRequestValidation
         continue;
       }
 
-      if (partRec.text !== undefined) {
+      if (partRec.text !== undefined && partRec.text !== null) {
         if (typeof partRec.text !== 'string') {
           return {
             valid: false,
-            error: 'Message text part must be a string.',
+            error: `Invalid conversation turn parts: text field is ${describeValueType(partRec.text)} at turn ${turnIdx} ${formatTurnDiagnostic({
+              totalTurns: rawTurns.length,
+              lastRole: normalizedRole,
+              partKeys: turnPartKeys,
+            })}`,
             debugShape,
           };
         }
@@ -733,12 +898,20 @@ export function validateChatRequestPayload(body: unknown): ChatRequestValidation
       }
 
       const rawInline =
-        partRec.inlineData !== undefined ? partRec.inlineData : partRec.inline_data;
+        partRec.inlineData !== undefined && partRec.inlineData !== null
+          ? partRec.inlineData
+          : partRec.inline_data !== undefined && partRec.inline_data !== null
+            ? partRec.inline_data
+            : undefined;
       if (rawInline !== undefined) {
-        if (!rawInline || typeof rawInline !== 'object' || Array.isArray(rawInline)) {
+        if (typeof rawInline !== 'object' || Array.isArray(rawInline)) {
           return {
             valid: false,
-            error: 'Invalid inlineData attachment.',
+            error: `Invalid inlineData attachment at turn ${turnIdx} ${formatTurnDiagnostic({
+              totalTurns: rawTurns.length,
+              lastRole: normalizedRole,
+              partKeys: turnPartKeys,
+            })}`,
             debugShape,
           };
         }
@@ -777,30 +950,41 @@ export function validateChatRequestPayload(body: unknown): ChatRequestValidation
       }
     }
 
-    if (validParts.length > 16) {
+    if (validParts.length > 120) {
       return {
         valid: false,
-        error: 'Invalid conversation turn parts.',
+        error: `Invalid conversation turn parts: cleaned parts count ${validParts.length} exceeds limit at turn ${turnIdx} ${formatTurnDiagnostic({
+          totalTurns: rawTurns.length,
+          lastRole: normalizedRole,
+          partKeys: turnPartKeys,
+        })}`,
         debugShape,
       };
     }
 
-    const isFinalTurn = turnIdx === rawTurns.length - 1;
     if (validParts.length === 0) {
-      if (isFinalTurn && turnRec.role === 'user') {
-        return {
-          valid: false,
-          error: 'Invalid conversation turn parts.',
-          debugShape,
-        };
+      if (isFinalRawTurn && normalizedRole === 'user') {
+        explicitFinalEmptyUser = true;
       }
       continue;
     }
 
     preMergedTurns.push({
-      role: turnRec.role,
+      role: normalizedRole,
       parts: validParts,
     });
+  }
+
+  if (explicitFinalEmptyUser) {
+    return {
+      valid: false,
+      error: `Invalid conversation turn parts: empty active user parts ${formatTurnDiagnostic({
+        totalTurns: rawTurns.length,
+        lastRole: lastRawRole,
+        partKeys: lastRawPartKeys,
+      })}`,
+      debugShape,
+    };
   }
 
   const mergedTurns: NormalizedChatTurn[] = [];
@@ -819,13 +1003,37 @@ export function validateChatRequestPayload(body: unknown): ChatRequestValidation
   if (mergedTurns.length === 0) {
     return {
       valid: false,
-      error: 'Conversation contents are required.',
+      error: `Invalid conversation turn parts: all turns emptied after sanitization ${formatTurnDiagnostic({
+        totalTurns: rawTurns.length,
+        lastRole: lastRawRole,
+        partKeys: lastRawPartKeys,
+      })}`,
       debugShape,
     };
   }
 
   if (mergedTurns[0].role === 'model') {
     mergedTurns.unshift({ role: 'user', parts: [{ text: 'Hey' }] });
+  }
+
+  if (mergedTurns[mergedTurns.length - 1].role !== 'user') {
+    const fallbackUserMsg =
+      typeof record.userMessage === 'string'
+        ? record.userMessage.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim()
+        : '';
+    if (fallbackUserMsg) {
+      mergedTurns.push({ role: 'user', parts: [{ text: fallbackUserMsg }] });
+    } else {
+      return {
+        valid: false,
+        error: `Invalid conversation turn parts: conversation must end with a non-empty user turn ${formatTurnDiagnostic({
+          totalTurns: rawTurns.length,
+          lastRole: mergedTurns[mergedTurns.length - 1].role,
+          partKeys: lastRawPartKeys,
+        })}`,
+        debugShape,
+      };
+    }
   }
 
   return {

@@ -733,8 +733,154 @@ test('Chat Payload Normalization & Serialization: geminiClient output and dirty 
       }),
     });
     assert.equal(emptyActiveResp.status, 400);
+    const emptyActiveJson = (await emptyActiveResp.json()) as { error?: string };
+    assert.ok(emptyActiveJson.error?.includes('Invalid conversation turn parts: empty active user parts'));
+    assert.ok(emptyActiveJson.error?.includes('totalTurns=2, lastRole=user, partKeys=text'));
   } finally {
     await close();
   }
 });
+
+test('Universal Turn & Part Coercion: supports role assistant/soul/system, extra part metadata, messages array, >16 parts, and single-char prompts (?, /)', async () => {
+  let lastForwardedContents: unknown = null;
+
+  const mockAiClient = {
+    models: {
+      generateContentStream: async (params: { contents?: unknown }) => {
+        lastForwardedContents = params.contents;
+        async function* streamChunks() {
+          yield { text: 'Coerced reply ready.', candidates: [{ finishReason: 'STOP' }] };
+        }
+        return streamChunks();
+      },
+      generateContent: async () => ({
+        text: 'Fallback reply',
+        candidates: [{ finishReason: 'STOP' }],
+      }),
+    },
+  } as unknown as NonNullable<Parameters<typeof createSoulEngineApp>[0]>['aiClient'];
+
+  const app = createSoulEngineApp({
+    verifyJwt: async (jwt: string) => {
+      if (jwt === 'valid-coercion-jwt') return { userId: 'user-coerce-1', email: 'c@example.com' };
+      return null;
+    },
+    verifySoulOwnership: async () => true,
+    aiClient: mockAiClient,
+  });
+
+  const { baseUrl, close } = await startEphemeralServer(app);
+
+  try {
+    // 1. messages[] array with system role (dropped), assistant/soul roles (mapped to model), extra metadata keys, nullish parts, and single-char prompts "?" and "/"
+    const messagesResp = await fetch(`${baseUrl}/api/ai/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-coercion-jwt',
+      },
+      body: JSON.stringify({
+        messages: [
+          { role: 'system', content: 'Should be dropped because systemInstruction is separate' },
+          { role: 'user', content: '?' },
+          {
+            role: 'assistant',
+            parts: [
+              null,
+              undefined,
+              { type: 'text', text: 'Clarifying reply', id: 'p-1', timestamp: 12345, thoughtSignature: 'sig' },
+              { thought: true, text: 'Hidden thought' },
+            ],
+          },
+          { role: 'soul', content: [{ text: 'Continuing as soul', extraMeta: true }] },
+          { role: 'user', text: '/' },
+        ],
+      }),
+    });
+
+    assert.equal(messagesResp.status, 200);
+    const sse = await messagesResp.text();
+    assert.ok(sse.includes('Coerced reply ready.'));
+
+    assert.ok(Array.isArray(lastForwardedContents));
+    const forwarded = lastForwardedContents as Array<{
+      role: string;
+      parts: Array<Record<string, unknown>>;
+    }>;
+    // system dropped; assistant + soul merged into single 'model' turn; single-char '?' and '/' preserved
+    assert.equal(forwarded.length, 3);
+    assert.equal(forwarded[0].role, 'user');
+    assert.deepEqual(forwarded[0].parts, [{ text: '?' }]);
+    assert.equal(forwarded[1].role, 'model');
+    assert.deepEqual(forwarded[1].parts, [
+      { text: 'Clarifying reply' },
+      { text: 'Continuing as soul' },
+    ]);
+    assert.equal(forwarded[2].role, 'user');
+    assert.deepEqual(forwarded[2].parts, [{ text: '/' }]);
+
+    // 2. Single-character standalone prompts "?" and "/" via contents
+    for (const singleChar of ['?', '/']) {
+      lastForwardedContents = null;
+      const resp = await fetch(`${baseUrl}/api/ai/chat`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer valid-coercion-jwt',
+        },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: singleChar }] }],
+        }),
+      });
+      assert.equal(resp.status, 200, `Expected single-character prompt "${singleChar}" to return 200`);
+      await resp.text();
+      const turns = lastForwardedContents as Array<{ role: string; parts: Array<{ text: string }> }>;
+      assert.equal(turns[0].parts[0].text, singleChar);
+    }
+
+    // 3. Merged turn with >16 parts (e.g. 20 user messages in a row) succeeds without hitting artificial 16-part cap
+    const twentyUserParts = Array.from({ length: 20 }, (_, i) => ({
+      role: 'user',
+      parts: [{ text: `Msg ${i + 1}`, localId: `id-${i}` }],
+    }));
+    const streakResp = await fetch(`${baseUrl}/api/ai/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-coercion-jwt',
+      },
+      body: JSON.stringify({ contents: twentyUserParts }),
+    });
+    assert.equal(streakResp.status, 200);
+    await streakResp.text();
+
+    // 4. Structural 400 diagnostics surface exact failure fields without leaking user text
+    const badActiveResp = await fetch(`${baseUrl}/api/ai/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-coercion-jwt',
+      },
+      body: JSON.stringify({
+        messages: [
+          { role: 'user', content: 'Keep this secret text out of diagnostics' },
+          { role: 'assistant', content: 'Ok' },
+          { role: 'user', parts: [{ metadataOnly: 'keep-out-too', thoughtSignature: 'abc' }] },
+        ],
+      }),
+    });
+    assert.equal(badActiveResp.status, 400);
+    const badJson = (await badActiveResp.json()) as { error?: string };
+    assert.ok(badJson.error?.includes('Invalid conversation turn parts: empty active user parts'));
+    assert.ok(badJson.error?.includes('totalTurns=3'));
+    assert.ok(badJson.error?.includes('lastRole=user'));
+    assert.ok(badJson.error?.includes('partKeys=metadataOnly,thoughtSignature'));
+    assert.ok(!badJson.error?.includes('Keep this secret text'));
+    assert.ok(!badJson.error?.includes('keep-out-too'));
+  } finally {
+    await close();
+  }
+});
+
+
 
