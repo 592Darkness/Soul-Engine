@@ -9,11 +9,13 @@ import {
   verifyOAuthStateToken,
   validateImageAttachmentMimeAndSize,
   validateAudioBase64Payload,
+  validateChatRequestPayload,
   sanitizeErrorMessage,
   validateGoogleWorkspaceProxyUrl,
   isOriginAllowed,
   buildContentSecurityPolicy,
 } from './serverSecurity';
+import { serializeChatContentsForApi } from '../services/geminiClient';
 import {
   UNTRUSTED_DATA_SYSTEM_RULE,
   escapeUntrustedDelimiters,
@@ -546,6 +548,191 @@ test('Route Resolution: POST /api/ai/chat (and /api/ai/chat/, /api/chat) matches
     assert.equal(unknownResp.status, 404);
     const unknownJson = (await unknownResp.json()) as { error?: string };
     assert.equal(unknownJson.error, 'API route not found.');
+  } finally {
+    await close();
+  }
+});
+
+test('Chat Payload Normalization & Serialization: geminiClient output and dirty turn shapes return 200 (never 400 Invalid conversation turn parts.)', async () => {
+  let lastForwardedContents: unknown = null;
+  const samplePngB64 = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489',
+    'hex'
+  ).toString('base64');
+
+  const mockAiClient = {
+    models: {
+      generateContentStream: async (params: { contents?: unknown }) => {
+        lastForwardedContents = params.contents;
+        async function* streamChunks() {
+          yield { text: 'Normalized and delivered.', candidates: [{ finishReason: 'STOP' }] };
+        }
+        return streamChunks();
+      },
+      generateContent: async () => ({
+        text: 'Fallback reply',
+        candidates: [{ finishReason: 'STOP' }],
+      }),
+    },
+  } as unknown as NonNullable<Parameters<typeof createSoulEngineApp>[0]>['aiClient'];
+
+  const app = createSoulEngineApp({
+    verifyJwt: async (jwt: string) => {
+      if (jwt === 'valid-norm-jwt') return { userId: 'user-norm-1', email: 'norm@example.com' };
+      return null;
+    },
+    verifySoulOwnership: async () => true,
+    aiClient: mockAiClient,
+  });
+
+  const { baseUrl, close } = await startEphemeralServer(app);
+
+  try {
+    // 1. Exact payload produced by geminiClient.ts serializeChatContentsForApi
+    const dirtyClientTurns = [
+      { role: 'user' as const, parts: [{ text: 'First hello' }] },
+      { role: 'model' as const, parts: [] }, // voice-note-only assistant message
+      { role: 'user' as const, parts: [{ text: 'Second user msg after voice note' }] },
+      { role: 'model' as const, parts: [{ text: '[VOICE_NOTE: warm laugh]' }] }, // emptied by [VOICE_NOTE] stripping
+      {
+        role: 'user' as const,
+        parts: [
+          { text: '' },
+          { text: 'Third user msg with image' },
+          { inlineData: { mimeType: 'image/png', data: samplePngB64 } },
+        ],
+      },
+    ];
+
+    const clientSerialized = serializeChatContentsForApi(dirtyClientTurns, 'Fallback unused');
+    assert.equal(clientSerialized.length, 1);
+    assert.equal(clientSerialized[0].role, 'user');
+    assert.equal(clientSerialized[0].parts.length, 4);
+
+    const clientResp = await fetch(`${baseUrl}/api/ai/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-norm-jwt',
+      },
+      body: JSON.stringify({
+        model: 'gemini-3-flash-preview',
+        thinkingMode: 'off',
+        systemInstruction: 'You are Aria.',
+        contents: clientSerialized,
+        stream: true,
+      }),
+    });
+    assert.equal(clientResp.status, 200);
+    const clientSse = await clientResp.text();
+    assert.ok(clientSse.includes('Normalized and delivered.'));
+
+    // 2. Unsanitized raw server payloads (voice-note-only model turns, thought metadata, inline_data, string/object parts)
+    const rawServerEdgePayload = {
+      contents: [
+        { role: 'user', parts: 'String part user turn' },
+        { role: 'model', parts: [] },
+        { role: 'model', parts: [{ text: '[VOICE_NOTE: soft humming]' }] },
+        {
+          role: 'model',
+          parts: [
+            { thought: true, text: 'Internal thinking should be stripped' },
+            { thoughtSignature: 'opaque-sig-token' },
+            { text: '' },
+            { text: 'Actual visible reply', thoughtSignature: 'trailing-sig' },
+          ],
+        },
+        { role: 'user', parts: { inline_data: { mime_type: 'image/png', data: samplePngB64 } } },
+        { role: 'user', parts: [{ text: 'Final active question' }] },
+      ],
+    };
+
+    const edgeResp = await fetch(`${baseUrl}/api/ai/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-norm-jwt',
+      },
+      body: JSON.stringify(rawServerEdgePayload),
+    });
+    assert.equal(edgeResp.status, 200);
+    await edgeResp.text();
+
+    assert.ok(Array.isArray(lastForwardedContents));
+    const forwarded = lastForwardedContents as Array<{
+      role: string;
+      parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string }; thought?: unknown; thoughtSignature?: unknown }>;
+    }>;
+    assert.equal(forwarded.length, 3);
+    assert.equal(forwarded[0].role, 'user');
+    assert.equal(forwarded[0].parts[0].text, 'String part user turn');
+    assert.equal(forwarded[1].role, 'model');
+    assert.equal(forwarded[1].parts.length, 1);
+    assert.equal(forwarded[1].parts[0].text, 'Actual visible reply');
+    assert.equal(forwarded[1].parts[0].thought, undefined);
+    assert.equal(forwarded[1].parts[0].thoughtSignature, undefined);
+    assert.equal(forwarded[2].role, 'user');
+    assert.equal(forwarded[2].parts.length, 2);
+    assert.equal(forwarded[2].parts[0].inlineData?.mimeType, 'image/png');
+    assert.equal(forwarded[2].parts[1].text, 'Final active question');
+
+    // 3. String contents & history + message formats also normalize cleanly to 200
+    const stringContentsResp = await fetch(`${baseUrl}/api/ai/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-norm-jwt',
+      },
+      body: JSON.stringify({ contents: 'Quick string prompt' }),
+    });
+    assert.equal(stringContentsResp.status, 200);
+    await stringContentsResp.text();
+
+    const historyMessageResp = await fetch(`${baseUrl}/api/ai/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-norm-jwt',
+      },
+      body: JSON.stringify({
+        history: [
+          { role: 'user', parts: [{ text: 'Earlier' }] },
+          { role: 'model', parts: [] },
+        ],
+        message: 'Follow-up message',
+      }),
+    });
+    assert.equal(historyMessageResp.status, 200);
+    await historyMessageResp.text();
+
+    // 4. Empty final active user turn returns 400 with structural debugShape (never leaking user text)
+    const emptyFinalUserCheck = validateChatRequestPayload({
+      contents: [
+        { role: 'user', parts: [{ text: 'Sensitive earlier message' }] },
+        { role: 'user', parts: [{ text: '[VOICE_NOTE: only]' }] },
+      ],
+    });
+    assert.equal(emptyFinalUserCheck.valid, false);
+    if (!emptyFinalUserCheck.valid) {
+      const shapeStr = JSON.stringify(emptyFinalUserCheck.debugShape);
+      assert.ok(!shapeStr.includes('Sensitive earlier message'), 'Debug shape must never contain user text');
+      assert.equal(emptyFinalUserCheck.debugShape.turnCount, 2);
+    }
+
+    const emptyActiveResp = await fetch(`${baseUrl}/api/ai/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-norm-jwt',
+      },
+      body: JSON.stringify({
+        contents: [
+          { role: 'user', parts: [{ text: 'Earlier message' }] },
+          { role: 'user', parts: [{ text: '   ' }] },
+        ],
+      }),
+    });
+    assert.equal(emptyActiveResp.status, 400);
   } finally {
     await close();
   }

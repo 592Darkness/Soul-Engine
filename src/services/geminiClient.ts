@@ -122,6 +122,106 @@ async function fetchJsonWithRetry<T>(
   );
 }
 
+export type CleanGeminiPart =
+  | { text: string }
+  | { inlineData: { mimeType: string; data: string } };
+
+export interface CleanGeminiTurn {
+  role: 'user' | 'model';
+  parts: CleanGeminiPart[];
+}
+
+export function serializeChatContentsForApi(
+  rawContents: Array<{
+    role?: string;
+    parts?:
+      | string
+      | Record<string, unknown>
+      | Array<
+          | string
+          | {
+              text?: string;
+              thought?: unknown;
+              thoughtSignature?: unknown;
+              inlineData?: { mimeType?: string; data?: string };
+              inline_data?: { mime_type?: string; data?: string };
+            }
+        >;
+  }>,
+  fallbackUserMessage?: string
+): CleanGeminiTurn[] {
+  const cleaned: CleanGeminiTurn[] = [];
+
+  if (Array.isArray(rawContents)) {
+    for (const turn of rawContents) {
+      if (!turn) continue;
+      const rawParts =
+        typeof turn.parts === 'string'
+          ? [{ text: turn.parts }]
+          : Array.isArray(turn.parts)
+            ? turn.parts
+            : turn.parts && typeof turn.parts === 'object'
+              ? [turn.parts]
+              : [];
+
+      const validParts: CleanGeminiPart[] = [];
+
+      for (const rawPart of rawParts) {
+        if (typeof rawPart === 'string') {
+          const cleanText = rawPart.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim();
+          if (cleanText) {
+            validParts.push({ text: cleanText });
+          }
+          continue;
+        }
+        if (!rawPart || typeof rawPart !== 'object' || Array.isArray(rawPart)) continue;
+        const p = rawPart as Record<string, unknown>;
+        if (p.thought === true || (typeof p.thought === 'string' && p.thought.length > 0)) {
+          continue;
+        }
+        if (typeof p.text === 'string') {
+          const cleanText = p.text.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim();
+          if (cleanText) {
+            validParts.push({ text: cleanText });
+          }
+        }
+        const rawInline = p.inlineData ?? p.inline_data;
+        if (rawInline && typeof rawInline === 'object' && !Array.isArray(rawInline)) {
+          const inlineRec = rawInline as Record<string, unknown>;
+          const mimeType = String(inlineRec.mimeType ?? inlineRec.mime_type ?? '').trim();
+          const data = String(inlineRec.data ?? '').trim();
+          if (mimeType && data) {
+            validParts.push({ inlineData: { mimeType, data } });
+          }
+        }
+      }
+
+      if (validParts.length === 0) continue;
+
+      const role: 'user' | 'model' = turn.role === 'model' ? 'model' : 'user';
+      const last = cleaned[cleaned.length - 1];
+      if (last && last.role === role) {
+        last.parts.push(...validParts);
+      } else {
+        cleaned.push({ role, parts: validParts });
+      }
+    }
+  }
+
+  if (cleaned.length > 0 && cleaned[0].role === 'model') {
+    cleaned.unshift({ role: 'user', parts: [{ text: 'Hey' }] });
+  }
+
+  if (cleaned.length === 0 && typeof fallbackUserMessage === 'string') {
+    const cleanFallback = fallbackUserMessage.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim();
+    if (cleanFallback) {
+      cleaned.push({ role: 'user', parts: [{ text: cleanFallback }] });
+    }
+  }
+
+  return cleaned;
+}
+
 export async function streamSoulReply(params: {
   model: GeminiModelId;
   visionModel?: GeminiModelId;
@@ -165,6 +265,11 @@ export async function streamSoulReply(params: {
         throw new FatalApiError('Connection interrupted mid-reply.');
       }
 
+      const cleanContents = serializeChatContentsForApi(params.contents, params.userMessage);
+      if (cleanContents.length === 0) {
+        throw new FatalApiError('Please enter a message before sending.', 400);
+      }
+
       const accessToken = await getSupabaseAccessToken();
       if (!accessToken) {
         throw new FatalApiError('Please sign in to your Soul Engine account first.', 401);
@@ -184,7 +289,7 @@ export async function streamSoulReply(params: {
           ...(params.visionModel ? { visionModel: params.visionModel } : {}),
           thinkingMode: params.thinkingMode,
           systemInstruction: params.systemInstruction,
-          contents: params.contents,
+          contents: cleanContents,
           webSearchEnabled: params.webSearchEnabled,
           hasUrls: params.hasUrls,
           stream: true,

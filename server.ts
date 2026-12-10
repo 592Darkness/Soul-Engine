@@ -54,7 +54,6 @@ import {
   executeLockedVoiceTtsWithFallback,
   isRateLimitOrQuotaError,
 } from './src/utils/ttsModelFallback';
-import { normalizeConversationContents } from './src/utils/memoryEngine';
 import {
   createCorsMiddleware,
   createRateLimitMiddleware,
@@ -534,6 +533,13 @@ export function createSoulEngineApp(options?: SoulEngineAppOptions) {
 app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (req, res) => {
   const payloadCheck = validateChatRequestPayload(req.body);
   if (!payloadCheck.valid) {
+    console.error(
+      '[AI Chat Validation Failed]',
+      JSON.stringify({
+        reason: payloadCheck.error,
+        shape: payloadCheck.debugShape,
+      })
+    );
     res.status(400).json({ error: payloadCheck.error });
     return;
   }
@@ -542,24 +548,16 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
     return;
   }
 
-  const { model: reqModel, thinkingMode, systemInstruction, contents, webSearchEnabled, hasUrls } =
+  const { model: reqModel, thinkingMode, systemInstruction, webSearchEnabled, hasUrls } =
     req.body as {
       model?: string;
       thinkingMode?: string;
       systemInstruction?: string;
-      contents?: Array<{
-        role: 'user' | 'model';
-        parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
-      }>;
       webSearchEnabled?: boolean;
       hasUrls?: boolean;
     };
 
-  const normalizedContents = normalizeConversationContents(contents || []);
-  if (!Array.isArray(normalizedContents) || normalizedContents.length === 0) {
-    res.status(400).json({ error: 'Conversation contents are required.' });
-    return;
-  }
+  const normalizedContents = payloadCheck.normalizedContents;
 
   res.status(200);
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');

@@ -871,7 +871,13 @@ export function buildSoulSystemInstruction(params: {
 export function normalizeConversationContents(
   turns: Array<{
     role: 'user' | 'model';
-    parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
+    parts: Array<{
+      text?: string;
+      thought?: unknown;
+      thoughtSignature?: unknown;
+      inlineData?: { mimeType: string; data: string };
+      inline_data?: { mime_type?: string; data?: string };
+    }>;
   }>
 ): Array<{
   role: 'user' | 'model';
@@ -883,29 +889,61 @@ export function normalizeConversationContents(
   }> = [];
 
   for (const turn of turns) {
-    if (!turn || !Array.isArray(turn.parts)) continue;
-    const validParts = turn.parts
-      .map((p) => {
-        const cleanText =
-          typeof p.text === 'string'
-            ? p.text.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim()
-            : '';
-        if (cleanText) {
-          return { ...p, text: cleanText };
+    if (!turn) continue;
+    const rawParts: unknown[] =
+      typeof turn.parts === 'string'
+        ? [{ text: turn.parts }]
+        : Array.isArray(turn.parts)
+          ? turn.parts
+          : turn.parts && typeof turn.parts === 'object'
+            ? [turn.parts]
+            : [];
+    if (rawParts.length === 0) continue;
+
+    const validParts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> =
+      [];
+
+    for (const rawPart of rawParts) {
+      if (typeof rawPart === 'string') {
+        const cleanText = rawPart.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim();
+        if (cleanText) validParts.push({ text: cleanText });
+        continue;
+      }
+      if (!rawPart || typeof rawPart !== 'object' || Array.isArray(rawPart)) continue;
+      const p = rawPart as {
+        text?: unknown;
+        thought?: unknown;
+        inlineData?: { mimeType?: unknown; mime_type?: unknown; data?: unknown };
+        inline_data?: { mimeType?: unknown; mime_type?: unknown; data?: unknown };
+      };
+      if (p.thought === true || (typeof p.thought === 'string' && p.thought.length > 0)) {
+        continue;
+      }
+      const cleanText =
+        typeof p.text === 'string'
+          ? p.text.replace(/\[VOICE_NOTE[^\]]*\]/gi, '').trim()
+          : '';
+      if (cleanText) {
+        validParts.push({ text: cleanText });
+      }
+      const rawInline = p.inlineData || p.inline_data;
+      if (
+        rawInline &&
+        typeof rawInline === 'object' &&
+        typeof rawInline.data === 'string' &&
+        rawInline.data.length > 0
+      ) {
+        const mime =
+          typeof rawInline.mimeType === 'string'
+            ? rawInline.mimeType
+            : typeof rawInline.mime_type === 'string'
+              ? rawInline.mime_type
+              : '';
+        if (mime) {
+          validParts.push({ inlineData: { mimeType: mime, data: rawInline.data } });
         }
-        if (
-          p.inlineData &&
-          typeof p.inlineData.data === 'string' &&
-          p.inlineData.data.length > 0
-        ) {
-          return p;
-        }
-        return null;
-      })
-      .filter(Boolean) as Array<{
-        text?: string;
-        inlineData?: { mimeType: string; data: string };
-      }>;
+      }
+    }
 
     if (validParts.length === 0) continue;
 
