@@ -63,6 +63,7 @@ import {
   createCorsMiddleware,
   createRateLimitMiddleware,
   createSecurityHeadersMiddleware,
+  inferImageMimeType,
   MAX_MULTIMODAL_IMAGE_BYTES,
   MAX_STANDARD_JSON_BYTES,
   normalizeBase64Payload,
@@ -1845,14 +1846,20 @@ async function resolveInlineImageInput(
 
   if (typeof rawInput === 'object' && !Array.isArray(rawInput)) {
     const obj = rawInput as { mimeType?: unknown; mime_type?: unknown; data?: unknown };
-    const mime = obj.mimeType ?? obj.mime_type ?? 'image/png';
-    const check = validateImageAttachmentMimeAndSize(mime, obj.data);
+    const rawData = String(obj.data ?? '');
+    const cleanB64 = normalizeBase64Payload(rawData);
+    const buf = Buffer.from(cleanB64, 'base64');
+    let mime = String(obj.mimeType ?? obj.mime_type ?? '').trim().toLowerCase();
+    if (!mime || mime === 'application/octet-stream' || mime === 'binary/octet-stream') {
+      mime = inferImageMimeType(buf, null);
+    }
+    const check = validateImageAttachmentMimeAndSize(mime, cleanB64);
     if (!check.valid) {
       throw new AnchorInputError(check.error, 400);
     }
     return {
-      mimeType: String(mime).trim().toLowerCase(),
-      data: normalizeBase64Payload(String(obj.data)),
+      mimeType: mime,
+      data: cleanB64,
     };
   }
 
@@ -1867,14 +1874,19 @@ async function resolveInlineImageInput(
 
   const dataUrlMatch = trimmed.match(/^data:([^;]+);base64,(.+)$/i);
   if (dataUrlMatch) {
-    const mime = dataUrlMatch[1].trim().toLowerCase();
-    const check = validateImageAttachmentMimeAndSize(mime, dataUrlMatch[2]);
+    let mime = dataUrlMatch[1].trim().toLowerCase();
+    const cleanB64 = normalizeBase64Payload(dataUrlMatch[2]);
+    if (!mime || mime === 'application/octet-stream' || mime === 'binary/octet-stream') {
+      const buf = Buffer.from(cleanB64, 'base64');
+      mime = inferImageMimeType(buf, null);
+    }
+    const check = validateImageAttachmentMimeAndSize(mime, cleanB64);
     if (!check.valid) {
       throw new AnchorInputError(check.error, 400);
     }
     return {
       mimeType: mime,
-      data: normalizeBase64Payload(dataUrlMatch[2]),
+      data: cleanB64,
     };
   }
 
@@ -1883,15 +1895,37 @@ async function resolveInlineImageInput(
     try {
       parsedUrl = validateExternalHttpUrl(trimmed);
     } catch (urlErr) {
-      throw new AnchorInputError(
-        sanitizeErrorMessage(urlErr, 'Anchor image URL is invalid or blocked.'),
-        400
-      );
+      // Explicitly allow *.supabase.co hosts (e.g. Supabase Storage buckets)
+      let testUrl: URL | null = null;
+      try {
+        testUrl = new URL(trimmed);
+      } catch {
+        testUrl = null;
+      }
+      if (
+        testUrl &&
+        (testUrl.protocol === 'https:' || testUrl.protocol === 'http:') &&
+        (testUrl.hostname.toLowerCase().endsWith('.supabase.co') ||
+          testUrl.hostname.toLowerCase() === 'supabase.co')
+      ) {
+        parsedUrl = testUrl;
+      } else {
+        throw new AnchorInputError(
+          sanitizeErrorMessage(urlErr, 'Anchor image URL is invalid or blocked.'),
+          400
+        );
+      }
     }
+
+    const isSupabase =
+      parsedUrl.hostname.toLowerCase().endsWith('.supabase.co') ||
+      parsedUrl.hostname.toLowerCase() === 'supabase.co';
 
     const upstream =
       fetchFn === fetch
-        ? await fetchWithSsrfProtection(parsedUrl.toString(), { method: 'GET' })
+        ? (isSupabase
+            ? await fetch(parsedUrl.toString(), { method: 'GET' })
+            : await fetchWithSsrfProtection(parsedUrl.toString(), { method: 'GET' }))
         : await fetchFn(parsedUrl.toString(), { method: 'GET', redirect: 'manual' });
 
     if (!upstream.ok) {
@@ -1901,34 +1935,31 @@ async function resolveInlineImageInput(
       );
     }
 
-    const rawCt = (upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-    const guessedMime = ALLOWED_IMAGE_MIME_TYPES.has(rawCt)
-      ? rawCt
-      : parsedUrl.pathname.toLowerCase().endsWith('.webp')
-        ? 'image/webp'
-        : parsedUrl.pathname.toLowerCase().endsWith('.jpg') ||
-            parsedUrl.pathname.toLowerCase().endsWith('.jpeg')
-          ? 'image/jpeg'
-          : 'image/png';
-
     const buf = Buffer.from(await upstream.arrayBuffer());
     if (buf.length === 0 || buf.length > MAX_MULTIMODAL_IMAGE_BYTES) {
       throw new AnchorInputError('Reference image size exceeds allowed limits.', 400);
     }
+
+    const rawCt = (upstream.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    const normalizedMime = inferImageMimeType(buf, rawCt, parsedUrl.pathname);
+
     return {
-      mimeType: guessedMime,
+      mimeType: normalizedMime,
       data: buf.toString('base64'),
     };
   }
 
-  // Raw base64 fallback assumed PNG
-  const check = validateImageAttachmentMimeAndSize('image/png', trimmed);
+  // Raw base64 fallback
+  const cleanB64 = normalizeBase64Payload(trimmed);
+  const buf = Buffer.from(cleanB64, 'base64');
+  const mime = inferImageMimeType(buf, null);
+  const check = validateImageAttachmentMimeAndSize(mime, cleanB64);
   if (!check.valid) {
     throw new AnchorInputError(check.error, 400);
   }
   return {
-    mimeType: 'image/png',
-    data: normalizeBase64Payload(trimmed),
+    mimeType: mime,
+    data: cleanB64,
   };
 }
 
@@ -1962,6 +1993,7 @@ function formatAnchorVisionUpstreamError(
   const formatted = formatApiError(err, true);
   const upstreamDetail =
     formatted.message ||
+    (err instanceof Error ? err.message : '') ||
     sanitizeErrorMessage(err, 'All upstream Gemini Vision models failed to analyze images.');
   // Never emit raw 404 from /api/ai/anchors/analyze so upstream model errors are not confused with missing Express routes.
   return {
@@ -1975,6 +2007,7 @@ async function synthesizeVisualAnchorSpec(params: {
   images: Array<{ label: string; image: ResolvedInlineImage }>;
   soulName?: string;
   appearance?: string;
+  bio?: string;
   tagline?: string;
   traits?: string[];
   cachedModel?: string | null;
@@ -1999,6 +2032,7 @@ async function synthesizeVisualAnchorSpec(params: {
   const contextLines = [
     params.soulName ? `Character name: ${params.soulName}` : '',
     params.appearance ? `Author appearance notes: ${params.appearance}` : '',
+    params.bio ? `Character bio/background: ${params.bio}` : '',
     params.tagline ? `Vibe/tagline: ${params.tagline}` : '',
     params.traits && params.traits.length > 0
       ? `Core personality traits: ${params.traits.join(', ')}`
@@ -2007,9 +2041,14 @@ async function synthesizeVisualAnchorSpec(params: {
     .filter(Boolean)
     .join('\n');
 
+  const instruction =
+    params.images.length > 0
+      ? `Analyze the attached character reference image(s) carefully and produce ONE concise, immutable physical description ("visualAnchorSpec") to lock their visual identity across future image generations.\n`
+      : `Based on the character appearance notes, bio, and traits below, produce ONE concise, immutable physical description ("visualAnchorSpec") to lock their visual identity across future image generations and turnaround sheets.\n`;
+
   parts.push({
     text:
-      `Analyze the attached character reference image(s) carefully and produce ONE concise, immutable physical description ("visualAnchorSpec") to lock their visual identity across future image generations.\n` +
+      `${instruction}` +
       `${contextLines ? `${contextLines}\n` : ''}` +
       `Strictly cover ONLY concrete visible physical details in plain natural English (60 to 120 words, single paragraph, no markdown, no bullets, no headings):\n` +
       `- exact face shape, jawline, and cheekbones\n` +
@@ -2077,11 +2116,12 @@ async function synthesizeVisualAnchorSpec(params: {
   }
 
   const formattedLast = formatApiError(lastErr, true);
-  throw new AnchorVisionUpstreamError(
+  const upstreamMessage =
     formattedLast.message ||
-      'All upstream Gemini Vision models failed to analyze visual anchors.',
-    502
-  );
+    (lastErr instanceof Error ? lastErr.message : String(lastErr || '')) ||
+    'All upstream Gemini Vision models failed to analyze visual anchors.';
+
+  throw new AnchorVisionUpstreamError(upstreamMessage, 502);
 }
 
 class CloudflareProxyError extends Error {
@@ -2093,26 +2133,9 @@ class CloudflareProxyError extends Error {
 }
 
 function detectImageMimeType(buf: Buffer, headerMime?: string): string {
-  const cleanHeader = (headerMime || '').split(';')[0].trim().toLowerCase();
-  if (
-    cleanHeader === 'image/png' ||
-    cleanHeader === 'image/jpeg' ||
-    cleanHeader === 'image/webp'
-  ) {
-    return cleanHeader;
-  }
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
-    return 'image/jpeg';
-  }
-  if (
-    buf.length >= 12 &&
-    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-    buf.subarray(8, 12).toString('ascii') === 'WEBP'
-  ) {
-    return 'image/webp';
-  }
-  return 'image/png';
+  return inferImageMimeType(buf, headerMime);
 }
+
 
 function extractCloudflareJsonErrorDetail(errJson: unknown): string {
   if (!errJson || typeof errJson !== 'object') return '';
@@ -2502,7 +2525,9 @@ app.post('/api/ai/anchors/analyze', aiRateLimit, async (req, res) => {
     const body = (req.body || {}) as {
       soulId?: unknown;
       soulName?: unknown;
+      name?: unknown;
       appearance?: unknown;
+      bio?: unknown;
       tagline?: unknown;
       traits?: unknown;
       visualSeed?: unknown;
@@ -2511,11 +2536,17 @@ app.post('/api/ai/anchors/analyze', aiRateLimit, async (req, res) => {
     };
 
     const soulId = typeof body.soulId === 'string' ? body.soulId.trim() : '';
-    const soulName = typeof body.soulName === 'string' ? body.soulName.trim() : '';
+    const soulName =
+      (typeof body.soulName === 'string' && body.soulName.trim()) ||
+      (typeof body.name === 'string' && body.name.trim()) ||
+      '';
     const appearance = typeof body.appearance === 'string' ? body.appearance.trim() : '';
+    const bio = typeof body.bio === 'string' ? body.bio.trim() : '';
     const tagline = typeof body.tagline === 'string' ? body.tagline.trim() : '';
     const traits = Array.isArray(body.traits)
-      ? body.traits.map((t) => (typeof t === 'string' ? t : (t as { label?: string })?.label || '').trim()).filter(Boolean)
+      ? body.traits
+          .map((t) => (typeof t === 'string' ? t : (t as { label?: string })?.label || '').trim())
+          .filter(Boolean)
       : [];
 
     const rawAnchors =
@@ -2536,9 +2567,12 @@ app.post('/api/ai/anchors/analyze', aiRateLimit, async (req, res) => {
       resolvedImages.push({ label: 'portrait', image: resolved });
     }
 
-    if (resolvedImages.length === 0) {
+    const hasTextContext = Boolean(appearance || bio || soulName || tagline || traits.length > 0);
+
+    if (resolvedImages.length === 0 && !hasTextContext) {
       res.status(400).json({
-        error: 'Provide 1 to 4 anchor images (or a reference portrait) to analyze visual identity.',
+        error:
+          'Provide 1 to 4 anchor images, reference portrait, or character physical appearance/bio to synthesize visual identity.',
       });
       return;
     }
@@ -2548,6 +2582,7 @@ app.post('/api/ai/anchors/analyze', aiRateLimit, async (req, res) => {
       images: resolvedImages,
       soulName,
       appearance,
+      bio,
       tagline,
       traits,
       cachedModel: cachedWorkingAnchorVisionModel,
@@ -2568,7 +2603,7 @@ app.post('/api/ai/anchors/analyze', aiRateLimit, async (req, res) => {
 
     const externalTurnaroundPrompt = buildExternalTurnaroundPrompt({
       soulName,
-      appearance,
+      appearance: appearance || bio,
       visualAnchorSpec,
       traits,
     });

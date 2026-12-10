@@ -372,6 +372,81 @@ export function normalizeBase64Payload(raw: string): string {
   return (dataUrlPrefix ? dataUrlPrefix[1] : trimmed).replace(/\s+/g, '');
 }
 
+/**
+ * Normalizes content-type headers, magic bytes, and URL extensions to valid Gemini image MIME types.
+ * Specifically transforms application/octet-stream and missing headers to image/webp, image/png, or image/jpeg.
+ */
+export function inferImageMimeType(
+  buf: Buffer,
+  headerMime?: string | null,
+  pathname?: string
+): string {
+  const cleanHeader = (headerMime || '').split(';')[0].trim().toLowerCase();
+  if (
+    cleanHeader &&
+    cleanHeader !== 'application/octet-stream' &&
+    cleanHeader !== 'binary/octet-stream' &&
+    (cleanHeader === 'image/webp' ||
+      cleanHeader === 'image/jpeg' ||
+      cleanHeader === 'image/png' ||
+      cleanHeader === 'image/gif')
+  ) {
+    return cleanHeader;
+  }
+
+  // 1. Magic bytes detection
+  // WebP: RIFF....WEBP
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+
+  // JPEG: FF D8 FF
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+
+  // GIF: GIF87a or GIF89a
+  if (buf.length >= 6 && buf.subarray(0, 3).toString('ascii') === 'GIF') {
+    return 'image/gif';
+  }
+
+  // 2. URL extension inference
+  const pathLower = (pathname || '').toLowerCase();
+  if (pathLower.endsWith('.webp')) {
+    return 'image/webp';
+  }
+  if (pathLower.endsWith('.jpg') || pathLower.endsWith('.jpeg')) {
+    return 'image/jpeg';
+  }
+  if (pathLower.endsWith('.png')) {
+    return 'image/png';
+  }
+  if (pathLower.endsWith('.gif')) {
+    return 'image/gif';
+  }
+
+  return 'image/webp';
+}
+
 export function validateImageAttachmentMimeAndSize(
   rawMimeType: unknown,
   rawBase64Data: unknown

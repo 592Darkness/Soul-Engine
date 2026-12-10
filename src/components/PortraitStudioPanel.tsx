@@ -392,47 +392,75 @@ export const PortraitStudioPanel: React.FC<{
     setSuccessMsg(null);
     let promptToCopy = '';
 
+    const buildLocalPrompt = () => {
+      return buildExternalTurnaroundPrompt({
+        soulName: soul.name,
+        appearance: soul.appearance,
+        visualAnchorSpec,
+        traits: traitLabels,
+      });
+    };
+
     try {
       const refImage = customPortraitUrl || anchors.front;
-      if (!visualAnchorSpec && refImage) {
+      if (!visualAnchorSpec) {
         setAnchorBusyLabel('Synthesizing tailored turnaround prompt…');
-        const analyzed = await analyzeSoulVisualAnchors({
-          soulId: apiSoulId,
-          soulName: soul.name,
-          appearance: soul.appearance,
-          tagline: soul.tagline,
-          traits: traitLabels,
-          visualSeed: soul.avatarConfig?.visualSeed,
-          anchors,
-          portrait: refImage,
-        });
-        promptToCopy = analyzed.externalTurnaroundPrompt;
-        onUpdateSoulPatch(soul.id, {
-          avatarConfig: {
-            ...soul.avatarConfig,
-            visualAnchorSpec: analyzed.visualAnchorSpec,
-            visualSeed: analyzed.visualSeed,
-          },
-        });
+        try {
+          const analyzed = await analyzeSoulVisualAnchors({
+            soulId: apiSoulId,
+            soulName: soul.name,
+            appearance: soul.appearance,
+            tagline: soul.tagline,
+            traits: traitLabels,
+            visualSeed: soul.avatarConfig?.visualSeed,
+            anchors,
+            portrait: refImage,
+          });
+          promptToCopy = analyzed.externalTurnaroundPrompt || buildLocalPrompt();
+          if (analyzed.visualAnchorSpec) {
+            onUpdateSoulPatch(soul.id, {
+              avatarConfig: {
+                ...soul.avatarConfig,
+                visualAnchorSpec: analyzed.visualAnchorSpec,
+                visualSeed: analyzed.visualSeed,
+              },
+            });
+          }
+        } catch (apiErr) {
+          console.warn(
+            '[PortraitStudio] Remote turnaround analysis failed, using instant local fallback:',
+            apiErr
+          );
+          promptToCopy = buildLocalPrompt();
+        }
       } else {
-        promptToCopy = buildExternalTurnaroundPrompt({
-          soulName: soul.name,
-          appearance: soul.appearance,
-          visualAnchorSpec,
-          traits: traitLabels,
-        });
+        promptToCopy = buildLocalPrompt();
+      }
+
+      if (!promptToCopy) {
+        promptToCopy = buildLocalPrompt();
       }
 
       if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         await navigator.clipboard.writeText(promptToCopy);
       }
       setCopiedTurnaround(true);
-      setSuccessMsg('Copied 2x2 turnaround prompt for Nano Banana / Gemini / Midjourney.');
+      setSuccessMsg('Turnaround prompt copied to clipboard');
       setTimeout(() => setCopiedTurnaround(false), 2500);
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Could not prepare turnaround sheet prompt.'
-      );
+      try {
+        promptToCopy = buildLocalPrompt();
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          await navigator.clipboard.writeText(promptToCopy);
+        }
+        setCopiedTurnaround(true);
+        setSuccessMsg('Turnaround prompt copied to clipboard');
+        setTimeout(() => setCopiedTurnaround(false), 2500);
+      } catch {
+        setErrorMsg(
+          err instanceof Error ? err.message : 'Could not prepare turnaround sheet prompt.'
+        );
+      }
     } finally {
       setAnchorBusyLabel(null);
     }

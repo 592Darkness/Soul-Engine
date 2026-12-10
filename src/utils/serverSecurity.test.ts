@@ -14,6 +14,7 @@ import {
   validateGoogleWorkspaceProxyUrl,
   isOriginAllowed,
   buildContentSecurityPolicy,
+  inferImageMimeType,
 } from './serverSecurity';
 import { serializeChatContentsForApi } from '../services/geminiClient';
 import {
@@ -1998,6 +1999,136 @@ test('POST /api/ai/image trims CF env vars, parses JSON result.image and binary 
     else process.env.CF_ACCOUNT_ID = prevAccountId;
     if (prevApiToken === undefined) delete process.env.CF_API_TOKEN;
     else process.env.CF_API_TOKEN = prevApiToken;
+  }
+});
+
+test('POST /api/ai/anchors/analyze succeeds in text-only mode (0 images + appearance text) and normalizes application/octet-stream Supabase Storage images to image/webp for Gemini Vision', async () => {
+  const capturedParts: Array<Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>> = [];
+
+  const mockAiClient = {
+    models: {
+      generateContent: async (req: {
+        model: string;
+        contents: Array<{ role: string; parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> }>;
+      }) => {
+        capturedParts.push(req.contents[0].parts);
+        return {
+          text: 'Sharp jawline, cool olive skin, amber eyes, defined brows, wavy jet-black bob, slim neck with charcoal crewneck collar.',
+        };
+      },
+    },
+  };
+
+  // Mock remote WebP image with octet-stream Content-Type from Supabase Storage
+  const sampleWebpBuffer = Buffer.from([
+    0x52, 0x49, 0x46, 0x46, // 'RIFF'
+    0x24, 0x00, 0x00, 0x00, // file size
+    0x57, 0x45, 0x42, 0x50, // 'WEBP'
+    0x56, 0x50, 0x38, 0x20, // 'VP8 '
+    0x18, 0x00, 0x00, 0x00,
+    0x30, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x01, 0x00, 0x01, 0x00, 0x02, 0x00, 0x34, 0x25,
+  ]);
+
+  const mockFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = String(input);
+    if (urlStr.includes('supabase.co')) {
+      return new Response(sampleWebpBuffer, {
+        status: 200,
+        headers: {
+          'content-type': 'application/octet-stream', // Supabase default octet-stream header
+        },
+      });
+    }
+    return fetch(input, init);
+  };
+
+  const app = createSoulEngineApp({
+    verifyJwt: async (jwt: string) =>
+      jwt === 'test-jwt' ? { userId: 'user-1', email: 'user@example.com' } : null,
+    verifySoulOwnership: async () => true,
+    aiClient: mockAiClient as unknown as NonNullable<Parameters<typeof createSoulEngineApp>[0]>['aiClient'],
+    fetchFn: mockFetch as unknown as typeof fetch,
+  });
+
+  const { baseUrl, close } = await startEphemeralServer(app);
+  try {
+    // 1. Text-only mode: 0 images provided, appearance + bio + name text provided
+    const textOnlyRes = await fetch(`${baseUrl}/api/ai/anchors/analyze`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer test-jwt',
+      },
+      body: JSON.stringify({
+        soulName: 'Lyra',
+        appearance: 'Silver shoulder-length hair, violet eyes, high cheekbones, wearing a dark velvet blazer.',
+        traits: ['Analytical', 'Eloquent'],
+      }),
+    });
+
+    assert.equal(textOnlyRes.status, 200);
+    const textOnlyJson = (await textOnlyRes.json()) as {
+      visualAnchorSpec?: string;
+      externalTurnaroundPrompt?: string;
+      analyzedAngles?: string[];
+      modelUsed?: string;
+    };
+
+    assert.deepEqual(textOnlyJson.analyzedAngles, []);
+    assert.ok(textOnlyJson.visualAnchorSpec?.includes('Sharp jawline'));
+    assert.ok(textOnlyJson.externalTurnaroundPrompt?.includes('Lyra'));
+    assert.ok(textOnlyJson.externalTurnaroundPrompt?.includes('Bottom-Right Panel'));
+    assert.equal(textOnlyJson.modelUsed, 'gemini-2.5-flash-lite');
+
+    // Verify Gemini request parts contained ONLY text prompt and ZERO inlineData image parts
+    const lastParts = capturedParts[capturedParts.length - 1];
+    assert.ok(lastParts && lastParts.length > 0);
+    const hasInlineData = lastParts.some((p) => Boolean(p.inlineData));
+    assert.equal(hasInlineData, false, 'Text-only mode must not send inlineData to Gemini');
+    const textPart = lastParts.find((p) => Boolean(p.text));
+    assert.ok(textPart?.text?.includes('Character name: Lyra'));
+    assert.ok(textPart?.text?.includes('Silver shoulder-length hair'));
+
+    // 2. Supabase Storage image with application/octet-stream normalized to image/webp
+    capturedParts.length = 0;
+    const supabaseImageRes = await fetch(`${baseUrl}/api/ai/anchors/analyze`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer test-jwt',
+      },
+      body: JSON.stringify({
+        soulName: 'Lyra',
+        anchors: {
+          front: 'https://test-project.supabase.co/storage/v1/object/public/soul-assets/characters/lyra/front',
+        },
+      }),
+    });
+
+    assert.equal(supabaseImageRes.status, 200);
+    const supabaseJson = (await supabaseImageRes.json()) as {
+      visualAnchorSpec?: string;
+      analyzedAngles?: string[];
+    };
+    assert.deepEqual(supabaseJson.analyzedAngles, ['front']);
+
+    // Verify Gemini received inlineData with normalized 'image/webp' MIME type
+    const imageParts = capturedParts[capturedParts.length - 1];
+    const inlineDataPart = imageParts.find((p) => Boolean(p.inlineData));
+    assert.ok(inlineDataPart?.inlineData, 'Image inlineData must be sent to Gemini Vision');
+    assert.equal(
+      inlineDataPart.inlineData.mimeType,
+      'image/webp',
+      'Supabase octet-stream must be normalized to image/webp'
+    );
+    assert.equal(inlineDataPart.inlineData.data, sampleWebpBuffer.toString('base64'));
+
+    // 3. Direct inferImageMimeType verification for edge cases
+    assert.equal(inferImageMimeType(sampleWebpBuffer, 'application/octet-stream'), 'image/webp');
+    assert.equal(inferImageMimeType(sampleWebpBuffer, ''), 'image/webp');
+    assert.equal(inferImageMimeType(sampleWebpBuffer, null, 'https://example.com/asset.webp'), 'image/webp');
+  } finally {
+    await close();
   }
 });
 
