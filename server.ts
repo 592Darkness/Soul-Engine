@@ -62,6 +62,41 @@ import {
   stripWorkspaceSecretsFromClientResponse,
   verifySupabaseUserJwt,
 } from './src/utils/googleWorkspaceServer.ts';
+import {
+  GMAIL_MODIFY_SCOPE,
+  GmailInsufficientScopeError,
+  executeConfirmedGmailAction,
+  type GmailUiAction,
+} from './src/utils/gmailWorkspaceTools.ts';
+import {
+  buildGmailFunctionDeclarations,
+  executeGmailToolCall,
+  getGmailToolStatusLabel,
+  isGmailToolName,
+} from './src/utils/gmailGeminiTools.ts';
+import {
+  CALENDAR_EVENTS_SCOPE,
+  CalendarInsufficientScopeError,
+  executeConfirmedCalendarAction,
+  type CalendarUiAction,
+} from './src/utils/calendarWorkspaceTools.ts';
+import {
+  TASKS_SCOPE,
+  TasksInsufficientScopeError,
+  executeConfirmedTasksAction,
+  type TasksUiAction,
+} from './src/utils/tasksWorkspaceTools.ts';
+import {
+  buildCalendarFunctionDeclarations,
+  buildTasksFunctionDeclarations,
+  executeCalendarToolCall,
+  executeTasksToolCall,
+  getCalendarToolStatusLabel,
+  getTasksToolStatusLabel,
+  isCalendarToolName,
+  isTasksToolName,
+  type WorkspaceUiAction,
+} from './src/utils/calendarTasksGeminiTools.ts';
 import { startAutonomousHeartbeatLoop } from './src/utils/autonomousHeartbeat.ts';
 import {
   PROACTIVE_PUSH_INTERVAL_MS,
@@ -129,6 +164,7 @@ import type {
   AvatarConfig,
   MemoryCategory,
   MemoryItem,
+  ServicePermissionLevel,
   Soul,
   SoulCadenceProfile,
   SoulVisualAnchors,
@@ -510,6 +546,40 @@ export interface SoulEngineAppOptions {
   ttsAiClient?: { models: GoogleGenAI['models'] };
   fetchFn?: typeof fetch;
   cloudflareConfig?: { accountId?: string; apiToken?: string };
+  gmailToolExecutor?: (params: {
+    userId: string;
+    userEmail: string;
+    permission: ServicePermissionLevel;
+    toolName: string;
+    args: Record<string, unknown>;
+  }) => Promise<{ responsePayload: Record<string, unknown>; uiAction?: GmailUiAction }>;
+  confirmedGmailActionExecutor?: (
+    userId: string,
+    payload: Record<string, unknown>
+  ) => Promise<{ ok: boolean; message: string; data?: Record<string, unknown> }>;
+  calendarToolExecutor?: (params: {
+    userId: string;
+    userEmail: string;
+    permission: ServicePermissionLevel;
+    timeZone?: string;
+    toolName: string;
+    args: Record<string, unknown>;
+  }) => Promise<{ responsePayload: Record<string, unknown>; uiAction?: CalendarUiAction }>;
+  tasksToolExecutor?: (params: {
+    userId: string;
+    permission: ServicePermissionLevel;
+    toolName: string;
+    args: Record<string, unknown>;
+  }) => Promise<{ responsePayload: Record<string, unknown>; uiAction?: TasksUiAction }>;
+  confirmedCalendarActionExecutor?: (
+    userId: string,
+    userEmail: string,
+    payload: Record<string, unknown>
+  ) => Promise<{ ok: boolean; message: string; data?: Record<string, unknown> }>;
+  confirmedTasksActionExecutor?: (
+    userId: string,
+    payload: Record<string, unknown>
+  ) => Promise<{ ok: boolean; message: string; data?: Record<string, unknown> }>;
 }
 
 const CF_FLUX_2_DEV_MODEL = '@cf/black-forest-labs/flux-2-dev';
@@ -940,7 +1010,7 @@ export function createSoulEngineApp(options?: SoulEngineAppOptions) {
     return true;
   };
 
-// 1. Streaming Chat (supports Multimodal Image Vision + Google Search + URL Context + Resilient Retry)
+// 1. Streaming Chat (supports Multimodal Image Vision + Google Search + URL Context + Gmail Tools + Resilient Retry)
 app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (req, res) => {
   const payloadCheck = validateChatRequestPayload(req.body);
   if (!payloadCheck.valid) {
@@ -959,16 +1029,90 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
     return;
   }
 
-  const { model: reqModel, thinkingMode, systemInstruction, webSearchEnabled, hasUrls } =
-    req.body as {
-      model?: string;
-      thinkingMode?: string;
-      systemInstruction?: string;
-      webSearchEnabled?: boolean;
-      hasUrls?: boolean;
-    };
+  const {
+    model: reqModel,
+    thinkingMode,
+    systemInstruction,
+    webSearchEnabled,
+    hasUrls,
+    soulId,
+    timeZone: reqTimeZone,
+    gmailPermission: reqGmailPermission,
+    calendarPermission: reqCalendarPermission,
+    tasksPermission: reqTasksPermission,
+  } = req.body as {
+    model?: string;
+    thinkingMode?: string;
+    systemInstruction?: string;
+    webSearchEnabled?: boolean;
+    hasUrls?: boolean;
+    soulId?: string;
+    timeZone?: string;
+    gmailPermission?: unknown;
+    calendarPermission?: unknown;
+    tasksPermission?: unknown;
+  };
 
   const normalizedContents = payloadCheck.normalizedContents;
+
+  const parseServicePermission = (val: unknown): ServicePermissionLevel | null =>
+    val === 'off' || val === 'read' || val === 'propose_actions' ? val : null;
+
+  let resolvedGmailPermission: ServicePermissionLevel =
+    parseServicePermission(reqGmailPermission) ?? 'off';
+  let resolvedCalendarPermission: ServicePermissionLevel =
+    parseServicePermission(reqCalendarPermission) ?? 'off';
+  let resolvedTasksPermission: ServicePermissionLevel =
+    parseServicePermission(reqTasksPermission) ?? 'off';
+
+  const needsDbPermissionLookup =
+    (!parseServicePermission(reqGmailPermission) ||
+      !parseServicePermission(reqCalendarPermission) ||
+      !parseServicePermission(reqTasksPermission)) &&
+    typeof soulId === 'string' &&
+    soulId.trim();
+
+  if (needsDbPermissionLookup) {
+    const supabaseAdmin = getSupabaseAdminClient();
+    if (supabaseAdmin) {
+      try {
+        const { data: soulRow } = await supabaseAdmin
+          .from('souls')
+          .select('data')
+          .eq('user_id', String(res.locals.verifiedUserId || ''))
+          .eq('id', soulId!.trim())
+          .maybeSingle();
+        const perms = (
+          soulRow?.data as
+            | { permissions?: { gmail?: unknown; calendar?: unknown; tasks?: unknown } }
+            | undefined
+        )?.permissions;
+        if (!parseServicePermission(reqGmailPermission)) {
+          const dbGmail = parseServicePermission(perms?.gmail);
+          if (dbGmail) resolvedGmailPermission = dbGmail;
+        }
+        if (!parseServicePermission(reqCalendarPermission)) {
+          const dbCal = parseServicePermission(perms?.calendar);
+          if (dbCal) resolvedCalendarPermission = dbCal;
+        }
+        if (!parseServicePermission(reqTasksPermission)) {
+          const dbTasks = parseServicePermission(perms?.tasks);
+          if (dbTasks) resolvedTasksPermission = dbTasks;
+        }
+      } catch {
+        // Non-fatal fallback
+      }
+    }
+  }
+
+  const resolvedClientTimeZone =
+    typeof reqTimeZone === 'string' && reqTimeZone.trim() ? reqTimeZone.trim() : undefined;
+
+  const workspaceDeclarations = [
+    ...buildGmailFunctionDeclarations(resolvedGmailPermission),
+    ...buildCalendarFunctionDeclarations(resolvedCalendarPermission),
+    ...buildTasksFunctionDeclarations(resolvedTasksPermission),
+  ];
 
   res.status(200);
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -1008,13 +1152,25 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
         /^[a-z0-9][a-z0-9._-]{2,64}$/i.test(normalizedReqModel))
         ? normalizedReqModel
         : DEFAULT_CHAT_MODEL;
-    const baseTools: Array<Record<string, Record<string, never>>> = [];
-    if (hasUrls) baseTools.push({ urlContext: {} });
-    const tools: Array<Record<string, Record<string, never>>> = webSearchEnabled
-      ? [{ googleSearch: {} }, ...baseTools]
-      : baseTools;
+
+    const buildPassToolsAndConfig = (useSearch: boolean, includeWorkspaceTools: boolean) => {
+      const passTools: Array<Record<string, unknown>> = [];
+      if (useSearch) passTools.push({ googleSearch: {} });
+      if (hasUrls) passTools.push({ urlContext: {} });
+      if (includeWorkspaceTools && workspaceDeclarations.length > 0) {
+        passTools.push({ functionDeclarations: workspaceDeclarations });
+      }
+      const hasBuiltIn = Boolean(useSearch || hasUrls);
+      const hasFunctions = includeWorkspaceTools && workspaceDeclarations.length > 0;
+      return {
+        tools: passTools,
+        toolConfig:
+          hasBuiltIn && hasFunctions ? { includeServerSideToolInvocations: true } : undefined,
+      };
+    };
 
     const sourceMap = new Map<string, { title: string; uri: string }>();
+    const pendingUiActions: WorkspaceUiAction[] = [];
     let fullText = '';
     let finishReason = '';
 
@@ -1038,39 +1194,115 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
       }
     };
 
+    type StreamPart = Record<string, unknown>;
+    type RawFunctionCall = { id?: string; name?: string; args?: Record<string, unknown> };
+
+    const conversationContents: Array<{ role: 'user' | 'model'; parts: StreamPart[] }> =
+      normalizedContents.map((t) => ({
+        role: t.role,
+        parts: t.parts as unknown as StreamPart[],
+      }));
+
     const runStreamPass = async (
       targetModel: string,
       includeThinking: boolean,
-      passTools: Array<Record<string, Record<string, never>>>
-    ) => {
+      passTools: Array<Record<string, unknown>>,
+      passToolConfig?: Record<string, unknown>
+    ): Promise<{
+      turnText: string;
+      modelParts: StreamPart[];
+      functionCalls: RawFunctionCall[];
+    }> => {
       const targetThinkingLevel = includeThinking
         ? resolveThinkingLevel(targetModel, thinkingMode)
         : undefined;
 
       const stream = await activeAi.models.generateContentStream({
         model: targetModel,
-        contents: normalizedContents,
+        contents: conversationContents,
         config: {
           abortSignal: abortController.signal,
           systemInstruction: systemInstruction || undefined,
           ...(targetThinkingLevel ? { thinkingConfig: { thinkingLevel: targetThinkingLevel } } : {}),
           ...(passTools.length > 0 ? { tools: passTools } : {}),
+          ...(passToolConfig ? { toolConfig: passToolConfig } : {}),
         },
       });
 
       const timestampSanitizer = createLeadingTimestampStreamSanitizer();
+      const modelParts: StreamPart[] = [];
+      const seenCallKeys = new Set<string>();
+      const functionCalls: RawFunctionCall[] = [];
+      let turnText = '';
 
       for await (const chunk of stream) {
         if (clientClosed) break;
+        const chunkAny = chunk as {
+          text?: string;
+          functionCalls?: RawFunctionCall[];
+          candidates?: Array<{
+            finishReason?: string;
+            content?: { parts?: StreamPart[] };
+            groundingMetadata?: {
+              groundingChunks?: Array<{ web?: { uri?: string; title?: string } }>;
+            };
+          }>;
+          promptFeedback?: { blockReason?: string };
+        };
+
         const chunkReason =
-          chunk.candidates?.[0]?.finishReason ||
-          (chunk as { promptFeedback?: { blockReason?: string } }).promptFeedback?.blockReason;
+          chunkAny.candidates?.[0]?.finishReason || chunkAny.promptFeedback?.blockReason;
         if (chunkReason) {
           finishReason = String(chunkReason);
         }
+
+        const candidateParts = chunkAny.candidates?.[0]?.content?.parts;
+        if (Array.isArray(candidateParts)) {
+          for (const part of candidateParts) {
+            if (!part || typeof part !== 'object') continue;
+            if (part.functionCall && typeof part.functionCall === 'object') {
+              const fc = part.functionCall as RawFunctionCall;
+              const callKey = `${fc.id || ''}:${fc.name || ''}:${JSON.stringify(fc.args || {})}`;
+              if (!seenCallKeys.has(callKey)) {
+                seenCallKeys.add(callKey);
+                functionCalls.push(fc);
+              }
+              modelParts.push(part);
+            } else if (part.thoughtSignature || part.thought) {
+              modelParts.push(part);
+            } else if (typeof part.text === 'string' && part.text.length > 0) {
+              const prev = modelParts[modelParts.length - 1];
+              if (
+                prev &&
+                typeof prev.text === 'string' &&
+                !prev.functionCall &&
+                !prev.thought &&
+                !prev.thoughtSignature
+              ) {
+                prev.text += part.text;
+              } else {
+                modelParts.push({ text: part.text });
+              }
+            }
+          }
+        }
+
+        if (Array.isArray(chunkAny.functionCalls)) {
+          for (const fc of chunkAny.functionCalls) {
+            if (!fc || !fc.name) continue;
+            const callKey = `${fc.id || ''}:${fc.name || ''}:${JSON.stringify(fc.args || {})}`;
+            if (!seenCallKeys.has(callKey)) {
+              seenCallKeys.add(callKey);
+              functionCalls.push(fc);
+              modelParts.push({ functionCall: fc });
+            }
+          }
+        }
+
         if (chunk.text) {
           const sanitizedDelta = timestampSanitizer.push(chunk.text);
           if (sanitizedDelta) {
+            turnText += sanitizedDelta;
             fullText += sanitizedDelta;
             sendEvent({ chunk: sanitizedDelta });
           }
@@ -1080,75 +1312,287 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
 
       const flushedRemainder = timestampSanitizer.flush();
       if (flushedRemainder && !clientClosed) {
+        turnText += flushedRemainder;
         fullText += flushedRemainder;
         sendEvent({ chunk: flushedRemainder });
       }
+
+      return { turnText, modelParts, functionCalls };
     };
 
-    let activeTools = tools;
-    let searchFallbackUsed = false;
+    const runWorkspaceTool = async (
+      toolName: string,
+      args: Record<string, unknown>
+    ): Promise<{ responsePayload: Record<string, unknown>; uiAction?: WorkspaceUiAction }> => {
+      const userId = String(res.locals.verifiedUserId || '');
+      const userEmail = String(res.locals.verifiedUserEmail || '');
 
-    try {
-      await withAutoRetry(
-        async () => {
-          if (fullText.length > 0) {
-            throw new FatalApiError('Stream interrupted after partial output.');
-          }
-          try {
-            await runStreamPass(model, true, activeTools);
-          } catch (err) {
-            const status = extractHttpStatus(err);
-            const msg = err instanceof Error ? err.message : String(err);
-            const isRateLimited =
-              status === 429 || /RESOURCE_EXHAUSTED|429|rate limit|quota/i.test(msg);
-
-            if (
-              !searchFallbackUsed &&
-              webSearchEnabled &&
-              fullText.length === 0 &&
-              !isAbortError(err) &&
-              !abortController.signal.aborted &&
-              (isRateLimited || isStreamModelOrConfigError(err))
-            ) {
-              searchFallbackUsed = true;
-              activeTools = baseTools;
-              await runStreamPass(model, true, activeTools);
-              return;
-            }
-
-            if (isStreamModelOrConfigError(err)) {
-              throw new FatalApiError(msg, status || undefined);
-            }
-            throw err;
-          }
-        },
-        {
-          signal: abortController.signal,
-          maxRetries: 1,
-          onRetry: (info) => {
-            sendEvent({
-              retrying: true,
-              attempt: info.attempt,
-              delayMs: info.delayMs,
-              reason: info.reason,
-            });
-          },
+      if (isGmailToolName(toolName)) {
+        if (options?.gmailToolExecutor) {
+          return options.gmailToolExecutor({
+            userId,
+            userEmail,
+            permission: resolvedGmailPermission,
+            toolName,
+            args,
+          });
         }
-      );
-    } catch (primaryErr) {
-      if (
-        isAbortError(primaryErr) ||
-        clientClosed ||
-        abortController.signal.aborted ||
-        isAuthError(primaryErr) ||
-        fullText.length > 0 ||
-        (!isStreamModelOrConfigError(primaryErr) && !isRetryableGeminiFallbackError(primaryErr))
-      ) {
-        throw primaryErr;
+
+        const { deps, configError } = createWorkspaceServerDeps();
+        if (!deps) {
+          return {
+            responsePayload: {
+              error:
+                configError ||
+                'Google Workspace server integration is not configured. Ask the user to connect Gmail in Connected Accounts.',
+            },
+          };
+        }
+
+        return executeGmailToolCall({
+          deps,
+          userId,
+          userEmail,
+          permission: resolvedGmailPermission,
+          toolName,
+          args,
+        });
       }
+
+      if (isCalendarToolName(toolName)) {
+        if (options?.calendarToolExecutor) {
+          return options.calendarToolExecutor({
+            userId,
+            userEmail,
+            permission: resolvedCalendarPermission,
+            timeZone: resolvedClientTimeZone,
+            toolName,
+            args,
+          });
+        }
+
+        const { deps, configError } = createWorkspaceServerDeps();
+        if (!deps) {
+          return {
+            responsePayload: {
+              error:
+                configError ||
+                'Google Workspace server integration is not configured. Ask the user to connect Google Calendar in Connected Accounts.',
+            },
+          };
+        }
+
+        return executeCalendarToolCall({
+          deps,
+          userId,
+          userEmail,
+          permission: resolvedCalendarPermission,
+          timeZone: resolvedClientTimeZone,
+          toolName,
+          args,
+        });
+      }
+
+      if (isTasksToolName(toolName)) {
+        if (options?.tasksToolExecutor) {
+          return options.tasksToolExecutor({
+            userId,
+            permission: resolvedTasksPermission,
+            toolName,
+            args,
+          });
+        }
+
+        const { deps, configError } = createWorkspaceServerDeps();
+        if (!deps) {
+          return {
+            responsePayload: {
+              error:
+                configError ||
+                'Google Workspace server integration is not configured. Ask the user to connect Google Tasks in Connected Accounts.',
+            },
+          };
+        }
+
+        return executeTasksToolCall({
+          deps,
+          userId,
+          permission: resolvedTasksPermission,
+          toolName,
+          args,
+        });
+      }
+
+      return { responsePayload: { error: `Unsupported tool "${toolName}".` } };
+    };
+
+    let activeUseSearch = Boolean(webSearchEnabled);
+    let searchFallbackUsed = false;
+    const MAX_GMAIL_TOOL_ITERATIONS = 8;
+
+    for (let toolTurn = 0; toolTurn <= MAX_GMAIL_TOOL_ITERATIONS; toolTurn++) {
+      if (clientClosed || abortController.signal.aborted) break;
+
+      const { tools: passTools, toolConfig: passToolConfig } = buildPassToolsAndConfig(
+        activeUseSearch,
+        true
+      );
+      let passResult: {
+        turnText: string;
+        modelParts: StreamPart[];
+        functionCalls: RawFunctionCall[];
+      } = { turnText: '', modelParts: [], functionCalls: [] };
+
+      try {
+        await withAutoRetry(
+          async () => {
+            if (passResult.turnText.length > 0 || passResult.functionCalls.length > 0) {
+              throw new FatalApiError('Stream interrupted after partial output.');
+            }
+            try {
+              passResult = await runStreamPass(model, true, passTools, passToolConfig);
+            } catch (err) {
+              const status = extractHttpStatus(err);
+              const msg = err instanceof Error ? err.message : String(err);
+              const isRateLimited =
+                status === 429 || /RESOURCE_EXHAUSTED|429|rate limit|quota/i.test(msg);
+
+              if (
+                !searchFallbackUsed &&
+                activeUseSearch &&
+                passResult.turnText.length === 0 &&
+                passResult.functionCalls.length === 0 &&
+                !isAbortError(err) &&
+                !abortController.signal.aborted &&
+                (isRateLimited || isStreamModelOrConfigError(err))
+              ) {
+                searchFallbackUsed = true;
+                activeUseSearch = false;
+                const retryCfg = buildPassToolsAndConfig(false, true);
+                passResult = await runStreamPass(model, true, retryCfg.tools, retryCfg.toolConfig);
+                return;
+              }
+
+              if (isStreamModelOrConfigError(err)) {
+                throw new FatalApiError(msg, status || undefined);
+              }
+              throw err;
+            }
+          },
+          {
+            signal: abortController.signal,
+            maxRetries: toolTurn === 0 ? 1 : 0,
+            onRetry: (info) => {
+              sendEvent({
+                retrying: true,
+                attempt: info.attempt,
+                delayMs: info.delayMs,
+                reason: info.reason,
+              });
+            },
+          }
+        );
+      } catch (primaryErr) {
+        if (
+          isAbortError(primaryErr) ||
+          clientClosed ||
+          abortController.signal.aborted ||
+          isAuthError(primaryErr) ||
+          fullText.length > 0 ||
+          toolTurn > 0 ||
+          (!isStreamModelOrConfigError(primaryErr) && !isRetryableGeminiFallbackError(primaryErr))
+        ) {
+          throw primaryErr;
+        }
+        break;
+      }
+
+      if (passResult.functionCalls.length === 0 || workspaceDeclarations.length === 0) {
+        break;
+      }
+
+      if (toolTurn >= MAX_GMAIL_TOOL_ITERATIONS) {
+        break;
+      }
+
+      // Append model turn preserving thoughtSignature and functionCall parts
+      conversationContents.push({
+        role: 'model',
+        parts:
+          passResult.modelParts.length > 0
+            ? passResult.modelParts
+            : passResult.functionCalls.map((fc) => ({ functionCall: fc })),
+      });
+
+      const responseParts: StreamPart[] = [];
+      for (const call of passResult.functionCalls) {
+        if (clientClosed || abortController.signal.aborted) break;
+        const callName = String(call.name || '');
+        if (isGmailToolName(callName)) {
+          sendEvent({ toolStatus: getGmailToolStatusLabel(callName) });
+        } else if (isCalendarToolName(callName)) {
+          sendEvent({ toolStatus: getCalendarToolStatusLabel(callName) });
+        } else if (isTasksToolName(callName)) {
+          sendEvent({ toolStatus: getTasksToolStatusLabel(callName) });
+        }
+        const toolOutcome =
+          isGmailToolName(callName) ||
+          isCalendarToolName(callName) ||
+          isTasksToolName(callName)
+            ? await runWorkspaceTool(callName, (call.args || {}) as Record<string, unknown>)
+            : { responsePayload: { error: `Unsupported tool "${callName}".` } };
+
+        if (toolOutcome.uiAction) {
+          pendingUiActions.push(toolOutcome.uiAction);
+        }
+
+        responseParts.push({
+          functionResponse: {
+            ...(call.id ? { id: call.id } : {}),
+            name: callName,
+            response: toolOutcome.responsePayload,
+          },
+        });
+      }
+
+      conversationContents.push({
+        role: 'user',
+        parts: responseParts,
+      });
     }
 
-    if (!fullText.trim() && !clientClosed && !abortController.signal.aborted) {
+    if (pendingUiActions.length > 0 && !fullText.trim() && !clientClosed) {
+      const hasCompose = pendingUiActions.some((a) => a.type === 'gmail_compose_card');
+      const hasScopeUpgrade = pendingUiActions.some(
+        (a) => a.type === 'gmail_scope_upgrade' || a.type === 'workspace_scope_upgrade'
+      );
+      const hasCalendar = pendingUiActions.some(
+        (a) => a.type === 'calendar_events_card' || a.type === 'calendar_confirm_action'
+      );
+      const hasTasks = pendingUiActions.some(
+        (a) => a.type === 'tasks_checklist_card' || a.type === 'tasks_confirm_action'
+      );
+      fullText = hasCompose
+        ? 'Here is the email draft for your review.'
+        : hasScopeUpgrade
+          ? 'Additional Google Workspace permission is needed to complete that action.'
+          : hasCalendar && hasTasks
+            ? 'Here are your calendar events and tasks below.'
+            : hasCalendar
+              ? 'Here is your Google Calendar update below.'
+              : hasTasks
+                ? 'Here is your Google Tasks checklist below.'
+                : 'Please review and confirm the Workspace action below.';
+      sendEvent({ chunk: fullText });
+    }
+
+    if (
+      !fullText.trim() &&
+      pendingUiActions.length === 0 &&
+      !clientClosed &&
+      !abortController.signal.aborted
+    ) {
+      const fallbackCfg = buildPassToolsAndConfig(false, false);
       const fallbackResponse = await generateGeminiWithFallback(
         activeAi,
         {
@@ -1156,7 +1600,7 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
           config: {
             abortSignal: abortController.signal,
             systemInstruction: systemInstruction || undefined,
-            ...(baseTools.length > 0 ? { tools: baseTools } : {}),
+            ...(fallbackCfg.tools.length > 0 ? { tools: fallbackCfg.tools } : {}),
           },
         },
         {
@@ -1193,7 +1637,10 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
       sendEvent({ sources: Array.from(sourceMap.values()).slice(0, 6) });
     }
 
-    sendEvent({ done: true });
+    sendEvent({
+      ...(pendingUiActions.length > 0 ? { uiActions: pendingUiActions } : {}),
+      done: true,
+    });
     if (!res.writableEnded) res.end();
   } catch (err) {
     if (!isAbortError(err) && !clientClosed) {
@@ -4916,6 +5363,132 @@ app.post('/api/google/workspace/proxy', proxyRateLimit, async (req, res) => {
     res.status(500).json({
       error: `Workspace API proxy error: ${sanitizeErrorMessage(err)}`,
     });
+  }
+});
+
+app.post('/api/google/workspace/gmail/action', proxyRateLimit, async (req, res) => {
+  try {
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
+    const payload = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+
+    if (options?.confirmedGmailActionExecutor) {
+      const result = await options.confirmedGmailActionExecutor(verifiedUserId, payload);
+      res.json(result);
+      return;
+    }
+
+    const { deps, configError } = createWorkspaceServerDeps();
+    if (!deps) {
+      res.status(500).json({ error: configError || 'Server Workspace OAuth configuration incomplete.' });
+      return;
+    }
+
+    const result = await executeConfirmedGmailAction(deps, verifiedUserId, payload);
+    res.json(result);
+  } catch (err) {
+    if (err instanceof GmailInsufficientScopeError) {
+      res.status(403).json({
+        code: 'insufficient_gmail_scope',
+        needsScopeUpgrade: true,
+        requiredScope: err.requiredScope || GMAIL_MODIFY_SCOPE,
+        error: err.message,
+      });
+      return;
+    }
+    const msg = sanitizeErrorMessage(err);
+    const status = /required|invalid|unsupported/i.test(msg) ? 400 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+app.post('/api/google/workspace/calendar/action', proxyRateLimit, async (req, res) => {
+  try {
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
+    const verifiedUserEmail = String(res.locals.verifiedUserEmail || '');
+    const payload = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+
+    if (options?.confirmedCalendarActionExecutor) {
+      const result = await options.confirmedCalendarActionExecutor(
+        verifiedUserId,
+        verifiedUserEmail,
+        payload
+      );
+      res.json(result);
+      return;
+    }
+
+    const { deps, configError } = createWorkspaceServerDeps();
+    if (!deps) {
+      res.status(500).json({ error: configError || 'Server Workspace OAuth configuration incomplete.' });
+      return;
+    }
+
+    const result = await executeConfirmedCalendarAction(
+      deps,
+      verifiedUserId,
+      verifiedUserEmail,
+      payload
+    );
+    res.json(result);
+  } catch (err) {
+    if (err instanceof CalendarInsufficientScopeError) {
+      res.status(403).json({
+        code: 'insufficient_calendar_scope',
+        needsScopeUpgrade: true,
+        service: 'calendar',
+        requiredScope: err.requiredScope || CALENDAR_EVENTS_SCOPE,
+        error: err.message,
+      });
+      return;
+    }
+    const msg = sanitizeErrorMessage(err);
+    const status = /required|invalid|unsupported/i.test(msg) ? 400 : 500;
+    res.status(status).json({ error: msg });
+  }
+});
+
+app.post('/api/google/workspace/tasks/action', proxyRateLimit, async (req, res) => {
+  try {
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
+    const payload = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+      string,
+      unknown
+    >;
+
+    if (options?.confirmedTasksActionExecutor) {
+      const result = await options.confirmedTasksActionExecutor(verifiedUserId, payload);
+      res.json(result);
+      return;
+    }
+
+    const { deps, configError } = createWorkspaceServerDeps();
+    if (!deps) {
+      res.status(500).json({ error: configError || 'Server Workspace OAuth configuration incomplete.' });
+      return;
+    }
+
+    const result = await executeConfirmedTasksAction(deps, verifiedUserId, payload);
+    res.json(result);
+  } catch (err) {
+    if (err instanceof TasksInsufficientScopeError) {
+      res.status(403).json({
+        code: 'insufficient_tasks_scope',
+        needsScopeUpgrade: true,
+        service: 'tasks',
+        requiredScope: err.requiredScope || TASKS_SCOPE,
+        error: err.message,
+      });
+      return;
+    }
+    const msg = sanitizeErrorMessage(err);
+    const status = /required|invalid|unsupported/i.test(msg) ? 400 : 500;
+    res.status(status).json({ error: msg });
   }
 });
 

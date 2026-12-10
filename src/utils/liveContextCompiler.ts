@@ -13,6 +13,11 @@ import {
   type SoulServicePermissions,
 } from '../types/soul.ts';
 import { wrapUntrustedExternalData } from './promptSanitizer.ts';
+import {
+  describeRRuleHuman,
+  formatTime12Hour,
+  parseTaskNotesMetadata,
+} from './tasksWorkspaceTools.ts';
 
 export type ContextSourceKey = keyof SoulServicePermissions;
 
@@ -206,10 +211,15 @@ export function compileLiveSoulContext(params: {
       lastSynced = workspace.tasks.lastSynced;
       if (items.length > 0) {
         sectionBody = items
-          .map(
-            (t) =>
-              `- [id=${t.id}] ${t.title}${t.due ? ` (due ${fmtShortTime(t.due)})` : ''}${t.notes ? ` — ${t.notes.slice(0, 80)}` : ''}`
-          )
+          .map((t) => {
+            const parsedMeta = parseTaskNotesMetadata(t.notes);
+            const timeBit = parsedMeta.dueTime ? ` at ${formatTime12Hour(parsedMeta.dueTime)}` : '';
+            const repeatBit = parsedMeta.recurrenceRule
+              ? ` [${describeRRuleHuman(parsedMeta.recurrenceRule) || parsedMeta.recurrenceRule}]`
+              : '';
+            const noteBit = parsedMeta.cleanNotes ? ` — ${parsedMeta.cleanNotes.slice(0, 80)}` : '';
+            return `- [id=${t.id}] ${t.title}${t.due ? ` (due ${fmtShortTime(t.due)}${timeBit})` : timeBit ? ` (${timeBit.trim()})` : ''}${repeatBit}${noteBit}`;
+          })
           .join('\n');
       }
     } else if (meta.key === 'drive' && workspace) {
@@ -334,8 +344,7 @@ export function compileLiveSoulContext(params: {
   }
   if (permissions.gmail === 'propose_actions') {
     actionTypesAllowed.push(
-      'create_email_draft (fields: type, to?, subject, body — leave "to" as "" if no recipient email is known; never use placeholders like [Recipient needed])',
-      'send_email (fields: type, to, subject, body)'
+      'gmail tools (preferred when available: gmail_compose_email, gmail_reply_email, gmail_forward_email — or legacy create_email_draft / send_email only if tools are unavailable)'
     );
   }
 
@@ -353,7 +362,7 @@ export function compileLiveSoulContext(params: {
 
     if (actionTypesAllowed.length > 0) {
       lines.push(
-        `\n[ACTION_PROPOSAL_PROTOCOL]\nOnly when the user clearly asks to schedule, remind, complete a task, or draft/send an email using a permitted service above, append one or more action blocks at the VERY END of your message on new lines using this exact format:\n[[PROPOSED_ACTION {"actionId":"act-1","type":"create_task","title":"...","due":"2026-12-08T17:00:00Z"}]]\nAllowed action types for ${params.soul.name}:\n- ${actionTypesAllowed.join('\n- ')}\nNever fabricate action blocks if the user did not ask for an action.`
+        `\n[ACTION_PROPOSAL_PROTOCOL]\nWhen native Workspace function-calling tools are available (gmail_*, calendar_*, tasks_*), ALWAYS call the native tool directly and NEVER duplicate it with a [[PROPOSED_ACTION]] block.\nOnly fall back to appending a [[PROPOSED_ACTION {"actionId":"act-1","type":"create_task","title":"...","due":"2026-12-08T17:00:00Z"}]] block at the VERY END of your message when native Workspace tools are unavailable.\nAllowed legacy fallback types for ${params.soul.name}:\n- ${actionTypesAllowed.join('\n- ')}\nNever fabricate action blocks if the user did not ask for an action.`
       );
     }
     lines.push('[/LIVE_USER_CONTEXT]');
@@ -376,6 +385,14 @@ const ACTION_REQUIRED_SERVICE: Record<ProposedActionType, ContextSourceKey> = {
   create_calendar_event: 'calendar',
   create_email_draft: 'gmail',
   send_email: 'gmail',
+  gmail_compose_card: 'gmail',
+  gmail_confirm_action: 'gmail',
+  gmail_scope_upgrade: 'gmail',
+  calendar_events_card: 'calendar',
+  calendar_confirm_action: 'calendar',
+  tasks_checklist_card: 'tasks',
+  tasks_confirm_action: 'tasks',
+  workspace_scope_upgrade: 'gmail',
 };
 
 function isValidActionPayload(raw: unknown): raw is ProposedActionPayload {
@@ -399,11 +416,16 @@ function isValidActionPayload(raw: unknown): raw is ProposedActionPayload {
       );
     case 'create_email_draft':
     case 'send_email':
+    case 'gmail_compose_card':
       return (
         (p.to === undefined || typeof p.to === 'string') &&
         typeof p.subject === 'string' &&
         typeof p.body === 'string'
       );
+    case 'gmail_confirm_action':
+      return typeof p.gmailAction === 'string' && typeof p.summary === 'string';
+    case 'gmail_scope_upgrade':
+      return typeof p.requiredScope === 'string';
     default:
       return false;
   }

@@ -11,15 +11,19 @@ export interface ServiceScopeDefinition {
   scopes: string[];
 }
 
+export const GMAIL_MODIFY_SCOPE = 'https://www.googleapis.com/auth/gmail.modify';
+
 export const GOOGLE_WORKSPACE_SERVICES: Record<GoogleWorkspaceServiceId, ServiceScopeDefinition> = {
   gmail: {
     id: 'gmail',
     name: 'Gmail',
     category: 'Communication',
-    description: 'Read incoming emails and compose drafted Soul letters and summaries.',
+    description:
+      'Read full email threads, compose replies/forwards, manage drafts, organize labels, snooze, and unsubscribe.',
     scopes: [
       'https://www.googleapis.com/auth/gmail.readonly',
       'https://www.googleapis.com/auth/gmail.compose',
+      'https://www.googleapis.com/auth/gmail.modify',
     ],
   },
   calendar: {
@@ -959,6 +963,27 @@ export async function authorizeGoogleService(serviceId: GoogleWorkspaceServiceId
   });
 
   return checkHasGrantedScopes(tokenResp, service.scopes);
+}
+
+// Incremental scope upgrade for Gmail modify operations (triggered only when needed)
+export async function grantAdditionalGmailScopes(
+  extraScopes: string[] = [GMAIL_MODIFY_SCOPE]
+): Promise<boolean> {
+  return grantAdditionalWorkspaceScopes('gmail', extraScopes);
+}
+
+export async function grantAdditionalWorkspaceScopes(
+  serviceId: GoogleWorkspaceServiceId,
+  extraScopes: string[]
+): Promise<boolean> {
+  const baseScopes = GOOGLE_WORKSPACE_SERVICES[serviceId]?.scopes || [];
+  const requested = Array.from(new Set([...baseScopes, ...extraScopes].filter(Boolean)));
+  const tokenResp = await requestGoogleAccessToken({
+    scopes: requested,
+    serviceId,
+    prompt: 'consent',
+  });
+  return checkHasGrantedScopes(tokenResp, extraScopes);
 }
 
 // Authorize all Google Workspace services in batch
