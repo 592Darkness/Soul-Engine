@@ -3,11 +3,19 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
+  CF_IMAGE_MODEL_CASCADE,
   createSoulEngineApp,
+  runProactivePushOutreachCycle,
   sanitizeStudioImagePrompt,
   buildCleanStudioAttireFallbackPrompt,
   clearCachedWorkingGeminiModelForTests,
 } from '../../server';
+import {
+  PROACTIVE_PUSH_INTERVAL_MS,
+  clearProactivePushDedupeForTests,
+  isVapidEnvConfigured,
+  startProactivePushOutreachLoop,
+} from './proactivePushOutreach';
 import {
   SlidingWindowRateLimiter,
   signOAuthStateToken,
@@ -1102,9 +1110,9 @@ test('POST /api/ai/image enforces JWT auth (401), CORS, IDOR, 503 unconfigured c
       cfCalls.push({ url, authHeader, body: parsedBody });
     }
 
-    if (mode === 'fallback-schnell' && url.includes('flux-2-klein-9b')) {
+    if (mode === 'fallback-schnell' && url.includes('flux-2-')) {
       return new Response(
-        JSON.stringify({ success: false, errors: [{ message: 'Flux 2 Klein temporarily unavailable' }] }),
+        JSON.stringify({ success: false, errors: [{ message: 'Flux 2 model temporarily unavailable' }] }),
         { status: 502, headers: { 'Content-Type': 'application/json' } }
       );
     }
@@ -1200,13 +1208,13 @@ test('POST /api/ai/image enforces JWT auth (401), CORS, IDOR, 503 unconfigured c
     };
     assert.equal(okJson.mimeType, 'image/png');
     assert.equal(okJson.imageBase64, expectedBase64);
-    assert.equal(okJson.modelUsed, '@cf/black-forest-labs/flux-2-klein-9b');
+    assert.equal(okJson.modelUsed, '@cf/black-forest-labs/flux-2-dev');
     assert.equal(okJson.visualSeed, 424242);
     assert.equal(okJson.appliedAnchorSpec, lockedAnchorConfig.visualAnchorSpec);
     assert.equal(cfCalls.length, 1);
     assert.equal(
       cfCalls[0].url,
-      'https://api.cloudflare.com/client/v4/accounts/cf-account-test-1234/ai/run/@cf/black-forest-labs/flux-2-klein-9b'
+      'https://api.cloudflare.com/client/v4/accounts/cf-account-test-1234/ai/run/@cf/black-forest-labs/flux-2-dev'
     );
     assert.equal(cfCalls[0].authHeader, 'Bearer cf-secret-token-should-never-leak');
     assert.equal('seed' in cfCalls[0].body, false);
@@ -1219,7 +1227,7 @@ test('POST /api/ai/image enforces JWT auth (401), CORS, IDOR, 503 unconfigured c
       'Expected scene prompt to follow visualAnchorSpec'
     );
 
-    // Primary Flux-2-Klein failure triggers Flux-1-Schnell fallback cleanly
+    // Primary FLUX.2 models failing cascade cleanly down to FLUX.1 Schnell
     cfCalls.length = 0;
     mode = 'fallback-schnell';
     const fallbackRes = await fetch(`${baseUrl}/api/ai/image`, {
@@ -1243,9 +1251,12 @@ test('POST /api/ai/image enforces JWT auth (401), CORS, IDOR, 503 unconfigured c
     assert.equal(fallbackJson.imageBase64, expectedBase64);
     assert.equal(fallbackJson.mimeType, 'image/png');
     assert.equal(fallbackJson.modelUsed, '@cf/black-forest-labs/flux-1-schnell');
-    assert.equal(cfCalls.length, 3);
-    assert.ok(cfCalls[2].url.endsWith('/ai/run/@cf/black-forest-labs/flux-1-schnell'));
-    assert.equal('seed' in cfCalls[2].body, false);
+    assert.equal(cfCalls.length, 4);
+    assert.ok(cfCalls[0].url.endsWith('/ai/run/@cf/black-forest-labs/flux-2-dev'));
+    assert.ok(cfCalls[1].url.endsWith('/ai/run/@cf/black-forest-labs/flux-2-klein-9b'));
+    assert.ok(cfCalls[2].url.endsWith('/ai/run/@cf/black-forest-labs/flux-2-klein-4b'));
+    assert.ok(cfCalls[3].url.endsWith('/ai/run/@cf/black-forest-labs/flux-1-schnell'));
+    assert.equal('seed' in cfCalls[3].body, false);
 
     // Rate limit enforcement: saturate the 60/min 'ai:user:img-user-1' bucket -> 429 + Retry-After
     mode = 'binary-primary';
@@ -1669,15 +1680,18 @@ test('POST /api/ai/image passes anchor reference images via multipart/form-data 
       img2imgUsed?: boolean;
       multiRefUsed?: boolean;
     };
-    assert.equal(json.modelUsed, '@cf/black-forest-labs/flux-2-klein-9b');
+    assert.equal(json.modelUsed, '@cf/black-forest-labs/flux-2-dev');
     assert.equal(json.visualSeed, 424242);
     assert.equal(json.img2imgUsed, true);
     assert.equal(json.multiRefUsed, true);
     assert.ok(json.appliedAnchorSpec?.includes('Oval face, amber eyes'));
 
     assert.equal(cfCalls.length, 1);
-    assert.ok(cfCalls[0].url.includes('flux-2-klein-9b'));
+    assert.ok(cfCalls[0].url.includes('flux-2-dev'));
     assert.ok(cfCalls[0].body.input_image_0 !== undefined, 'Expected input_image_0 in FormData');
+    assert.ok(cfCalls[0].body.input_image_1 !== undefined, 'Expected input_image_1 in FormData');
+    assert.ok(cfCalls[0].body.input_image_2 !== undefined, 'Expected input_image_2 in FormData');
+    assert.ok(cfCalls[0].body.input_image_3 !== undefined, 'Expected input_image_3 in FormData');
     assert.equal('seed' in cfCalls[0].body, false);
     assert.ok(String(cfCalls[0].body.prompt).includes('Oval face, amber eyes, messy espresso bob'));
     assert.ok(String(cfCalls[0].body.prompt).includes('Coffee shop window seat in warm morning rain'));
@@ -1953,10 +1967,10 @@ test('POST /api/ai/image trims CF env vars, parses JSON result.image and binary 
     };
     assert.equal(jsonBody.imageBase64, sampleBase64Png);
     assert.equal(jsonBody.mimeType, 'image/png');
-    assert.equal(jsonBody.modelUsed, '@cf/black-forest-labs/flux-2-klein-9b');
+    assert.equal(jsonBody.modelUsed, '@cf/black-forest-labs/flux-2-dev');
     assert.equal(
       cfCalls[0].url,
-      'https://api.cloudflare.com/client/v4/accounts/cf-trimmed-acct-9999/ai/run/@cf/black-forest-labs/flux-2-klein-9b'
+      'https://api.cloudflare.com/client/v4/accounts/cf-trimmed-acct-9999/ai/run/@cf/black-forest-labs/flux-2-dev'
     );
     assert.equal(cfCalls[0].authHeader, 'Bearer cf-trimmed-token-secret');
     assert.equal('seed' in cfCalls[0].body, false);
@@ -2559,5 +2573,287 @@ test('POST /api/ai/anchors/analyze uses gemini-3.5-flash-lite chain and falls ba
     await close();
   }
 });
+
+test('POST /api/ai/image follows strict top-down Cloudflare cascade (flux-2-dev -> flux-2-klein-9b -> flux-2-klein-4b -> flux-1-schnell) with 4-anchor FormData on top tiers and text-only steps:4 without seed on Schnell', async () => {
+  assert.deepEqual(CF_IMAGE_MODEL_CASCADE, [
+    '@cf/black-forest-labs/flux-2-dev',
+    '@cf/black-forest-labs/flux-2-klein-9b',
+    '@cf/black-forest-labs/flux-2-klein-4b',
+    '@cf/black-forest-labs/flux-1-schnell',
+  ]);
+
+  const samplePngBytes = Buffer.from(
+    '89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489',
+    'hex'
+  );
+  const frontDataUrl = `data:image/png;base64,${samplePngBytes.toString('base64')}`;
+
+  const cfCalls: Array<{ model: string; isFormData: boolean; keys: string[]; body: Record<string, unknown> }> = [];
+  const failStatusesByModel: Record<string, number> = {};
+
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const model = url.split('/ai/run/')[1] || '';
+    const isFormData = init?.body instanceof FormData;
+    const body: Record<string, unknown> = {};
+    const keys: string[] = [];
+    if (isFormData) {
+      for (const [k, v] of (init.body as FormData).entries()) {
+        keys.push(k);
+        body[k] = v;
+      }
+    } else if (typeof init?.body === 'string') {
+      Object.assign(body, JSON.parse(init.body));
+      keys.push(...Object.keys(body));
+    }
+    cfCalls.push({ model, isFormData, keys, body });
+
+    const failStatus = failStatusesByModel[model];
+    if (failStatus) {
+      return new Response(
+        JSON.stringify({ success: false, errors: [{ message: `Simulated ${failStatus} on ${model}` }] }),
+        { status: failStatus, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    return new Response(samplePngBytes, { status: 200, headers: { 'Content-Type': 'image/png' } });
+  };
+
+  const app = createSoulEngineApp({
+    verifyJwt: async (jwt: string) =>
+      jwt === 'cascade-jwt' ? { userId: 'cascade-user', email: 'c@example.com' } : null,
+    verifySoulOwnership: async () => true,
+    fetchFn: mockFetch,
+    cloudflareConfig: {
+      accountId: 'cf-cascade-acct',
+      apiToken: 'cf-cascade-token',
+    },
+  });
+
+  const { baseUrl, close } = await startEphemeralServer(app);
+  try {
+    const bodyPayload = {
+      mode: 'scene',
+      prompt: 'Rooftop evening rain reflection',
+      steps: 4,
+      anchorConfig: {
+        anchors: {
+          front: frontDataUrl,
+          left: frontDataUrl,
+          right: frontDataUrl,
+          back: frontDataUrl,
+        },
+        visualAnchorSpec: 'Oval face, amber eyes, espresso bob, olive coat',
+        visualSeed: 123456,
+        anchorLocked: true,
+      },
+    };
+
+    // Fail flux-2-dev (429), flux-2-klein-9b (503), and flux-2-klein-4b (404) -> lands cleanly on flux-1-schnell
+    failStatusesByModel['@cf/black-forest-labs/flux-2-dev'] = 429;
+    failStatusesByModel['@cf/black-forest-labs/flux-2-klein-9b'] = 503;
+    failStatusesByModel['@cf/black-forest-labs/flux-2-klein-4b'] = 404;
+
+    const res = await fetch(`${baseUrl}/api/ai/image`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer cascade-jwt',
+      },
+      body: JSON.stringify(bodyPayload),
+    });
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as { modelUsed?: string };
+    assert.equal(json.modelUsed, '@cf/black-forest-labs/flux-1-schnell');
+
+    assert.equal(cfCalls.length, 4);
+    // Tier 1: flux-2-dev receives all 4 anchors
+    assert.equal(cfCalls[0].model, '@cf/black-forest-labs/flux-2-dev');
+    assert.equal(cfCalls[0].isFormData, true);
+    assert.ok(cfCalls[0].keys.includes('input_image_0'));
+    assert.ok(cfCalls[0].keys.includes('input_image_1'));
+    assert.ok(cfCalls[0].keys.includes('input_image_2'));
+    assert.ok(cfCalls[0].keys.includes('input_image_3'));
+    // Tier 2: flux-2-klein-9b receives all 4 anchors
+    assert.equal(cfCalls[1].model, '@cf/black-forest-labs/flux-2-klein-9b');
+    assert.equal(cfCalls[1].isFormData, true);
+    assert.ok(cfCalls[1].keys.includes('input_image_3'));
+    // Tier 3: flux-2-klein-4b receives single reference input_image_0 only
+    assert.equal(cfCalls[2].model, '@cf/black-forest-labs/flux-2-klein-4b');
+    assert.equal(cfCalls[2].isFormData, true);
+    assert.ok(cfCalls[2].keys.includes('input_image_0'));
+    assert.equal(cfCalls[2].keys.includes('input_image_1'), false);
+    // Tier 4: flux-1-schnell receives JSON { prompt, steps: 4 } and NEVER seed
+    assert.equal(cfCalls[3].model, '@cf/black-forest-labs/flux-1-schnell');
+    assert.equal(cfCalls[3].isFormData, false);
+    assert.deepEqual(cfCalls[3].keys.sort(), ['prompt', 'steps']);
+    assert.equal(cfCalls[3].body.steps, 4);
+    assert.equal('seed' in cfCalls[3].body, false);
+  } finally {
+    await close();
+  }
+});
+
+test('Proactive 15-minute Web Push outreach inspects subscriptions, upcoming calendar events, quiet check-in windows, and deduplicates without double-pinging', async () => {
+  clearProactivePushDedupeForTests();
+  assert.equal(PROACTIVE_PUSH_INTERVAL_MS, 15 * 60 * 1000);
+  assert.equal(isVapidEnvConfigured({ VAPID_PUBLIC_KEY: '', VAPID_PRIVATE_KEY: '' }), false);
+  assert.equal(
+    isVapidEnvConfigured({ VAPID_PUBLIC_KEY: 'pub', VAPID_PRIVATE_KEY: 'priv' }),
+    true
+  );
+
+  // Disabled loop returns no-op cleanup when VAPID keys are missing
+  const prevPub = process.env.VAPID_PUBLIC_KEY;
+  const prevPriv = process.env.VAPID_PRIVATE_KEY;
+  delete process.env.VAPID_PUBLIC_KEY;
+  delete process.env.VAPID_PRIVATE_KEY;
+  const noopStop = startProactivePushOutreachLoop({
+    webPushModule: { sendNotification: async () => ({}) },
+  });
+  noopStop();
+  if (prevPub !== undefined) process.env.VAPID_PUBLIC_KEY = prevPub;
+  if (prevPriv !== undefined) process.env.VAPID_PRIVATE_KEY = prevPriv;
+
+  const sentPushes: Array<{ endpoint: string; payload: { title: string; body: string; soulId: string } }> = [];
+  const now = new Date('2026-06-15T15:00:00.000Z'); // 11:00 AM America/Guyana (UTC-4)
+  const eventStartIso = new Date(now.getTime() + 18 * 60_000).toISOString();
+
+  const mockTables: Record<string, Array<Record<string, unknown>>> = {
+    push_subscriptions: [
+      {
+        id: 'sub-1',
+        user_id: 'push-user-1',
+        endpoint: 'https://push.example.com/sub-1',
+        subscription: { endpoint: 'https://push.example.com/sub-1', keys: { p256dh: 'a', auth: 'b' } },
+      },
+    ],
+    user_settings: [
+      {
+        user_id: 'push-user-1',
+        settings: {
+          activeSoulId: 'soul-push-1',
+          activePersonaId: 'p-1',
+          appSettings: {
+            notificationsEnabled: true,
+            timeZone: 'America/Guyana',
+          },
+        },
+      },
+    ],
+    souls: [
+      {
+        id: 'soul-push-1',
+        user_id: 'push-user-1',
+        name: 'Elena',
+        category: 'Companion',
+        data: {
+          id: 'soul-push-1',
+          name: 'Elena',
+          tagline: 'Warm archivist',
+          avatarUrl: '/pwa-192x192.png',
+          proactive: {
+            actOnItsOwn: true,
+            frequencyMinutes: 120,
+            quietStart: '23:00',
+            quietEnd: '07:00',
+            sleepStart: '23:30',
+            wakeTime: '07:30',
+          },
+        },
+        created_at: '2026-06-01T00:00:00.000Z',
+        updated_at: '2026-06-10T00:00:00.000Z',
+      },
+    ],
+    calendar_events: [
+      {
+        id: 'ev-soon',
+        user_id: 'push-user-1',
+        soul_id: 'soul-push-1',
+        title: 'Design Crit with Leo',
+        date_time_iso: eventStartIso,
+        notes: 'Bring typography deck',
+        source: 'local',
+        google_event_id: null,
+        created_at: '2026-06-15T10:00:00.000Z',
+        updated_at: '2026-06-15T10:00:00.000Z',
+      },
+    ],
+    personas: [
+      {
+        id: 'p-1',
+        user_id: 'push-user-1',
+        name: 'Sam',
+        pronouns: 'they/them',
+        bio: '',
+      },
+    ],
+    messages: [
+      {
+        user_id: 'push-user-1',
+        soul_id: 'soul-push-1',
+        created_at: new Date(now.getTime() - 240 * 60_000).toISOString(),
+      },
+    ],
+  };
+
+  const makeQuery = (table: string) => {
+    const query = {
+      select: () => query,
+      in: () => query,
+      eq: () => query,
+      order: () => query,
+      limit: () => query,
+      delete: () => query,
+      then: (resolve: (val: { data: unknown[]; error: null }) => void) => {
+        resolve({ data: mockTables[table] || [], error: null });
+      },
+    };
+    return query;
+  };
+
+  const mockSupabaseAdmin = {
+    from: (table: string) => makeQuery(table),
+  } as unknown as NonNullable<Parameters<typeof runProactivePushOutreachCycle>[0]['supabaseAdmin']>;
+
+  const dedupeStore = new Set<string>();
+  const deps: Parameters<typeof runProactivePushOutreachCycle>[0] = {
+    supabaseAdmin: mockSupabaseAdmin,
+    vapidConfigured: true,
+    now,
+    dedupeStore,
+    webPushModule: {
+      sendNotification: async (sub, payloadJson) => {
+        sentPushes.push({
+          endpoint: sub.endpoint,
+          payload: JSON.parse(String(payloadJson)) as { title: string; body: string; soulId: string },
+        });
+      },
+    },
+  };
+
+  // 1. Upcoming calendar event within 30 minutes dispatches once from active Soul
+  const firstRun = await runProactivePushOutreachCycle(deps);
+  assert.equal(firstRun.checked, 1);
+  assert.equal(firstRun.dispatched, 1);
+  assert.equal(sentPushes.length, 1);
+  assert.equal(sentPushes[0].payload.title, 'Elena');
+  assert.equal(sentPushes[0].payload.soulId, 'soul-push-1');
+  assert.ok(sentPushes[0].payload.body.includes('Design Crit with Leo'));
+
+  // 2. Immediate repeat cycle sees calendar event already deduplicated -> falls through to quiet check-in window once
+  const secondRun = await runProactivePushOutreachCycle(deps);
+  assert.equal(secondRun.dispatched, 1);
+  assert.equal(sentPushes.length, 2);
+
+  // 3. Third cycle in the same check-in window does NOT double-ping
+  const thirdRun = await runProactivePushOutreachCycle({
+    ...deps,
+    now: new Date(now.getTime() + 5 * 60_000),
+  });
+  assert.equal(thirdRun.dispatched, 0);
+  assert.equal(sentPushes.length, 2);
+});
+
 
 

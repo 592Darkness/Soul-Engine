@@ -62,6 +62,16 @@ import {
 } from './src/utils/googleWorkspaceServer.ts';
 import { startAutonomousHeartbeatLoop } from './src/utils/autonomousHeartbeat.ts';
 import {
+  PROACTIVE_PUSH_INTERVAL_MS,
+  runProactivePushOutreachCycle,
+  startProactivePushOutreachLoop,
+} from './src/utils/proactivePushOutreach.ts';
+export {
+  PROACTIVE_PUSH_INTERVAL_MS,
+  runProactivePushOutreachCycle,
+  startProactivePushOutreachLoop,
+};
+import {
   buildTtsPromptParts,
   executeLockedVoiceTtsWithFallback,
   isFatalAuthError,
@@ -428,14 +438,19 @@ export interface SoulEngineAppOptions {
   cloudflareConfig?: { accountId?: string; apiToken?: string };
 }
 
-const CF_FLUX_2_KLEIN_MODEL = '@cf/black-forest-labs/flux-2-klein-9b';
 const CF_FLUX_2_DEV_MODEL = '@cf/black-forest-labs/flux-2-dev';
+const CF_FLUX_2_KLEIN_MODEL = '@cf/black-forest-labs/flux-2-klein-9b';
+const CF_FLUX_2_KLEIN_4B_MODEL = '@cf/black-forest-labs/flux-2-klein-4b';
 const CF_FLUX_1_SCHNELL_MODEL = '@cf/black-forest-labs/flux-1-schnell';
-const ALLOWED_CF_IMAGE_MODELS = new Set<string>([
-  CF_FLUX_2_KLEIN_MODEL,
+
+export const CF_IMAGE_MODEL_CASCADE = [
   CF_FLUX_2_DEV_MODEL,
+  CF_FLUX_2_KLEIN_MODEL,
+  CF_FLUX_2_KLEIN_4B_MODEL,
   CF_FLUX_1_SCHNELL_MODEL,
-]);
+] as const;
+
+const ALLOWED_CF_IMAGE_MODELS = new Set<string>(CF_IMAGE_MODEL_CASCADE);
 
 function extractHttpStatus(err: unknown): number {
   if (!err || typeof err !== 'object') return 0;
@@ -2444,19 +2459,22 @@ async function attemptSingleCloudflareImageRequest(params: {
     ? AbortSignal.any([params.signal, timeoutSignal])
     : timeoutSignal;
 
-  const supportsMultiRef =
-    (params.model === CF_FLUX_2_KLEIN_MODEL || params.model === CF_FLUX_2_DEV_MODEL) &&
-    Array.isArray(params.referenceImages) &&
-    params.referenceImages.length > 0;
+  const isFourRefModel =
+    params.model === CF_FLUX_2_DEV_MODEL || params.model === CF_FLUX_2_KLEIN_MODEL;
+  const isSingleRefModel = params.model === CF_FLUX_2_KLEIN_4B_MODEL;
+  const hasRefs = Array.isArray(params.referenceImages) && params.referenceImages.length > 0;
+  const supportsMultiRef = isFourRefModel && hasRefs;
+  const useFormDataRefs = (isFourRefModel || isSingleRefModel) && hasRefs;
+  const maxRefCount = isFourRefModel ? 4 : 1;
 
   const cfUrl = `https://api.cloudflare.com/client/v4/accounts/${params.accountId}/ai/run/${params.model}`;
 
   let upstreamRes: Response;
   try {
-    if (supportsMultiRef) {
+    if (useFormDataRefs) {
       const formData = new FormData();
       formData.append('prompt', params.prompt);
-      params.referenceImages!.slice(0, 2).forEach((ref, idx) => {
+      params.referenceImages!.slice(0, maxRefCount).forEach((ref, idx) => {
         const mime = ref.mimeType || 'image/jpeg';
         const ext = mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
         const blob = new Blob([ref.buffer as unknown as BlobPart], { type: mime });
@@ -2585,7 +2603,7 @@ async function attemptSingleCloudflareImageRequest(params: {
       mimeType: detectImageMimeType(probeBuf, prefixMatch?.[1]),
       modelUsed: params.model,
       multiRefUsed: supportsMultiRef,
-      img2imgUsed: supportsMultiRef,
+      img2imgUsed: useFormDataRefs,
     };
   }
 
@@ -2623,7 +2641,7 @@ async function attemptSingleCloudflareImageRequest(params: {
             ),
             modelUsed: params.model,
             multiRefUsed: supportsMultiRef,
-            img2imgUsed: supportsMultiRef,
+            img2imgUsed: useFormDataRefs,
           };
         }
       }
@@ -2649,7 +2667,7 @@ async function attemptSingleCloudflareImageRequest(params: {
     mimeType: detectImageMimeType(imgBuffer, contentType),
     modelUsed: params.model,
     multiRefUsed: supportsMultiRef,
-    img2imgUsed: supportsMultiRef,
+    img2imgUsed: useFormDataRefs,
   };
 }
 
@@ -2692,15 +2710,19 @@ async function runCloudflareImageGeneration(params: {
     return res;
   };
 
-  for (const candidateModel of params.candidateModels) {
-    const isMultiRefModel =
-      (candidateModel === CF_FLUX_2_KLEIN_MODEL || candidateModel === CF_FLUX_2_DEV_MODEL) &&
-      Array.isArray(params.referenceImages) &&
-      params.referenceImages.length > 0;
+  const CF_CASCADE_RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 400, 404]);
 
-    if (isMultiRefModel) {
-      // 1. Try multipart/form-data with input_image_0 (and input_image_1)
-      const multiRefAttempt = await executeWithNsfwRetry({
+  for (let idx = 0; idx < params.candidateModels.length; idx += 1) {
+    const candidateModel = params.candidateModels[idx];
+    const hasNextModel = idx < params.candidateModels.length - 1;
+    const isFourRefModel =
+      candidateModel === CF_FLUX_2_DEV_MODEL || candidateModel === CF_FLUX_2_KLEIN_MODEL;
+    const isSingleRefModel = candidateModel === CF_FLUX_2_KLEIN_4B_MODEL;
+    const hasRefs = Array.isArray(params.referenceImages) && params.referenceImages.length > 0;
+
+    if ((isFourRefModel || isSingleRefModel) && hasRefs) {
+      // 1. Try multipart/form-data with input_image_0..3 (on FLUX.2 Dev / Klein 9B) or input_image_0 (on Klein 4B)
+      const refAttempt = await executeWithNsfwRetry({
         accountId: params.accountId,
         apiToken: params.apiToken,
         model: candidateModel,
@@ -2711,25 +2733,25 @@ async function runCloudflareImageGeneration(params: {
         fetchFn: params.fetchFn,
       });
 
-      if (multiRefAttempt.ok) {
+      if (refAttempt.ok) {
         return {
-          imageBase64: multiRefAttempt.imageBase64,
-          mimeType: multiRefAttempt.mimeType,
-          modelUsed: multiRefAttempt.modelUsed,
-          multiRefUsed: true,
-          img2imgUsed: true,
+          imageBase64: refAttempt.imageBase64,
+          mimeType: refAttempt.mimeType,
+          modelUsed: refAttempt.modelUsed,
+          multiRefUsed: refAttempt.multiRefUsed,
+          img2imgUsed: refAttempt.img2imgUsed,
         };
       }
 
-      if (multiRefAttempt.authFatal) {
-        throw new CloudflareProxyError(multiRefAttempt.error, 502);
+      if (refAttempt.authFatal) {
+        throw new CloudflareProxyError(refAttempt.error, 502);
       }
 
-      lastStatus = multiRefAttempt.status;
-      lastError = multiRefAttempt.error;
+      lastStatus = refAttempt.status;
+      lastError = refAttempt.error;
 
-      // 2. Automatically fall back to clean text JSON { prompt } on the same model if multi-reference form-data fails
-      if (multiRefAttempt.upstreamStatus !== 429) {
+      // 2. If multipart/form-data was rejected with 400 on this model, try text-only JSON { prompt } cleanly on the same model
+      if (refAttempt.upstreamStatus === 400) {
         const textFallbackAttempt = await executeWithNsfwRetry({
           accountId: params.accountId,
           apiToken: params.apiToken,
@@ -2756,12 +2778,20 @@ async function runCloudflareImageGeneration(params: {
 
         lastStatus = textFallbackAttempt.status;
         lastError = textFallbackAttempt.error;
+
+        if (!hasNextModel || !CF_CASCADE_RETRYABLE_STATUSES.has(textFallbackAttempt.upstreamStatus)) {
+          break;
+        }
+        continue;
       }
 
+      if (!hasNextModel || !CF_CASCADE_RETRYABLE_STATUSES.has(refAttempt.upstreamStatus)) {
+        break;
+      }
       continue;
     }
 
-    // Standard text-to-image attempt (e.g. FLUX.1 Schnell or FLUX.2 without reference images)
+    // Standard text-to-image attempt (FLUX.1 Schnell { prompt, steps: 4 }, or FLUX.2 without reference images)
     const attempt = await executeWithNsfwRetry({
       accountId: params.accountId,
       apiToken: params.apiToken,
@@ -2788,6 +2818,10 @@ async function runCloudflareImageGeneration(params: {
 
     lastStatus = attempt.status;
     lastError = attempt.error;
+
+    if (!hasNextModel || !CF_CASCADE_RETRYABLE_STATUSES.has(attempt.upstreamStatus)) {
+      break;
+    }
   }
 
   throw new CloudflareProxyError(lastError, lastStatus);
@@ -3029,23 +3063,20 @@ app.post('/api/ai/image', aiRateLimit, async (req, res) => {
         ? Math.min(8, Math.max(1, Math.round(parsedSteps)))
         : 4;
 
-    let candidateModels: string[] = [CF_FLUX_2_KLEIN_MODEL, CF_FLUX_1_SCHNELL_MODEL];
+    let candidateModels: string[] = [...CF_IMAGE_MODEL_CASCADE];
     if (body.model !== undefined && body.model !== null && String(body.model).trim() !== '') {
       const requestedModel = String(body.model).trim();
-      if (!ALLOWED_CF_IMAGE_MODELS.has(requestedModel)) {
+      const startIdx = CF_IMAGE_MODEL_CASCADE.indexOf(
+        requestedModel as (typeof CF_IMAGE_MODEL_CASCADE)[number]
+      );
+      if (startIdx < 0 || !ALLOWED_CF_IMAGE_MODELS.has(requestedModel)) {
         res.status(400).json({
           error:
-            'Unsupported Cloudflare image generation model. Supported models are FLUX.2 Klein 9B, FLUX.2 Dev, and FLUX.1 Schnell.',
+            'Unsupported Cloudflare image generation model. Supported models are FLUX.2 Dev, FLUX.2 Klein 9B, FLUX.2 Klein 4B, and FLUX.1 Schnell.',
         });
         return;
       }
-      if (requestedModel === CF_FLUX_2_DEV_MODEL) {
-        candidateModels = [CF_FLUX_2_DEV_MODEL, CF_FLUX_2_KLEIN_MODEL, CF_FLUX_1_SCHNELL_MODEL];
-      } else if (requestedModel === CF_FLUX_1_SCHNELL_MODEL) {
-        candidateModels = [CF_FLUX_1_SCHNELL_MODEL];
-      } else {
-        candidateModels = [CF_FLUX_2_KLEIN_MODEL, CF_FLUX_1_SCHNELL_MODEL];
-      }
+      candidateModels = CF_IMAGE_MODEL_CASCADE.slice(startIdx);
     }
 
     const ac = new AbortController();
@@ -3445,20 +3476,28 @@ app.post('/api/ai/image', aiRateLimit, async (req, res) => {
 
     if (isConditioningActive) {
       const candidatesToResolve = [
-        resolvedAnchorCfg.anchors?.front || (typeof body.portraitImage === 'string' ? body.portraitImage : undefined),
-        resolvedAnchorCfg.anchors?.left || resolvedAnchorCfg.anchors?.right,
+        resolvedAnchorCfg.anchors?.front ||
+          (typeof body.portraitImage === 'string' ? body.portraitImage : undefined),
+        resolvedAnchorCfg.anchors?.left,
+        resolvedAnchorCfg.anchors?.right,
+        resolvedAnchorCfg.anchors?.back,
       ].filter((u): u is string => typeof u === 'string' && Boolean(u.trim()));
 
-      for (const refUrl of candidatesToResolve) {
-        try {
-          const resolved = await resolveInlineImageInput(refUrl, activeFetch);
-          referenceImages.push({
-            buffer: Buffer.from(resolved.data, 'base64'),
-            mimeType: resolved.mimeType,
-          });
-        } catch {
-          // Proceed cleanly if an anchor fails to resolve
-        }
+      const resolvedRefs = await Promise.all(
+        candidatesToResolve.map(async (refUrl) => {
+          try {
+            const resolved = await resolveInlineImageInput(refUrl, activeFetch);
+            return {
+              buffer: Buffer.from(resolved.data, 'base64'),
+              mimeType: resolved.mimeType,
+            } satisfies CloudflareReferenceImage;
+          } catch {
+            return null;
+          }
+        })
+      );
+      for (const ref of resolvedRefs) {
+        if (ref) referenceImages.push(ref);
       }
     }
 
@@ -5473,6 +5512,10 @@ async function startServer() {
       ai,
       webPushModule: webPush,
       vapidConfigured: Boolean(vapidKeys.publicKey && vapidKeys.privateKey),
+    });
+    startProactivePushOutreachLoop({
+      ai,
+      webPushModule: webPush,
     });
   });
 }

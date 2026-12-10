@@ -54,7 +54,7 @@ import { HelpTip } from './HelpTip';
 
 export type PortraitTab = 'upload' | 'presets';
 
-const DEFAULT_FLUX_MODEL_ID = '@cf/black-forest-labs/flux-2-klein-9b';
+const DEFAULT_FLUX_MODEL_ID = '@cf/black-forest-labs/flux-2-dev';
 
 interface StagedTurnaroundSheet {
   crops: Record<TurnaroundQuadrantId, TurnaroundQuadrantCrop>;

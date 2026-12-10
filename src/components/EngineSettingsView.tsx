@@ -41,6 +41,12 @@ import {
   SUPABASE_INDEX_OPTIMIZATION_SQL,
   SUPABASE_SCHEMA_SQL,
 } from '../services/supabaseStorageService';
+import { getSupabaseClient } from '../services/supabaseClient';
+import {
+  buildFullVaultExportSnapshot,
+  buildVaultBackupFilename,
+  fetchFullVaultSnapshotFromCloud,
+} from '../utils/vaultExport';
 import { useAuth } from '../context/AuthContext';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 import {
@@ -111,6 +117,8 @@ export const EngineSettingsView: React.FC<EngineSettingsViewProps> = ({
   const [showInstallGuide, setShowInstallGuide] = useState(false);
   const [copiedSchema, setCopiedSchema] = useState(false);
   const [copiedIndexes, setCopiedIndexes] = useState(false);
+  const [isExportingVault, setIsExportingVault] = useState(false);
+  const [vaultStatusMsg, setVaultStatusMsg] = useState<string | null>(null);
 
   // Notifications
   const [notifPerm, setNotifPerm] = useState<NotificationPermission | 'unsupported'>(() =>
@@ -210,6 +218,37 @@ export const EngineSettingsView: React.FC<EngineSettingsViewProps> = ({
         ? 'Test notification dispatched!'
         : 'Could not dispatch notification in this preview frame.'
     );
+  };
+
+  const handleExportFullVault = async () => {
+    if (!state || isExportingVault) return;
+    setIsExportingVault(true);
+    setVaultStatusMsg(null);
+    try {
+      const client = getSupabaseClient();
+      let snapshot;
+      if (user && client) {
+        try {
+          snapshot = await fetchFullVaultSnapshotFromCloud(client, user.id, state);
+        } catch {
+          snapshot = buildFullVaultExportSnapshot(state);
+        }
+      } else {
+        snapshot = buildFullVaultExportSnapshot(state);
+      }
+      const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = buildVaultBackupFilename();
+      a.click();
+      URL.revokeObjectURL(url);
+      setVaultStatusMsg(
+        `Exported ${snapshot.souls.length} Soul(s), ${snapshot.messages.length} message(s), and ${snapshot.memories.length} memories.`
+      );
+    } finally {
+      setIsExportingVault(false);
+    }
   };
 
   const handleExportBackup = () => {
@@ -621,14 +660,26 @@ export const EngineSettingsView: React.FC<EngineSettingsViewProps> = ({
 
                 <div className="flex flex-wrap gap-2 pt-1">
                   {state && (
-                    <button
-                      type="button"
-                      onClick={handleExportBackup}
-                      className="px-3.5 py-2 rounded-xl bg-[#D94A56] hover:bg-[#C33B47] text-white text-xs font-semibold flex items-center gap-2"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>Export JSON Backup</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        disabled={isExportingVault}
+                        onClick={() => void handleExportFullVault()}
+                        className="px-3.5 py-2 rounded-xl bg-[#D94A56] hover:bg-[#C33B47] disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-2"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>{isExportingVault ? 'Exporting Vault…' : 'Export Full Vault (.json)'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleExportBackup}
+                        className="px-3.5 py-2 rounded-xl border border-[#E1E6F0] dark:border-[#2C2C36] bg-[#F4F6FB] dark:bg-[#0E0E11] text-xs font-semibold hover:border-[#D94A56] flex items-center gap-2"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Export App State Backup</span>
+                      </button>
+                    </>
                   )}
 
                   <label className="px-3.5 py-2 rounded-xl border border-[#E1E6F0] dark:border-[#2C2C36] bg-[#F4F6FB] dark:bg-[#0E0E11] text-xs font-semibold hover:border-[#D94A56] flex items-center gap-2 cursor-pointer">
@@ -660,6 +711,9 @@ export const EngineSettingsView: React.FC<EngineSettingsViewProps> = ({
                     <span>{copiedIndexes ? 'Copied Index SQL' : 'Copy Index SQL'}</span>
                   </button>
                 </div>
+                {vaultStatusMsg && (
+                  <p className="text-[11px] text-[#D94A56]">{vaultStatusMsg}</p>
+                )}
               </section>
             </div>
           )}

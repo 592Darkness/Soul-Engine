@@ -714,13 +714,9 @@ export async function runAutonomousHeartbeatCycle(
                   voiceName: synth.voiceName,
                 };
               } else {
-                audioDuration = synth.durationSec;
-                voiceNote = {
-                  audioDataUrl: `data:audio/wav;base64,${synth.audioBase64}`,
-                  durationSec: synth.durationSec,
-                  transcript: messageText,
-                  voiceName: synth.voiceName,
-                };
+                console.warn(
+                  `[Heartbeat] Voice note storage upload unavailable for ${soul.name}; omitting inline base64 audio from Postgres.`
+                );
               }
             } catch (ttsErr) {
               console.warn(

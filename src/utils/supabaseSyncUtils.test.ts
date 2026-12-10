@@ -70,6 +70,11 @@ import {
   upsertSoulMetadataOnly,
   upsertUserSettings,
 } from '../services/supabaseStorageService';
+import {
+  buildFullVaultExportSnapshot,
+  buildVaultBackupFilename,
+  fetchFullVaultSnapshotFromCloud,
+} from './vaultExport';
 
 function makeTestSoul(overrides: Partial<Soul> = {}): Soul {
   const now = 1700000000000;
@@ -1672,5 +1677,132 @@ test('client Supabase queries omit memories.embedding, paginate latest 60 messag
   assert.equal(memQuery.selectCols.trim() === '*', false);
   assert.equal(memQuery.selectCols.includes('embedding'), false);
 });
+
+test('Full Vault JSON export bundles all core tables cleanly, excludes raw float embeddings, and formats soul-engine-vault-YYYY-MM-DD.json', async () => {
+  const fixedDate = new Date('2026-07-04T12:34:56.000Z');
+  assert.equal(buildVaultBackupFilename(fixedDate), 'soul-engine-vault-2026-07-04.json');
+
+  const soul = makeTestSoul({ id: 'soul-vault-1', name: 'Lyra' });
+  const memoryWithVector: MemoryItem = {
+    id: 'mem-vec-1',
+    soulId: soul.id,
+    summary: 'Prefers espresso over pour-over in the morning',
+    category: 'preference',
+    tier: 'long',
+    importance: 3,
+    pinned: true,
+    embedding: [0.123, -0.456, 0.789],
+    createdAt: 1700000001000,
+  };
+  const journal: JournalEntry = {
+    id: 'j-1',
+    soulId: soul.id,
+    title: 'Studio Rules',
+    keywords: ['studio', 'coffee'],
+    content: 'Always keep the desk lamp warm.',
+    pinnedAlways: true,
+    createdAt: 1700000002000,
+  };
+  const diary: DiaryEntry = {
+    id: 'd-1',
+    soulId: soul.id,
+    dateStr: '2026-07-04',
+    title: 'Quiet Friday',
+    entry: 'Wrapped up the layout refactor cleanly.',
+    mood: 'Calm',
+    createdAt: 1700000003000,
+  };
+  const calEvent: CalendarEvent = {
+    id: 'ev-1',
+    soulId: soul.id,
+    title: 'Gallery Opening',
+    dateTimeISO: '2026-07-05T19:00:00.000Z',
+    notes: 'Meet outside main entrance',
+    source: 'local',
+  };
+  const msg = {
+    id: 'm-1',
+    role: 'soul' as const,
+    speakerSoulId: soul.id,
+    variants: ['Ready whenever you are.'],
+    activeVariantIndex: 0,
+    createdAt: 1700000004000,
+  };
+
+  const snapshot = buildFullVaultExportSnapshot(
+    {
+      souls: [soul],
+      memories: [memoryWithVector],
+      journals: [journal],
+      diaries: [diary],
+      calendarEvents: [calEvent],
+      threads: { [soul.id]: [msg] },
+    },
+    fixedDate
+  );
+
+  assert.equal(snapshot.version, 1);
+  assert.equal(snapshot.exportedAt, fixedDate.toISOString());
+  assert.equal(snapshot.souls.length, 1);
+  assert.equal(snapshot.memories.length, 1);
+  assert.equal('embedding' in snapshot.memories[0], false);
+  assert.equal(snapshot.memories[0].summary, memoryWithVector.summary);
+  assert.equal(snapshot.journals.length, 1);
+  assert.equal(snapshot.diaries.length, 1);
+  assert.ok(snapshot.mind_maps[soul.id]);
+  assert.equal(snapshot.calendar_events.length, 1);
+  assert.equal(snapshot.messages.length, 1);
+  assert.equal(snapshot.messages[0].soulId, soul.id);
+
+  // Verify cloud vault fetcher explicitly omits embedding and * on memories
+  const recordedSelects: Array<{ table: string; cols: string }> = [];
+  const makeVaultBuilder = (table: string) => {
+    const query = {
+      select: (cols: string) => {
+        recordedSelects.push({ table, cols });
+        return query;
+      },
+      eq: () => query,
+      order: () => query,
+      then: (resolve: (val: { data: unknown[]; error: null }) => void) => {
+        if (table === 'memories') {
+          resolve({
+            data: [
+              {
+                id: 'mem-cloud-1',
+                user_id: 'u-vault',
+                soul_id: soul.id,
+                summary: 'Cloud memory without vector',
+                category: 'fact',
+                tier: 'long',
+                importance: 2,
+                pinned: false,
+                created_at: '2026-07-04T00:00:00.000Z',
+                updated_at: '2026-07-04T00:00:00.000Z',
+              },
+            ],
+            error: null,
+          });
+          return;
+        }
+        resolve({ data: [], error: null });
+      },
+    };
+    return query;
+  };
+
+  const mockVaultClient = {
+    from: (table: string) => makeVaultBuilder(table),
+  } as unknown as Parameters<typeof fetchFullVaultSnapshotFromCloud>[0];
+
+  const cloudSnapshot = await fetchFullVaultSnapshotFromCloud(mockVaultClient, 'u-vault');
+  const memSelect = recordedSelects.find((s) => s.table === 'memories');
+  assert.ok(memSelect);
+  assert.equal(memSelect.cols.includes('embedding'), false);
+  assert.equal(memSelect.cols.trim() === '*', false);
+  assert.equal(cloudSnapshot.memories.length, 1);
+  assert.equal('embedding' in cloudSnapshot.memories[0], false);
+});
+
 
 
