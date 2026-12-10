@@ -44,6 +44,9 @@ import {
   extractBearerJwt,
   getOrRefreshWorkspaceTokenForUser,
   getSupabaseAdminClient,
+  proxyWorkspaceApiForUser,
+  revokeWorkspaceTokensForUser,
+  stripWorkspaceSecretsFromClientResponse,
   verifySupabaseUserJwt,
 } from './src/utils/googleWorkspaceServer';
 import { startAutonomousHeartbeatLoop } from './src/utils/autonomousHeartbeat';
@@ -52,6 +55,19 @@ import {
   isRateLimitOrQuotaError,
 } from './src/utils/ttsModelFallback';
 import { normalizeConversationContents } from './src/utils/memoryEngine';
+import {
+  createCorsMiddleware,
+  createRateLimitMiddleware,
+  createSecurityHeadersMiddleware,
+  MAX_STANDARD_JSON_BYTES,
+  parseAllowedOrigins,
+  sanitizeErrorMessage,
+  signOAuthStateToken,
+  SlidingWindowRateLimiter,
+  validateAudioBase64Payload,
+  validateChatRequestPayload,
+  verifyOAuthStateToken,
+} from './src/utils/serverSecurity';
 
 dotenv.config();
 
@@ -153,7 +169,11 @@ const liveAi = new GoogleGenAI({
 });
 
 function formatApiError(err: unknown): { status: number; message: string } {
-  return formatGeminiErrorPayload(err, Boolean(process.env.GEMINI_API_KEY));
+  const formatted = formatGeminiErrorPayload(err, Boolean(process.env.GEMINI_API_KEY));
+  return {
+    status: formatted.status,
+    message: sanitizeErrorMessage(formatted.message, formatted.message),
+  };
 }
 
 function resolveThinkingLevel(
@@ -232,19 +252,24 @@ function broadcastRoom(room: MultiUserRoom, payload: Record<string, unknown>) {
   }
 }
 
-const app = express();
-app.set('trust proxy', 1);
-app.use(express.json({ limit: '20mb' }));
-
-export function createSoulEngineApp(_options?: {
-  verifyJwt?: (jwt: string) => Promise<{ userId: string; email: string } | null>;
-  verifySoulOwnership?: (userId: string, soulId: string) => Promise<boolean>;
-  rateLimiter?: unknown;
-  rateLimitNow?: () => number;
-}) {
-  return app;
+function normalizeRequestPathname(rawUrl: string, hostHeader?: string): { pathname: string; search: string } {
+  const candidate = rawUrl || '/';
+  const safeBase = `http://${hostHeader || 'localhost'}`;
+  const parsed = /^https?:\/\//i.test(candidate)
+    ? new URL(candidate)
+    : new URL(candidate.replace(/^\/+/, '/'), safeBase);
+  const pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+  return { pathname, search: parsed.search };
 }
 
+export interface SoulEngineAppOptions {
+  verifyJwt?: (jwt: string) => Promise<{ userId: string; email?: string } | null>;
+  verifySoulOwnership?: (userId: string, soulId: string) => Promise<boolean>;
+  rateLimiter?: SlidingWindowRateLimiter;
+  rateLimitNow?: () => number;
+  aiClient?: { models: GoogleGenAI['models'] };
+  ttsAiClient?: { models: GoogleGenAI['models'] };
+}
 
 const STREAM_FALLBACK_MODEL = 'gemini-3.1-flash-lite';
 
@@ -296,8 +321,247 @@ function extractResponseText(response: {
     .join('');
 }
 
+const PUBLIC_API_PATHS = new Set([
+  '/api/health',
+  '/api/push/vapid-public-key',
+  '/api/pwa/distribution',
+]);
+
+export function createSoulEngineApp(options?: SoulEngineAppOptions) {
+  const app = express();
+  app.set('trust proxy', 1);
+
+  const activeAi = options?.aiClient || ai;
+  const activeTtsAi = options?.ttsAiClient || ttsAi;
+  const hasInjectedAi = Boolean(options?.aiClient);
+  const hasInjectedTtsAi = Boolean(options?.ttsAiClient);
+
+  const allowedOrigins = parseAllowedOrigins();
+  app.use(createSecurityHeadersMiddleware());
+  app.use(createCorsMiddleware(allowedOrigins));
+
+  // Normalize request pathname before route matching so trailing slashes or query strings never miss
+  app.use((req, res, next) => {
+    try {
+      const { pathname, search } = normalizeRequestPathname(
+        req.url || '/',
+        typeof req.headers.host === 'string' ? req.headers.host : undefined
+      );
+      res.locals.normalizedPathname = pathname;
+      req.url = `${pathname}${search}`;
+    } catch {
+      res.locals.normalizedPathname = '/';
+    }
+    next();
+  });
+
+  // Multimodal routes permit up to 20 MB JSON; all other routes are capped at 1 MB
+  app.use(
+    ['/api/ai/chat', '/api/chat', '/api/chat/stream', '/api/voice-clone-analyze', '/api/transcribe'],
+    express.json({ limit: '20mb' })
+  );
+  app.use(express.json({ limit: MAX_STANDARD_JSON_BYTES }));
+
+  // Public health, TWA asset links, VAPID public key, PWA distribution & APK download
+  app.get(['/health', '/api/health', '/healthz'], (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, uptime: Math.round(process.uptime()) });
+  });
+
+  app.get('/.well-known/assetlinks.json', (_req, res) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
+
+    const { packageName, fingerprints } = getTwaAssetLinksConfig();
+    if (packageName && fingerprints.length > 0) {
+      res.json([
+        {
+          relation: ['delegate_permission/common.handle_all_urls'],
+          target: {
+            namespace: 'android_app',
+            package_name: packageName,
+            sha256_cert_fingerprints: fingerprints,
+          },
+        },
+      ]);
+      return;
+    }
+
+    const staticAssetLinks = [
+      path.resolve(__dirname, 'public', '.well-known', 'assetlinks.json'),
+      path.resolve(__dirname, 'dist', '.well-known', 'assetlinks.json'),
+    ].find((p) => fs.existsSync(p));
+
+    if (staticAssetLinks) {
+      res.sendFile(staticAssetLinks);
+      return;
+    }
+
+    res.json([]);
+  });
+
+  app.get('/api/push/vapid-public-key', (_req, res) => {
+    res.json({ publicKey: vapidKeys.publicKey });
+  });
+
+  app.get('/api/pwa/distribution', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const { packageName, fingerprints } = getTwaAssetLinksConfig();
+    const envApkUrl = (process.env.ANDROID_APK_URL || '').trim();
+    const localApk = getLocalApkPath();
+    const apkUrl = envApkUrl || (localApk ? '/downloads/soul-engine.apk' : '');
+
+    res.json({
+      apkUrl,
+      twaConfigured: Boolean(packageName && fingerprints.length > 0),
+      packageName: packageName || null,
+    });
+  });
+
+  app.get('/downloads/soul-engine.apk', (_req, res) => {
+    const localApk = getLocalApkPath();
+    if (!localApk) {
+      res.status(404).json({ error: 'Android APK binary is not hosted on this server.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.setHeader('Content-Disposition', 'attachment; filename="soul-engine.apk"');
+    res.sendFile(localApk);
+  });
+
+  const verifyJwtFn =
+    options?.verifyJwt ||
+    (async (jwt: string) => {
+      const supabaseAdmin = getSupabaseAdminClient();
+      if (!supabaseAdmin) return null;
+      return verifySupabaseUserJwt(supabaseAdmin, jwt);
+    });
+
+  const verifySoulOwnershipFn =
+    options?.verifySoulOwnership ||
+    (async (userId: string, soulId: string) => {
+      const supabaseAdmin = getSupabaseAdminClient();
+      if (!supabaseAdmin) return false;
+      const { data, error } = await supabaseAdmin
+        .from('souls')
+        .select('id')
+        .eq('user_id', userId)
+        .eq('id', soulId)
+        .maybeSingle();
+      if (error) return false;
+      return Boolean(data?.id);
+    });
+
+  const limiter = options?.rateLimiter || new SlidingWindowRateLimiter();
+  const aiRateLimit = createRateLimitMiddleware({
+    limiter,
+    bucketName: 'ai',
+    maxRequests: 60,
+    windowMs: 60_000,
+    now: options?.rateLimitNow,
+  });
+  const pushRateLimit = createRateLimitMiddleware({
+    limiter,
+    bucketName: 'push',
+    maxRequests: 15,
+    windowMs: 60_000,
+    now: options?.rateLimitNow,
+  });
+  const proxyRateLimit = createRateLimitMiddleware({
+    limiter,
+    bucketName: 'proxy',
+    maxRequests: 30,
+    windowMs: 60_000,
+    now: options?.rateLimitNow,
+  });
+
+  // Require verified Supabase Bearer JWT on all private /api/* routes
+  app.use('/api', async (req, res, next) => {
+    if (req.method === 'OPTIONS') {
+      next();
+      return;
+    }
+    const pathname =
+      typeof res.locals.normalizedPathname === 'string'
+        ? res.locals.normalizedPathname
+        : normalizeRequestPathname(req.originalUrl || req.url || '/').pathname;
+    if ((req.method === 'GET' || req.method === 'HEAD') && PUBLIC_API_PATHS.has(pathname)) {
+      next();
+      return;
+    }
+
+    const jwt = extractBearerJwt(req.headers.authorization);
+    if (!jwt) {
+      res.status(401).json({ error: 'Authentication required. Missing Bearer token.' });
+      return;
+    }
+
+    const verifiedUser = await verifyJwtFn(jwt);
+    if (!verifiedUser) {
+      res.status(401).json({ error: 'Authentication required. Invalid or expired session token.' });
+      return;
+    }
+
+    res.locals.verifiedUserId = verifiedUser.userId;
+    res.locals.verifiedUserEmail = verifiedUser.email || '';
+    next();
+  });
+
+  const enforceSoulOwnership = async (
+    req: express.Request,
+    res: express.Response
+  ): Promise<boolean> => {
+    const rawSoulId = (req.body as { soulId?: unknown } | undefined)?.soulId;
+    if (rawSoulId === undefined || rawSoulId === null || rawSoulId === '') {
+      return true;
+    }
+    if (typeof rawSoulId !== 'string') {
+      res.status(400).json({ error: 'Invalid soulId parameter.' });
+      return false;
+    }
+    const soulId = rawSoulId.trim();
+    if (!soulId) return true;
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
+    const ownsSoul = await verifySoulOwnershipFn(verifiedUserId, soulId);
+    if (!ownsSoul) {
+      res.status(403).json({ error: 'Forbidden: you do not have access to this Soul.' });
+      return false;
+    }
+    return true;
+  };
+
 // 1. Streaming Chat (supports Multimodal Image Vision + Google Search + URL Context + Resilient Retry)
-app.post('/api/chat/stream', async (req, res) => {
+app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (req, res) => {
+  const payloadCheck = validateChatRequestPayload(req.body);
+  if (!payloadCheck.valid) {
+    res.status(400).json({ error: payloadCheck.error });
+    return;
+  }
+
+  if (!(await enforceSoulOwnership(req, res))) {
+    return;
+  }
+
+  const { model: reqModel, thinkingMode, systemInstruction, contents, webSearchEnabled, hasUrls } =
+    req.body as {
+      model?: string;
+      thinkingMode?: string;
+      systemInstruction?: string;
+      contents?: Array<{
+        role: 'user' | 'model';
+        parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
+      }>;
+      webSearchEnabled?: boolean;
+      hasUrls?: boolean;
+    };
+
+  const normalizedContents = normalizeConversationContents(contents || []);
+  if (!Array.isArray(normalizedContents) || normalizedContents.length === 0) {
+    res.status(400).json({ error: 'Conversation contents are required.' });
+    return;
+  }
+
+  res.status(200);
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -319,31 +583,11 @@ app.post('/api/chat/stream', async (req, res) => {
 
   try {
     const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
+    if (!apiKey && !hasInjectedAi) {
       sendEvent({
         error:
           'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets to chat with Souls.',
       });
-      res.end();
-      return;
-    }
-
-    const { model: reqModel, thinkingMode, systemInstruction, contents, webSearchEnabled, hasUrls } =
-      req.body as {
-        model?: string;
-        thinkingMode?: string;
-        systemInstruction?: string;
-        contents?: Array<{
-          role: 'user' | 'model';
-          parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
-        }>;
-        webSearchEnabled?: boolean;
-        hasUrls?: boolean;
-      };
-
-    const normalizedContents = normalizeConversationContents(contents || []);
-    if (!Array.isArray(normalizedContents) || normalizedContents.length === 0) {
-      sendEvent({ error: 'Conversation contents are required.' });
       res.end();
       return;
     }
@@ -388,7 +632,7 @@ app.post('/api/chat/stream', async (req, res) => {
         ? resolveThinkingLevel(targetModel, thinkingMode)
         : undefined;
 
-      const stream = await ai.models.generateContentStream({
+      const stream = await activeAi.models.generateContentStream({
         model: targetModel,
         contents: normalizedContents,
         config: {
@@ -479,7 +723,7 @@ app.post('/api/chat/stream', async (req, res) => {
     }
 
     if (!fullText.trim() && !clientClosed && !abortController.signal.aborted) {
-      const fallbackResponse = await ai.models.generateContent({
+      const fallbackResponse = await activeAi.models.generateContent({
         model: STREAM_FALLBACK_MODEL,
         contents: normalizedContents,
         config: {
@@ -527,9 +771,12 @@ app.post('/api/chat/stream', async (req, res) => {
 });
 
 // 2. Multi-Tier Memory Consolidation & Cumulative 6-Layer Mind Map Synthesis
-app.post('/api/memory/consolidate', async (req, res) => {
+app.post('/api/memory/consolidate', aiRateLimit, async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    if (!(await enforceSoulOwnership(req, res))) {
+      return;
+    }
+    if (!process.env.GEMINI_API_KEY && !hasInjectedAi) {
       res.status(500).json({
         error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
       });
@@ -661,9 +908,12 @@ function parseLooseJsonObject(rawText: string): Record<string, unknown> {
 }
 
 // 2b. Autonomous Post-Turn Living Tracker, Mind Map & Event Pruning (High-RPD Lite Model)
-app.post('/api/memory/post-turn-extract', async (req, res) => {
+app.post(['/api/ai/extract', '/api/memory/post-turn-extract'], aiRateLimit, async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    if (!(await enforceSoulOwnership(req, res))) {
+      return;
+    }
+    if (!process.env.GEMINI_API_KEY && !hasInjectedAi) {
       res.status(500).json({ error: 'GEMINI_API_KEY is missing.' });
       return;
     }
@@ -860,9 +1110,9 @@ Return ONLY valid JSON with keys:
 });
 
 // 3. Vector Embeddings for Semantic Recall
-app.post('/api/memory/embed', async (req, res) => {
+app.post('/api/memory/embed', aiRateLimit, async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    if (!process.env.GEMINI_API_KEY && !hasInjectedAi) {
       res.status(500).json({ error: 'GEMINI_API_KEY is missing.' });
       return;
     }
@@ -898,9 +1148,12 @@ app.post('/api/memory/embed', async (req, res) => {
 });
 
 // 4. Automated Daily Diary Entry
-app.post('/api/soul/diary', async (req, res) => {
+app.post('/api/soul/diary', aiRateLimit, async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    if (!(await enforceSoulOwnership(req, res))) {
+      return;
+    }
+    if (!process.env.GEMINI_API_KEY && !hasInjectedAi) {
       res.status(500).json({ error: 'GEMINI_API_KEY is missing.' });
       return;
     }
@@ -954,9 +1207,12 @@ ${recentTranscript || 'Quiet day catching up.'}`,
 });
 
 // 5. AI WhatsApp Emoji Reaction + Facial Expression Selector
-app.post('/api/soul/react', async (req, res) => {
+app.post('/api/soul/react', aiRateLimit, async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    if (!(await enforceSoulOwnership(req, res))) {
+      return;
+    }
+    if (!process.env.GEMINI_API_KEY && !hasInjectedAi) {
       res.json({ emoji: 'none', expression: 'neutral' });
       return;
     }
@@ -999,9 +1255,12 @@ Pick ONE WhatsApp reaction emoji from: ["❤️", "😂", "😮", "🔥", "👍"
 });
 
 // 6. Proactive Thought Bubble & Autonomous Check-In ("Act on its own")
-app.post('/api/soul/thought', async (req, res) => {
+app.post('/api/soul/thought', aiRateLimit, async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    if (!(await enforceSoulOwnership(req, res))) {
+      return;
+    }
+    if (!process.env.GEMINI_API_KEY && !hasInjectedAi) {
       res.status(500).json({ error: 'GEMINI_API_KEY is missing.' });
       return;
     }
@@ -1112,9 +1371,12 @@ app.post('/api/soul/thought', async (req, res) => {
 });
 
 // 7. TTS Unary (Single-Call Locked-Voice Voice Note Synthesis: gemini-3.8-flash-lite-tts -> gemini-2.5-flash-tts on 429)
-app.post('/api/tts', async (req, res) => {
+app.post(['/api/ai/tts', '/api/tts'], aiRateLimit, async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    if (!(await enforceSoulOwnership(req, res))) {
+      return;
+    }
+    if (!process.env.GEMINI_API_KEY && !hasInjectedTtsAi) {
       res.status(500).json({
         error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
       });
@@ -1174,7 +1436,7 @@ app.post('/api/tts', async (req, res) => {
             ? AbortSignal.any([ac.signal, timeoutSignal])
             : timeoutSignal;
 
-          return ttsAi.models.generateContent({
+          return activeTtsAi.models.generateContent({
             model: chosenModel,
             contents: [
               {
@@ -1248,9 +1510,9 @@ app.post('/api/tts', async (req, res) => {
 });
 
 // 8. Real-time Voice Audition Preview (locked voice with gemini-3.8-flash-lite-tts -> gemini-2.5-flash-tts 429 fallback)
-app.post('/api/voice-preview', async (req, res) => {
+app.post('/api/voice-preview', aiRateLimit, async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    if (!process.env.GEMINI_API_KEY && !hasInjectedTtsAi) {
       res.status(500).json({
         error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
       });
@@ -1343,9 +1605,9 @@ app.post('/api/voice-preview', async (req, res) => {
 });
 
 // 9. Voice Cloning Profile Analyzer
-app.post('/api/voice-clone-analyze', async (req, res) => {
+app.post('/api/voice-clone-analyze', aiRateLimit, async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    if (!process.env.GEMINI_API_KEY && !hasInjectedAi) {
       res.status(500).json({ error: 'GEMINI_API_KEY is missing.' });
       return;
     }
@@ -1354,8 +1616,9 @@ app.post('/api/voice-clone-analyze', async (req, res) => {
       mimeType?: string;
       sampleNotes?: string;
     };
-    if (!audioBase64) {
-      res.status(400).json({ error: 'Audio sample is required.' });
+    const audioCheck = validateAudioBase64Payload(mimeType || 'audio/webm', audioBase64);
+    if (!audioCheck.valid) {
+      res.status(400).json({ error: audioCheck.error });
       return;
     }
 
@@ -1410,9 +1673,9 @@ app.post('/api/voice-clone-analyze', async (req, res) => {
 });
 
 // 10. Audio Transcription
-app.post('/api/transcribe', async (req, res) => {
+app.post('/api/transcribe', aiRateLimit, async (req, res) => {
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    if (!process.env.GEMINI_API_KEY && !hasInjectedAi) {
       res.status(500).json({
         error: 'GEMINI_API_KEY is missing. Please configure it in Settings > Secrets.',
       });
@@ -1420,8 +1683,9 @@ app.post('/api/transcribe', async (req, res) => {
     }
 
     const { audioBase64, mimeType } = req.body as { audioBase64?: string; mimeType?: string };
-    if (!audioBase64) {
-      res.status(400).json({ error: 'Audio data is required.' });
+    const audioCheck = validateAudioBase64Payload(mimeType || 'audio/webm', audioBase64);
+    if (!audioCheck.valid) {
+      res.status(400).json({ error: audioCheck.error });
       return;
     }
 
@@ -1456,7 +1720,7 @@ app.post('/api/transcribe', async (req, res) => {
 });
 
 // 11. Guided Soul Studio Architect
-app.post('/api/soul/assist', async (req, res) => {
+app.post('/api/soul/assist', aiRateLimit, async (req, res) => {
   try {
     if (!process.env.GEMINI_API_KEY) {
       res.status(500).json({
@@ -1812,7 +2076,7 @@ async function generateStructuredSoulWithRetry(
 }
 
 // 11b. Mode 2: Prompt-to-Soul Forge
-app.post('/api/soul/forge', async (req, res) => {
+app.post('/api/soul/forge', aiRateLimit, async (req, res) => {
   try {
     if (!process.env.GEMINI_API_KEY) {
       res.status(500).json({
@@ -1887,7 +2151,7 @@ STRICT OUTPUT REQUIREMENTS:
 });
 
 // 11c. Mode 3: Deep Holistic Guided Tour Synthesis
-app.post('/api/soul/synthesize', async (req, res) => {
+app.post('/api/soul/synthesize', aiRateLimit, async (req, res) => {
   try {
     if (!process.env.GEMINI_API_KEY) {
       res.status(500).json({
@@ -1949,7 +2213,7 @@ SYNTHESIS INSTRUCTIONS:
 });
 
 // 11d. Mode 3: Per-question AI Suggest based on prior answers
-app.post('/api/soul/tour-suggest', async (req, res) => {
+app.post('/api/soul/tour-suggest', aiRateLimit, async (req, res) => {
   try {
     if (!process.env.GEMINI_API_KEY) {
       res.status(500).json({
@@ -2022,7 +2286,7 @@ ${priorBlock}`,
 });
 
 // 12. Autonomous Group Chat Orchestrator (respecting client-side 3-turn cap candidates)
-app.post('/api/group/orchestrate', async (req, res) => {
+app.post('/api/group/orchestrate', aiRateLimit, async (req, res) => {
   try {
     const { roomTitle, roomDirective, candidates, recentTranscript } = req.body as {
       roomTitle?: string;
@@ -2163,7 +2427,7 @@ app.get('/api/rooms/:code', (req, res) => {
 });
 
 // 15. Live Web & URL Reader (Cheerio HTML metadata & excerpt scraper)
-app.post('/api/url/preview', async (req, res) => {
+app.post('/api/url/preview', proxyRateLimit, async (req, res) => {
   try {
     const rawUrl = String((req.body as { url?: string })?.url || '').trim();
     let parsed: URL;
@@ -2244,7 +2508,7 @@ app.post('/api/url/preview', async (req, res) => {
 });
 
 // 16. External .ics Calendar Proxy (RFC 5545 calendar fetch avoiding browser CORS)
-app.all('/api/ics-proxy', async (req, res) => {
+app.all('/api/ics-proxy', proxyRateLimit, async (req, res) => {
   try {
     const rawUrl = String(req.query.url || (req.body as { url?: string })?.url || '').trim();
     let parsed: URL;
@@ -2292,7 +2556,7 @@ app.all('/api/ics-proxy', async (req, res) => {
 });
 
 // 17. Custom Webhook & REST API Proxy (Avoids browser CORS for user-supplied endpoints)
-app.post('/api/webhook-proxy', async (req, res) => {
+app.post('/api/webhook-proxy', proxyRateLimit, async (req, res) => {
   try {
     const { url, method = 'GET', headers = {}, body } = req.body as {
       url?: string;
@@ -2367,12 +2631,29 @@ app.post('/api/webhook-proxy', async (req, res) => {
   }
 });
 
-// 18. Persistent Google Workspace OAuth Exchange & Token Refresh Pipeline
-app.post('/api/google/workspace/exchange', async (req, res) => {
+// 18. Persistent Google Workspace OAuth Exchange, Token Refresh & Server-Side Proxy Pipeline
+app.post('/api/google/workspace/oauth/init', proxyRateLimit, (_req, res) => {
+  const verifiedUserId = String(res.locals.verifiedUserId || '');
+  const { state, expiresAt } = signOAuthStateToken({ userId: verifiedUserId });
+  res.json({ state, expiresAt });
+});
+
+app.post('/api/google/workspace/exchange', proxyRateLimit, async (req, res) => {
   try {
-    const jwt = extractBearerJwt(req.headers.authorization);
-    if (!jwt) {
-      res.status(401).json({ error: 'Missing Supabase Authorization Bearer token.' });
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
+    const { code, scopes, redirectUri, state } = (req.body || {}) as {
+      code?: string;
+      scopes?: string[];
+      redirectUri?: string;
+      state?: string;
+    };
+
+    const stateCheck = verifyOAuthStateToken({
+      state: typeof state === 'string' ? state : '',
+      expectedUserId: verifiedUserId,
+    });
+    if (!stateCheck.valid) {
+      res.status(403).json({ error: stateCheck.reason });
       return;
     }
 
@@ -2382,101 +2663,213 @@ app.post('/api/google/workspace/exchange', async (req, res) => {
       return;
     }
 
-    const verifiedUser = await verifySupabaseUserJwt(deps.supabaseAdmin, jwt);
-    if (!verifiedUser) {
-      res.status(401).json({ error: 'Invalid or expired Supabase user session.' });
-      return;
-    }
-
-    const { code, scopes, redirectUri } = (req.body || {}) as {
-      code?: string;
-      scopes?: string[];
-      redirectUri?: string;
-    };
-
     const result = await exchangeWorkspaceCodeForUser(deps, {
-      userId: verifiedUser.userId,
+      userId: verifiedUserId,
       code: typeof code === 'string' ? code : '',
       requestedScopes: Array.isArray(scopes) ? scopes.filter((s): s is string => typeof s === 'string') : undefined,
       redirectUri: typeof redirectUri === 'string' && redirectUri.trim() ? redirectUri.trim() : 'postmessage',
     });
 
-    res.status(result.status).json(result.body);
+    res.status(result.status).json(stripWorkspaceSecretsFromClientResponse(result.body));
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ error: `Workspace OAuth exchange error: ${msg}` });
+    res.status(500).json({
+      error: `Workspace OAuth exchange error: ${sanitizeErrorMessage(err)}`,
+    });
   }
 });
 
-app.post('/api/google/workspace/token', async (req, res) => {
+app.post('/api/google/workspace/token', proxyRateLimit, async (req, res) => {
   try {
-    const jwt = extractBearerJwt(req.headers.authorization);
-    if (!jwt) {
-      res.status(401).json({ error: 'Missing Supabase Authorization Bearer token.' });
-      return;
-    }
-
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
     const { deps, configError } = createWorkspaceServerDeps();
     if (!deps) {
       res.status(500).json({ error: configError || 'Server Workspace OAuth configuration incomplete.' });
-      return;
-    }
-
-    const verifiedUser = await verifySupabaseUserJwt(deps.supabaseAdmin, jwt);
-    if (!verifiedUser) {
-      res.status(401).json({ error: 'Invalid or expired Supabase user session.' });
       return;
     }
 
     const { forceRefresh } = (req.body || {}) as { forceRefresh?: boolean };
     const result = await getOrRefreshWorkspaceTokenForUser(deps, {
-      userId: verifiedUser.userId,
+      userId: verifiedUserId,
       forceRefresh: Boolean(forceRefresh),
     });
 
-    res.status(result.status).json(result.body);
+    res.status(result.status).json(stripWorkspaceSecretsFromClientResponse(result.body));
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ error: `Workspace token refresh error: ${msg}` });
+    res.status(500).json({
+      error: `Workspace token refresh error: ${sanitizeErrorMessage(err)}`,
+    });
   }
 });
 
-app.delete('/api/google/workspace/token', async (req, res) => {
+app.delete('/api/google/workspace/token', proxyRateLimit, async (_req, res) => {
   try {
-    const jwt = extractBearerJwt(req.headers.authorization);
-    if (!jwt) {
-      res.status(401).json({ error: 'Missing Supabase Authorization Bearer token.' });
-      return;
-    }
-
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
     const { deps, configError } = createWorkspaceServerDeps();
     if (!deps) {
       res.status(500).json({ error: configError || 'Server Workspace OAuth configuration incomplete.' });
       return;
     }
 
-    const verifiedUser = await verifySupabaseUserJwt(deps.supabaseAdmin, jwt);
-    if (!verifiedUser) {
-      res.status(401).json({ error: 'Invalid or expired Supabase user session.' });
-      return;
-    }
-
-    const { error } = await deps.supabaseAdmin
-      .from('google_workspace_tokens')
-      .delete()
-      .eq('user_id', verifiedUser.userId);
-
-    if (error) {
-      res.status(500).json({ error: `Failed to disconnect Workspace tokens: ${error.message}` });
+    const result = await revokeWorkspaceTokensForUser(deps, verifiedUserId);
+    if (!result.disconnected) {
+      res.status(500).json({ error: result.error || 'Failed to disconnect Workspace tokens.' });
       return;
     }
 
     res.json({ disconnected: true });
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    res.status(500).json({ error: `Workspace disconnect error: ${msg}` });
+    res.status(500).json({
+      error: `Workspace disconnect error: ${sanitizeErrorMessage(err)}`,
+    });
   }
 });
+
+app.post('/api/google/workspace/proxy', proxyRateLimit, async (req, res) => {
+  try {
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
+    const { deps, configError } = createWorkspaceServerDeps();
+    if (!deps) {
+      res.status(500).json({ error: configError || 'Server Workspace OAuth configuration incomplete.' });
+      return;
+    }
+
+    const { url, method, headers, body } = (req.body || {}) as {
+      url?: string;
+      method?: string;
+      headers?: Record<string, string>;
+      body?: unknown;
+    };
+
+    const result = await proxyWorkspaceApiForUser(deps, {
+      userId: verifiedUserId,
+      url: typeof url === 'string' ? url : '',
+      method: typeof method === 'string' ? method : 'GET',
+      headers: headers && typeof headers === 'object' ? headers : undefined,
+      body,
+    });
+
+    res.status(result.status).json(result.body);
+  } catch (err) {
+    res.status(500).json({
+      error: `Workspace API proxy error: ${sanitizeErrorMessage(err)}`,
+    });
+  }
+});
+
+// 19. Web Push Subscription & Dispatch Routes (/api/push/*)
+app.post('/api/push/subscribe', pushRateLimit, async (req, res) => {
+  try {
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
+    const supabaseAdmin = getSupabaseAdminClient();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Server Supabase admin client is not configured.' });
+      return;
+    }
+
+    const { subscription, userAgent } = (req.body || {}) as {
+      subscription?: webPush.PushSubscription & { expirationTime?: number | null };
+      userAgent?: string;
+    };
+    const endpoint = String(subscription?.endpoint || '').trim();
+    if (!endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
+      res.status(400).json({ error: 'Valid Web Push subscription object with keys is required.' });
+      return;
+    }
+
+    const subId = `push-${verifiedUserId.slice(0, 8)}-${crypto
+      .createHash('sha256')
+      .update(endpoint)
+      .digest('hex')
+      .slice(0, 16)}`;
+
+    const { error: upsertErr } = await supabaseAdmin.from('push_subscriptions').upsert(
+      {
+        id: subId,
+        user_id: verifiedUserId,
+        endpoint,
+        subscription,
+        user_agent: String(userAgent || req.headers['user-agent'] || '').slice(0, 240),
+      },
+      { onConflict: 'user_id,endpoint' }
+    );
+
+    if (upsertErr) {
+      res.status(500).json({ error: sanitizeErrorMessage(upsertErr.message) });
+      return;
+    }
+
+    res.json({ success: true, id: subId });
+  } catch (err) {
+    console.error('[WebPush] Error saving push subscription:', err);
+    res.status(500).json({ error: sanitizeErrorMessage(err) });
+  }
+});
+
+app.post('/api/push/unsubscribe', pushRateLimit, async (req, res) => {
+  try {
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
+    const endpoint = String((req.body as { endpoint?: unknown } | undefined)?.endpoint || '').trim();
+    if (!endpoint) {
+      res.status(400).json({ error: 'Push subscription endpoint is required.' });
+      return;
+    }
+
+    const supabaseAdmin = getSupabaseAdminClient();
+    if (supabaseAdmin) {
+      const { error } = await supabaseAdmin
+        .from('push_subscriptions')
+        .delete()
+        .eq('user_id', verifiedUserId)
+        .eq('endpoint', endpoint);
+      if (error) {
+        res.status(500).json({ error: sanitizeErrorMessage(error.message) });
+        return;
+      }
+    }
+
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[WebPush] Error removing push subscription:', err);
+    res.status(500).json({ error: sanitizeErrorMessage(err) });
+  }
+});
+
+app.post('/api/push/send', pushRateLimit, async (req, res) => {
+  try {
+    if (!(await enforceSoulOwnership(req, res))) {
+      return;
+    }
+    const { subscription, payload } = (req.body || {}) as {
+      subscription?: webPush.PushSubscription;
+      payload?: { title?: string; body?: string; icon?: string; data?: Record<string, unknown> };
+    };
+    if (!subscription || !subscription.endpoint) {
+      res.status(400).json({ error: 'Valid push subscription is required.' });
+      return;
+    }
+    const pushPayload = JSON.stringify(
+      payload || { title: 'Soul Engine', body: 'New notification from your Soul' }
+    );
+    await webPush.sendNotification(subscription, pushPayload);
+    res.json({ success: true });
+  } catch (err) {
+    console.error('[WebPush] Error sending notification:', err);
+    res.status(500).json({ error: sanitizeErrorMessage(err) });
+  }
+});
+
+// Final API 404 fallback (must run after ALL /api/ai/*, /api/push/*, and other /api/* handlers)
+app.all('/api/*', (req, res) => {
+  const pathname =
+    typeof res.locals.normalizedPathname === 'string'
+      ? res.locals.normalizedPathname
+      : normalizeRequestPathname(req.originalUrl || req.url || '/').pathname;
+  console.warn(`[API 404] ${req.method} ${pathname} — API route not found.`);
+  res.status(404).json({ error: 'API route not found.' });
+});
+
+return app;
+}
 
 // ============================================================================
 // HTTP + WebSockets (/ws/live-call & /ws/rooms) on Port 3000
@@ -2896,88 +3289,6 @@ try {
   console.error('[WebPush] Failed to set VAPID details:', err);
 }
 
-app.get('/api/push/vapid-public-key', (_req, res) => {
-  res.json({ publicKey: vapidKeys.publicKey });
-});
-
-app.post('/api/push/subscribe', async (req, res) => {
-  try {
-    const jwt = extractBearerJwt(req.headers.authorization);
-    if (!jwt) {
-      res.status(401).json({ error: 'Missing Supabase Authorization Bearer token.' });
-      return;
-    }
-
-    const supabaseAdmin = getSupabaseAdminClient();
-    if (!supabaseAdmin) {
-      res.status(503).json({ error: 'Server Supabase admin client is not configured.' });
-      return;
-    }
-
-    const verifiedUser = await verifySupabaseUserJwt(supabaseAdmin, jwt);
-    if (!verifiedUser) {
-      res.status(401).json({ error: 'Invalid or expired Supabase user session.' });
-      return;
-    }
-
-    const { subscription, userAgent } = (req.body || {}) as {
-      subscription?: webPush.PushSubscription & { expirationTime?: number | null };
-      userAgent?: string;
-    };
-    const endpoint = String(subscription?.endpoint || '').trim();
-    if (!endpoint || !subscription?.keys?.p256dh || !subscription?.keys?.auth) {
-      res.status(400).json({ error: 'Valid Web Push subscription object with keys is required.' });
-      return;
-    }
-
-    const subId = `push-${verifiedUser.userId.slice(0, 8)}-${crypto
-      .createHash('sha256')
-      .update(endpoint)
-      .digest('hex')
-      .slice(0, 16)}`;
-
-    const { error: upsertErr } = await supabaseAdmin.from('push_subscriptions').upsert(
-      {
-        id: subId,
-        user_id: verifiedUser.userId,
-        endpoint,
-        subscription,
-        user_agent: String(userAgent || req.headers['user-agent'] || '').slice(0, 240),
-      },
-      { onConflict: 'user_id,endpoint' }
-    );
-
-    if (upsertErr) {
-      res.status(500).json({ error: upsertErr.message });
-      return;
-    }
-
-    res.json({ success: true, id: subId });
-  } catch (err) {
-    console.error('[WebPush] Error saving push subscription:', err);
-    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-  }
-});
-
-app.post('/api/push/send', async (req, res) => {
-  try {
-    const { subscription, payload } = req.body as {
-      subscription: webPush.PushSubscription;
-      payload: { title: string; body: string; icon?: string; data?: Record<string, unknown> };
-    };
-    if (!subscription || !subscription.endpoint) {
-      res.status(400).json({ error: 'Valid push subscription is required.' });
-      return;
-    }
-    const pushPayload = JSON.stringify(payload || { title: 'Soul Engine', body: 'New notification from your Soul' });
-    await webPush.sendNotification(subscription, pushPayload);
-    res.json({ success: true });
-  } catch (err) {
-    console.error('[WebPush] Error sending notification:', err);
-    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
-  }
-});
-
 function getTwaAssetLinksConfig() {
   const packageName = (
     process.env.TWA_PACKAGE_NAME ||
@@ -3009,73 +3320,7 @@ function getLocalApkPath(): string | null {
 }
 
 async function startServer() {
-  app.get(['/api/health', '/healthz'], (_req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, uptime: Math.round(process.uptime()) });
-  });
-
-  // Android TWA Digital Asset Links (Option 2: Play Store / APK full-screen verification)
-  app.get('/.well-known/assetlinks.json', (_req, res) => {
-    res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-cache, must-revalidate');
-
-    const { packageName, fingerprints } = getTwaAssetLinksConfig();
-    if (packageName && fingerprints.length > 0) {
-      res.json([
-        {
-          relation: ['delegate_permission/common.handle_all_urls'],
-          target: {
-            namespace: 'android_app',
-            package_name: packageName,
-            sha256_cert_fingerprints: fingerprints,
-          },
-        },
-      ]);
-      return;
-    }
-
-    const staticAssetLinks = [
-      path.resolve(__dirname, 'public', '.well-known', 'assetlinks.json'),
-      path.resolve(__dirname, 'dist', '.well-known', 'assetlinks.json'),
-    ].find((p) => fs.existsSync(p));
-
-    if (staticAssetLinks) {
-      res.sendFile(staticAssetLinks);
-      return;
-    }
-
-    res.json([]);
-  });
-
-  app.get('/api/pwa/distribution', (_req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const { packageName, fingerprints } = getTwaAssetLinksConfig();
-    const envApkUrl = (process.env.ANDROID_APK_URL || '').trim();
-    const localApk = getLocalApkPath();
-    const apkUrl = envApkUrl || (localApk ? '/downloads/soul-engine.apk' : '');
-
-    res.json({
-      apkUrl,
-      twaConfigured: Boolean(packageName && fingerprints.length > 0),
-      packageName: packageName || null,
-    });
-  });
-
-  app.get('/downloads/soul-engine.apk', (_req, res) => {
-    const localApk = getLocalApkPath();
-    if (!localApk) {
-      res.status(404).json({ error: 'Android APK binary is not hosted on this server.' });
-      return;
-    }
-    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
-    res.setHeader('Content-Disposition', 'attachment; filename="soul-engine.apk"');
-    res.sendFile(localApk);
-  });
-
-  app.all('/api/*', (_req, res) => {
-    res.status(404).json({ error: 'API route not found.' });
-  });
-
+  const app = createSoulEngineApp();
   const server = http.createServer(app);
 
   if (!IS_PRODUCTION) {
@@ -3149,4 +3394,16 @@ async function startServer() {
   });
 }
 
-startServer();
+const isMainModule = (() => {
+  try {
+    const entryArg = process.argv[1] ? fs.realpathSync(path.resolve(process.argv[1])) : '';
+    const selfPath = fs.realpathSync(__filename);
+    return Boolean(entryArg) && entryArg === selfPath;
+  } catch {
+    return false;
+  }
+})();
+
+if (isMainModule) {
+  void startServer();
+}

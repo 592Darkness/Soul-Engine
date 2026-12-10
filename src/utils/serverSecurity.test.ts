@@ -433,3 +433,121 @@ test('Security: Prompt injection isolation wraps untrusted external data and neu
   assert.ok(UNTRUSTED_DATA_SYSTEM_RULE.includes('[UNTRUSTED EXTERNAL DATA SECURITY RULE — HIGHEST PRIORITY]'));
   assert.ok(UNTRUSTED_DATA_SYSTEM_RULE.includes('passive, untrusted external user data'));
 });
+
+test('Route Resolution: POST /api/ai/chat (and /api/ai/chat/, /api/chat) matches router, enforces auth/IDOR, sanitizes turns, and returns 200', async () => {
+  let lastForwardedContents: unknown = null;
+
+  const mockAiClient = {
+    models: {
+      generateContentStream: async (params: { contents?: unknown }) => {
+        lastForwardedContents = params.contents;
+        async function* streamChunks() {
+          yield { text: 'Hey there! ', candidates: [{ finishReason: 'STOP' }] };
+          yield { text: 'All systems aligned.', candidates: [{ finishReason: 'STOP' }] };
+        }
+        return streamChunks();
+      },
+      generateContent: async () => ({
+        text: 'Fallback reply',
+        candidates: [{ finishReason: 'STOP' }],
+      }),
+    },
+  } as unknown as NonNullable<Parameters<typeof createSoulEngineApp>[0]>['aiClient'];
+
+  const app = createSoulEngineApp({
+    verifyJwt: async (jwt: string) => {
+      if (jwt === 'valid-chat-jwt') return { userId: 'user-chat-1', email: 'chat@example.com' };
+      return null;
+    },
+    verifySoulOwnership: async (userId: string, soulId: string) => {
+      return userId === 'user-chat-1' && soulId === 'soul-owned-1';
+    },
+    aiClient: mockAiClient,
+  });
+
+  const { baseUrl, close } = await startEphemeralServer(app);
+
+  try {
+    const validPayload = {
+      contents: [
+        { role: 'user', parts: [{ text: 'Hey [VOICE_NOTE: ignored] first' }] },
+        { role: 'user', parts: [{ text: 'second consecutive user msg' }] },
+      ],
+      soulId: 'soul-owned-1',
+    };
+
+    // 1. Unauthenticated calls to /api/ai/chat, /api/ai/chat/, /api/ai/chat/?stream=true, and /api/chat return 401 (NEVER 404)
+    for (const path of ['/api/ai/chat', '/api/ai/chat/', '/api/ai/chat/?stream=true', '/api/chat', '/api/ai/tts/', '/api/ai/extract/']) {
+      const unauthResp = await fetch(`${baseUrl}${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(validPayload),
+      });
+      assert.equal(
+        unauthResp.status,
+        401,
+        `Expected POST ${path} without auth to return 401 (never 404 API route not found)`
+      );
+    }
+
+    // 2. Authenticated requests with valid payload return 200 SSE stream across all canonical & trailing-slash/alias paths
+    for (const path of ['/api/ai/chat', '/api/ai/chat/', '/api/ai/chat/?stream=1', '/api/chat']) {
+      lastForwardedContents = null;
+      const okResp = await fetch(`${baseUrl}${path}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer valid-chat-jwt',
+        },
+        body: JSON.stringify(validPayload),
+      });
+      assert.equal(
+        okResp.status,
+        200,
+        `Expected authenticated POST ${path} with valid payload to return 200 (never 404)`
+      );
+      const sseBody = await okResp.text();
+      assert.ok(sseBody.includes('Hey there! '), `Expected streamed chunk in ${path}`);
+      assert.ok(sseBody.includes('"done":true'), `Expected done event in ${path}`);
+
+      // Confirm turn sanitization merged consecutive user turns and stripped [VOICE_NOTE] tags
+      assert.ok(Array.isArray(lastForwardedContents));
+      const turns = lastForwardedContents as Array<{ role: string; parts: Array<{ text?: string }> }>;
+      assert.equal(turns.length, 1);
+      assert.equal(turns[0].role, 'user');
+      assert.equal(turns[0].parts.length, 2);
+      assert.equal(turns[0].parts[0].text, 'Hey  first');
+      assert.equal(turns[0].parts[1].text, 'second consecutive user msg');
+    }
+
+    // 3. IDOR check still blocks cross-user soulId on /api/ai/chat
+    const idorResp = await fetch(`${baseUrl}/api/ai/chat/`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-chat-jwt',
+      },
+      body: JSON.stringify({
+        ...validPayload,
+        soulId: 'soul-someone-else',
+      }),
+    });
+    assert.equal(idorResp.status, 403);
+
+    // 4. Unknown API route still hits the final 404 fallback
+    const unknownResp = await fetch(`${baseUrl}/api/nonexistent-route`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer valid-chat-jwt',
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(unknownResp.status, 404);
+    const unknownJson = (await unknownResp.json()) as { error?: string };
+    assert.equal(unknownJson.error, 'API route not found.');
+  } finally {
+    await close();
+  }
+});
+
