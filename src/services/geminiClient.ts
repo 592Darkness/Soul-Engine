@@ -439,6 +439,10 @@ export async function streamSoulReply(params: {
           attempt?: number;
           delayMs?: number;
           reason?: string;
+          gmailComposeCard?: Record<string, unknown>;
+          calendarEventCards?: Array<Record<string, unknown>>;
+          taskCards?: Array<Record<string, unknown>>;
+          workspaceReconnectCard?: Record<string, unknown>;
         };
 
         if (payload.retrying) {

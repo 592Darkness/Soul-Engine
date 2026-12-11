@@ -8,6 +8,7 @@ import { fileURLToPath } from 'url';
 import * as webPush from 'web-push';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
+  type ContentListUnion,
   GoogleGenAI,
   LiveServerMessage,
   Modality,
@@ -131,7 +132,7 @@ async function checkWorkspaceScopesForTool(
         ? 'Google Tasks'
         : 'Google Workspace';
 
-  if (!tokenRes.ok || !tokenRes.body?.accessToken) {
+  if (tokenRes.status !== 200 || typeof tokenRes.body?.access_token !== 'string' || !tokenRes.body.access_token) {
     return {
       ok: false,
       card: {
@@ -1177,7 +1178,7 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
       for (let round = 0; round < 6; round++) {
         const stream = await activeAi.models.generateContentStream({
           model: targetModel,
-          contents: conversationContents,
+          contents: conversationContents as ContentListUnion,
           config: {
             abortSignal: abortController.signal,
             systemInstruction: effectiveSystemInstruction,

@@ -41,13 +41,13 @@ async function getValidTasksAccessToken(userId: string): Promise<string> {
     throw new Error(configError || 'Server Workspace OAuth configuration incomplete.');
   }
   const result = await getOrRefreshWorkspaceTokenForUser(deps, { userId });
-  if (!result.ok || !result.body?.accessToken) {
+  if (result.status !== 200 || typeof result.body?.access_token !== 'string' || !result.body.access_token) {
     throw new Error(
       (result.body as { error?: string } | undefined)?.error ||
         'Google Workspace is not connected or token refresh failed.'
     );
   }
-  return String(result.body.accessToken);
+  return result.body.access_token;
 }
 
 async function tasksFetch<T>(
