@@ -71,6 +71,7 @@ export interface TasksScopeUpgradeAction {
   service: 'tasks';
   requiredScope: string;
   message: string;
+  needsReconnect?: boolean;
 }
 
 export type TasksUiAction =

@@ -351,6 +351,19 @@ export const MemoryHubSidebar: React.FC<MemoryHubSidebarProps> = ({
                     });
                   }
                 }}
+                onBatchChange={(updates) => {
+                  if (onUpdateSoulPermissions) {
+                    onUpdateSoulPermissions(soul.id, updates);
+                  } else {
+                    onUpdateSoulPatch(soul.id, {
+                      permissions: {
+                        ...DEFAULT_SOUL_PERMISSIONS,
+                        ...(soul.permissions || {}),
+                        ...updates,
+                      },
+                    });
+                  }
+                }}
                 onInspectRawContext={
                   onInspectRawContext ? () => onInspectRawContext(soul) : undefined
                 }

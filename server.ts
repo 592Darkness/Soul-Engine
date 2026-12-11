@@ -52,6 +52,7 @@ import {
   normalizeTtsModel,
 } from './src/constants/modelRegistry.ts';
 import {
+  checkPreflightToolScope,
   createWorkspaceServerDeps,
   exchangeWorkspaceCodeForUser,
   extractBearerJwt,
@@ -61,6 +62,7 @@ import {
   revokeWorkspaceTokensForUser,
   stripWorkspaceSecretsFromClientResponse,
   verifySupabaseUserJwt,
+  type WorkspaceServiceName,
 } from './src/utils/googleWorkspaceServer.ts';
 import {
   GMAIL_MODIFY_SCOPE,
@@ -580,6 +582,16 @@ export interface SoulEngineAppOptions {
     userId: string,
     payload: Record<string, unknown>
   ) => Promise<{ ok: boolean; message: string; data?: Record<string, unknown> }>;
+  preflightToolScopeChecker?: (
+    userId: string,
+    toolName: string
+  ) => Promise<{
+    allowed: boolean;
+    needsReconnect?: boolean;
+    service?: WorkspaceServiceName;
+    requiredScope?: string;
+    message?: string;
+  }>;
 }
 
 const CF_FLUX_2_DEV_MODEL = '@cf/black-forest-labs/flux-2-dev';
@@ -1266,8 +1278,8 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
               if (!seenCallKeys.has(callKey)) {
                 seenCallKeys.add(callKey);
                 functionCalls.push(fc);
+                modelParts.push(part);
               }
-              modelParts.push(part);
             } else if (part.thoughtSignature || part.thought) {
               modelParts.push(part);
             } else if (typeof part.text === 'string' && part.text.length > 0) {
@@ -1326,6 +1338,67 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
     ): Promise<{ responsePayload: Record<string, unknown>; uiAction?: WorkspaceUiAction }> => {
       const userId = String(res.locals.verifiedUserId || '');
       const userEmail = String(res.locals.verifiedUserEmail || '');
+
+      let preflight: {
+        allowed: boolean;
+        needsReconnect?: boolean;
+        service?: WorkspaceServiceName;
+        requiredScope?: string;
+        message?: string;
+      } = { allowed: true };
+
+      if (options?.preflightToolScopeChecker) {
+        preflight = await options.preflightToolScopeChecker(userId, toolName);
+      } else {
+        const { deps } = createWorkspaceServerDeps();
+        if (deps) {
+          preflight = await checkPreflightToolScope(deps, userId, toolName);
+        }
+      }
+
+      if (!preflight.allowed) {
+        const upgradeService: WorkspaceServiceName =
+          preflight.service ||
+          (isCalendarToolName(toolName)
+            ? 'calendar'
+            : isTasksToolName(toolName)
+              ? 'tasks'
+              : 'gmail');
+        const upgradeMessage =
+          preflight.message || 'Additional Google Workspace permission is required.';
+        const upgradeAction: WorkspaceUiAction =
+          upgradeService === 'calendar'
+            ? {
+                type: 'workspace_scope_upgrade',
+                service: 'calendar',
+                requiredScope: preflight.requiredScope || '',
+                message: upgradeMessage,
+                needsReconnect: Boolean(preflight.needsReconnect),
+              }
+            : upgradeService === 'tasks'
+              ? {
+                  type: 'workspace_scope_upgrade',
+                  service: 'tasks',
+                  requiredScope: preflight.requiredScope || '',
+                  message: upgradeMessage,
+                  needsReconnect: Boolean(preflight.needsReconnect),
+                }
+              : {
+                  type: 'workspace_scope_upgrade',
+                  service: 'gmail',
+                  requiredScope: preflight.requiredScope || '',
+                  message: upgradeMessage,
+                  needsReconnect: Boolean(preflight.needsReconnect),
+                };
+        return {
+          responsePayload: {
+            error: upgradeMessage,
+            needsReconnect: preflight.needsReconnect,
+            requiredScope: preflight.requiredScope,
+          },
+          uiAction: upgradeAction,
+        };
+      }
 
       if (isGmailToolName(toolName)) {
         if (options?.gmailToolExecutor) {
@@ -1428,14 +1501,15 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
 
     let activeUseSearch = Boolean(webSearchEnabled);
     let searchFallbackUsed = false;
-    const MAX_GMAIL_TOOL_ITERATIONS = 8;
+    const MAX_WORKSPACE_TOOL_HOPS = 6;
 
-    for (let toolTurn = 0; toolTurn <= MAX_GMAIL_TOOL_ITERATIONS; toolTurn++) {
+    for (let toolTurn = 0; toolTurn <= MAX_WORKSPACE_TOOL_HOPS; toolTurn++) {
       if (clientClosed || abortController.signal.aborted) break;
 
+      const allowTools = toolTurn < MAX_WORKSPACE_TOOL_HOPS;
       const { tools: passTools, toolConfig: passToolConfig } = buildPassToolsAndConfig(
         activeUseSearch,
-        true
+        allowTools
       );
       let passResult: {
         turnText: string;
@@ -1511,22 +1585,33 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
         break;
       }
 
-      if (toolTurn >= MAX_GMAIL_TOOL_ITERATIONS) {
+      if (toolTurn >= MAX_WORKSPACE_TOOL_HOPS) {
         break;
       }
 
-      // Append model turn preserving thoughtSignature and functionCall parts
+      // Append sanitized model turn preserving thoughts and exact deduplicated function calls
+      const sanitizedModelParts: StreamPart[] = [];
+      for (const part of passResult.modelParts) {
+        if (part.thought || part.thoughtSignature) {
+          sanitizedModelParts.push(part);
+        } else if (typeof part.text === 'string' && part.text.trim().length > 0) {
+          sanitizedModelParts.push({ text: part.text });
+        }
+      }
+      for (const fc of passResult.functionCalls) {
+        sanitizedModelParts.push({ functionCall: fc });
+      }
+
       conversationContents.push({
         role: 'model',
         parts:
-          passResult.modelParts.length > 0
-            ? passResult.modelParts
+          sanitizedModelParts.length > 0
+            ? sanitizedModelParts
             : passResult.functionCalls.map((fc) => ({ functionCall: fc })),
       });
 
-      const responseParts: StreamPart[] = [];
+      // Emit status event for all parallel tools concurrently
       for (const call of passResult.functionCalls) {
-        if (clientClosed || abortController.signal.aborted) break;
         const callName = String(call.name || '');
         if (isGmailToolName(callName)) {
           sendEvent({ toolStatus: getGmailToolStatusLabel(callName) });
@@ -1535,22 +1620,38 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
         } else if (isTasksToolName(callName)) {
           sendEvent({ toolStatus: getTasksToolStatusLabel(callName) });
         }
-        const toolOutcome =
-          isGmailToolName(callName) ||
-          isCalendarToolName(callName) ||
-          isTasksToolName(callName)
-            ? await runWorkspaceTool(callName, (call.args || {}) as Record<string, unknown>)
-            : { responsePayload: { error: `Unsupported tool "${callName}".` } };
+      }
 
-        if (toolOutcome.uiAction) {
-          pendingUiActions.push(toolOutcome.uiAction);
+      // Concurrently execute all parallel tool calls in this turn via Promise.all
+      const toolOutcomes = await Promise.all(
+        passResult.functionCalls.map(async (call) => {
+          if (clientClosed || abortController.signal.aborted) {
+            return { responsePayload: { error: 'Request aborted.' } };
+          }
+          const callName = String(call.name || '');
+          if (
+            isGmailToolName(callName) ||
+            isCalendarToolName(callName) ||
+            isTasksToolName(callName)
+          ) {
+            return runWorkspaceTool(callName, (call.args || {}) as Record<string, unknown>);
+          }
+          return { responsePayload: { error: `Unsupported tool "${callName}".` } };
+        })
+      );
+
+      const responseParts: StreamPart[] = [];
+      for (let i = 0; i < passResult.functionCalls.length; i++) {
+        const call = passResult.functionCalls[i];
+        const outcome = toolOutcomes[i];
+        if (outcome.uiAction) {
+          pendingUiActions.push(outcome.uiAction);
         }
-
         responseParts.push({
           functionResponse: {
             ...(call.id ? { id: call.id } : {}),
-            name: callName,
-            response: toolOutcome.responsePayload,
+            name: String(call.name || ''),
+            response: outcome.responsePayload,
           },
         });
       }
@@ -1564,7 +1665,11 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
     if (pendingUiActions.length > 0 && !fullText.trim() && !clientClosed) {
       const hasCompose = pendingUiActions.some((a) => a.type === 'gmail_compose_card');
       const hasScopeUpgrade = pendingUiActions.some(
-        (a) => a.type === 'gmail_scope_upgrade' || a.type === 'workspace_scope_upgrade'
+        (a) =>
+          a.type === 'gmail_scope_upgrade' ||
+          a.type === 'workspace_scope_upgrade' ||
+          (a as { type: string }).type === 'calendar_scope_upgrade' ||
+          (a as { type: string }).type === 'tasks_scope_upgrade'
       );
       const hasCalendar = pendingUiActions.some(
         (a) => a.type === 'calendar_events_card' || a.type === 'calendar_confirm_action'

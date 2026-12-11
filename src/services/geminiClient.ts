@@ -93,6 +93,7 @@ export type GmailUiActionPayload =
       type: 'gmail_scope_upgrade';
       requiredScope: string;
       message: string;
+      needsReconnect?: boolean;
     }
   | {
       type: 'calendar_events_card';
@@ -133,6 +134,7 @@ export type GmailUiActionPayload =
       service: 'gmail' | 'calendar' | 'tasks';
       requiredScope: string;
       message: string;
+      needsReconnect?: boolean;
     };
 
 export type WorkspaceUiActionPayload = GmailUiActionPayload;

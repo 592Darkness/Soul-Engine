@@ -45,6 +45,7 @@ interface ActionProposalCardProps {
     event: CalendarCardEventMeta,
     responseStatus: 'accepted' | 'tentative' | 'declined'
   ) => Promise<void>;
+  onRetryWorkspaceAction?: (promptText: string) => void;
 }
 
 const ACTION_META: Record<
@@ -58,12 +59,12 @@ const ACTION_META: Record<
   send_email: { label: 'Send Gmail Message', buttonLabel: 'Approve & Send Email', Icon: Send },
   gmail_compose_card: { label: 'Email Draft', buttonLabel: 'Send', Icon: Mail },
   gmail_confirm_action: { label: 'Confirm Gmail Action', buttonLabel: 'Confirm', Icon: ShieldAlert },
-  gmail_scope_upgrade: { label: 'Gmail Permission Upgrade', buttonLabel: 'Grant Permission', Icon: KeyRound },
+  gmail_scope_upgrade: { label: 'Gmail Permission Upgrade', buttonLabel: 'Reconnect / Grant Google Workspace Permission', Icon: KeyRound },
   calendar_events_card: { label: 'Google Calendar', buttonLabel: 'Done', Icon: Calendar },
   calendar_confirm_action: { label: 'Confirm Calendar Action', buttonLabel: 'Confirm', Icon: Calendar },
   tasks_checklist_card: { label: 'Google Tasks', buttonLabel: 'Done', Icon: ListTodo },
   tasks_confirm_action: { label: 'Delete Google Task', buttonLabel: 'Delete Task', Icon: Trash2 },
-  workspace_scope_upgrade: { label: 'Workspace Permission Needed', buttonLabel: 'Grant Permission', Icon: KeyRound },
+  workspace_scope_upgrade: { label: 'Workspace Permission Needed', buttonLabel: 'Reconnect / Grant Google Workspace Permission', Icon: KeyRound },
 };
 
 const normalizeEmailActionDraft = (payload: ProposedActionPayload): ProposedActionPayload =>
@@ -170,6 +171,7 @@ export const ActionProposalCard: React.FC<ActionProposalCardProps> = ({
   onDismiss,
   onToggleTaskItem,
   onRsvpEvent,
+  onRetryWorkspaceAction,
 }) => {
   const [editing, setEditing] = useState(false);
   const [showBcc, setShowBcc] = useState(() => Boolean(proposal.payload.bcc?.trim()));
@@ -205,12 +207,18 @@ export const ActionProposalCard: React.FC<ActionProposalCardProps> = ({
       }
     : null;
   const headerLabel =
-    composeMeta?.label ||
-    confirmMeta?.label ||
-    calendarConfirmMeta?.label ||
-    (isCalendarEventsCard || isTasksChecklistCard || isTasksConfirmCard
-      ? proposal.payload.title || baseMeta.label
-      : baseMeta.label);
+    isScopeUpgradeCard
+      ? draft.needsReconnect
+        ? 'Reconnect Google Workspace'
+        : proposal.payload.type === 'gmail_scope_upgrade'
+          ? 'Gmail Permission Upgrade'
+          : 'Google Workspace Permission'
+      : composeMeta?.label ||
+        confirmMeta?.label ||
+        calendarConfirmMeta?.label ||
+        (isCalendarEventsCard || isTasksChecklistCard || isTasksConfirmCard
+          ? proposal.payload.title || baseMeta.label
+          : baseMeta.label);
   const ActionIcon = composeMeta?.Icon || confirmMeta?.Icon || calendarConfirmMeta?.Icon || baseMeta.Icon;
 
   const isFinal = proposal.status === 'executed' || proposal.status === 'dismissed';
@@ -1040,18 +1048,33 @@ export const ActionProposalCard: React.FC<ActionProposalCardProps> = ({
 
       {/* Live Response / Error */}
       {proposal.resultMessage && (
-        <div className="rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/25 px-2.5 py-2 text-[11px] dark:text-emerald-300 flex items-center justify-between gap-2">
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/25 px-2.5 py-2 text-[11px] dark:text-emerald-300 flex flex-wrap items-center justify-between gap-2">
           <span className="break-words">{proposal.resultMessage}</span>
-          {proposal.resultMessage.includes('https://') && (
-            <a
-              href={proposal.resultMessage.match(/https:\/\/\S+/)?.[0]}
-              target="_blank"
-              rel="noreferrer"
-              className="text-emerald-700 dark:text-emerald-200 underline shrink-0 flex items-center gap-1"
-            >
-              Open <ExternalLink className="w-3 h-3" />
-            </a>
-          )}
+          <div className="flex items-center gap-2 shrink-0">
+            {proposal.resultMessage.includes('https://') && (
+              <a
+                href={proposal.resultMessage.match(/https:\/\/\S+/)?.[0]}
+                target="_blank"
+                rel="noreferrer"
+                className="text-emerald-700 dark:text-emerald-200 underline shrink-0 flex items-center gap-1"
+              >
+                Open <ExternalLink className="w-3 h-3" />
+              </a>
+            )}
+            {isScopeUpgradeCard && onRetryWorkspaceAction && (
+              <button
+                type="button"
+                onClick={() =>
+                  onRetryWorkspaceAction(
+                    'Please proceed with the previous Workspace action now that permission is granted.'
+                  )
+                }
+                className="min-h-[24px] px-2 rounded bg-emerald-700 hover:bg-emerald-800 text-white text-[10px] font-semibold flex items-center gap-1"
+              >
+                Retry Action Now
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -1067,7 +1090,7 @@ export const ActionProposalCard: React.FC<ActionProposalCardProps> = ({
               onClick={() => void onApprove(draft, 'grant_scope')}
               className="min-h-[28px] px-2.5 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold shrink-0"
             >
-              Grant Permission
+              Reconnect / Grant Google Workspace Permission
             </button>
           )}
         </div>
@@ -1168,7 +1191,9 @@ export const ActionProposalCard: React.FC<ActionProposalCardProps> = ({
                     ? 'Executing...'
                     : confirmMeta?.confirmLabel ||
                       calendarConfirmMeta?.confirmLabel ||
-                      baseMeta.buttonLabel}
+                      (isScopeUpgradeCard
+                        ? 'Reconnect / Grant Google Workspace Permission'
+                        : baseMeta.buttonLabel)}
                 </span>
               </button>
             </>

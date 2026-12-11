@@ -131,9 +131,11 @@ export interface GmailConfirmAction {
 }
 
 export interface GmailScopeUpgradeAction {
-  type: 'gmail_scope_upgrade';
+  type: 'gmail_scope_upgrade' | 'workspace_scope_upgrade';
+  service?: 'gmail';
   requiredScope: string;
   message: string;
+  needsReconnect?: boolean;
 }
 
 export type GmailUiAction =

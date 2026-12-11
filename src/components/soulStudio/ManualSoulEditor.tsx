@@ -2033,6 +2033,16 @@ export const ManualSoulEditor: React.FC<ManualSoulEditorProps> = ({
                       },
                     }))
                   }
+                  onBatchChange={(updates) =>
+                    setForm((p) => ({
+                      ...p,
+                      permissions: {
+                        ...DEFAULT_SOUL_PERMISSIONS,
+                        ...(p.permissions || {}),
+                        ...updates,
+                      },
+                    }))
+                  }
                   onInspectRawContext={
                     onInspectRawContext
                       ? () =>

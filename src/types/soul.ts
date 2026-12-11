@@ -386,6 +386,7 @@ export interface ProposedActionPayload {
   // Gmail / Workspace scope upgrade card fields
   service?: 'gmail' | 'calendar' | 'tasks';
   requiredScope?: string;
+  needsReconnect?: boolean;
   message?: string;
   // Calendar card & confirm action fields
   calendarMode?: 'list' | 'created' | 'updated' | 'rsvp' | 'detail' | 'deleted';

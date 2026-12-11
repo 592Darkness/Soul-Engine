@@ -28,7 +28,10 @@ export const MAX_MULTIMODAL_IMAGES_PER_REQUEST = 6;
 export const MAX_AUDIO_UPLOAD_BYTES = 8 * 1024 * 1024; // 8 MB decoded audio
 
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
-const ephemeralOAuthSigningSecret = crypto.randomBytes(32).toString('hex');
+const ephemeralOAuthSigningSecret =
+  typeof crypto !== 'undefined' && typeof crypto.randomBytes === 'function'
+    ? crypto.randomBytes(32).toString('hex')
+    : Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
 
 const DEV_LOCAL_ORIGINS = [
   'http://localhost:3000',

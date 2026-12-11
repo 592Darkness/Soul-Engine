@@ -262,28 +262,33 @@ function mapGmailUiActionsToProposals(uiActions?: GmailUiActionPayload[]): Propo
           ...(act.unsubscribeMailto ? { unsubscribeMailto: act.unsubscribeMailto } : {}),
         },
       });
-    } else if (act.type === 'gmail_scope_upgrade') {
+    } else if (
+      act.type === 'gmail_scope_upgrade' ||
+      act.type === 'workspace_scope_upgrade' ||
+      (act as { type: string }).type === 'calendar_scope_upgrade' ||
+      (act as { type: string }).type === 'tasks_scope_upgrade'
+    ) {
+      const upgradeType =
+        act.type === 'gmail_scope_upgrade' ? 'gmail_scope_upgrade' : 'workspace_scope_upgrade';
+      const svc =
+        (act as { service?: 'gmail' | 'calendar' | 'tasks' }).service ||
+        ((act as { type: string }).type === 'calendar_scope_upgrade'
+          ? 'calendar'
+          : (act as { type: string }).type === 'tasks_scope_upgrade'
+            ? 'tasks'
+            : 'gmail');
       mapped.push({
         id: actionId,
         status: 'pending',
         payload: {
           actionId,
-          type: 'gmail_scope_upgrade',
-          service: 'gmail',
-          requiredScope: act.requiredScope,
-          message: act.message,
-        },
-      });
-    } else if (act.type === 'workspace_scope_upgrade') {
-      mapped.push({
-        id: actionId,
-        status: 'pending',
-        payload: {
-          actionId,
-          type: 'workspace_scope_upgrade',
-          service: act.service,
-          requiredScope: act.requiredScope,
-          message: act.message,
+          type: upgradeType,
+          service: svc,
+          requiredScope: (act as { requiredScope?: string }).requiredScope || '',
+          message:
+            (act as { message?: string; reason?: string }).message ||
+            (act as { reason?: string }).reason,
+          needsReconnect: Boolean((act as { needsReconnect?: boolean }).needsReconnect),
         },
       });
     } else if (act.type === 'calendar_events_card') {
@@ -1504,11 +1509,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
-  const handleSend = async () => {
+  const handleSend = async (overrideText?: string) => {
     // Pause any playing voice note when user sends a new message
     voiceNoteAudio.stop();
 
-    const text = draft.trim();
+    const text = (overrideText !== undefined ? overrideText : draft).trim();
     if (!target || (!text && !pendingImageUrl)) return;
     const currentTargetKey =
       target.type === 'soul' ? `soul:${target.soulId}` : `group:${target.groupId}`;
@@ -1523,7 +1528,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         isOOC: true,
       };
       onAppendMessage(target, oocMsg);
-      setDraft('');
+      if (overrideText === undefined) setDraft('');
       setOocMode(false);
       if (isProcessingRef.current) {
         pendingTurnQueueRef.current.push({
@@ -1549,7 +1554,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     };
 
     const replyToSnapshot = replyTo;
-    setDraft('');
+    if (overrideText === undefined) setDraft('');
     setPendingImageUrl(null);
     setReplyTo(null);
     onAppendMessage(target, userMsg);
@@ -3140,6 +3145,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           onRsvpEvent={(ev, status) =>
                             handleRsvpEvent(msg.id, prop.id, ev, status)
                           }
+                          onRetryWorkspaceAction={(promptText) => void handleSend(promptText)}
                         />
                       ))}
                     </div>

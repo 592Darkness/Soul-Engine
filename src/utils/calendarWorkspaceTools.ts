@@ -111,6 +111,7 @@ export interface CalendarScopeUpgradeAction {
   service: 'calendar';
   requiredScope: string;
   message: string;
+  needsReconnect?: boolean;
 }
 
 export type CalendarUiAction =
