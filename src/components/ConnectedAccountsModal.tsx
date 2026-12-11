@@ -859,11 +859,6 @@ export const ConnectedAccountsModal: React.FC<ConnectedAccountsModalProps> = ({
                           >
                             {isConnecting ? (
                               <RefreshCw className="w-3 h-3 animate-spin" />
-                            ) : st.status === 'partial' && service.id === 'gmail' ? (
-                              <>
-                                <Zap className="w-3 h-3 text-[#D94A56]" />
-                                <span>Upgrade</span>
-                              </>
                             ) : isConnectedOrPartial ? (
                               <>
                                 <RefreshCw className="w-3 h-3 text-[#5F677A] dark:text-[#9898A6]" />

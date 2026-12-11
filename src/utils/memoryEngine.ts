@@ -42,11 +42,6 @@ import {
   stripChatPhotoTags,
 } from './chatPhotoSynthesis.ts';
 import { isVisualAnchorComplete } from './visualAnchor.ts';
-import {
-  describeRRuleHuman,
-  formatTime12Hour,
-  parseTaskNotesMetadata,
-} from './tasksWorkspaceTools.ts';
 
 export {
   LOREBOOK_STOPWORDS,
@@ -472,17 +467,10 @@ export function buildTimeAwarenessContext(params: {
   const rawOpenTasksText = openTasks.length
     ? openTasks
         .map((t) => {
-          const parsedMeta = parseTaskNotesMetadata(t.notes);
           const dueLabel = t.due
-            ? ` (due ${formatScheduleDateTime(t.due, nowParts.dateKey, tomorrowParts.dateKey, timeZone)}${parsedMeta.dueTime ? ` at ${formatTime12Hour(parsedMeta.dueTime)}` : ''})`
-            : parsedMeta.dueTime
-              ? ` (at ${formatTime12Hour(parsedMeta.dueTime)})`
-              : '';
-          const repeatLabel = parsedMeta.recurrenceRule
-            ? ` [Repeats: ${describeRRuleHuman(parsedMeta.recurrenceRule) || parsedMeta.recurrenceRule}]`
+            ? ` (due ${formatScheduleDateTime(t.due, nowParts.dateKey, tomorrowParts.dateKey, timeZone)})`
             : '';
-          const cleanNoteSnippet = parsedMeta.cleanNotes ? ` — ${parsedMeta.cleanNotes.slice(0, 80)}` : '';
-          return `- ${t.title}${dueLabel}${repeatLabel}${cleanNoteSnippet}`;
+          return `- ${t.title}${dueLabel}${t.notes ? ` — ${t.notes.slice(0, 80)}` : ''}`;
         })
         .join('\n')
     : '';
@@ -499,7 +487,7 @@ export function buildTimeAwarenessContext(params: {
 
   const liveLines = [
     '[LIVE TEMPORAL CONTEXT]',
-    `Current Local Date: ${nowParts.weekday}, ${nowParts.fullDate} (${nowParts.dateKey})`,
+    `Current Local Date: ${nowParts.weekday}, ${nowParts.fullDate}`,
     `Current Local Time: ${nowParts.time12h} (${nowParts.time24h}) · Timezone: ${timeZone}`,
     `Time-of-Day Phase: ${phase}${
       isSleepingWindow
@@ -1031,47 +1019,6 @@ export function buildSoulSystemInstruction(params: {
 
   if (liveContextBlock?.trim()) {
     lines.push(`\n${liveContextBlock.trim()}`);
-  }
-
-  if (permissions.gmail !== 'off') {
-    const canPropose = permissions.gmail === 'propose_actions';
-    lines.push(
-      `\n[GMAIL WORKSPACE RULES]\n- Full Body Hydration: ALWAYS fetch full thread/message bodies via gmail_get_thread or gmail_batch_get_messages (and decode text attachments like .txt, .csv, .json, .md, .html, .ics via gmail_read_attachment when relevant) BEFORE quoting prices, dates, order numbers, verification codes, or policy details. NEVER guess or quote financial/policy details from snippets alone.\n- Concise Inbox Summaries: Summarize inbox findings cleanly with **sender**, **subject**, **date**, and **action needed**.\n- Clean Plain Text Outbound: Keep outbound email bodies clean, well-structured plain text unless the user explicitly asks for rich HTML.\n- Confirmation Before Sending or Destructive Actions: ${
-        canPropose
-          ? 'Use gmail_compose_email, gmail_reply_email, or gmail_forward_email to render an editable card in chat; NEVER claim an email was sent, deleted, trashed, marked spam, or unsubscribed until the user clicks Confirm/Send on the card. Non-destructive organization (labels, archiving, read/unread, starring, snoozing via Snoozed label + removing INBOX) executes directly.'
-          : 'You currently have Read-Only Gmail access. You can search threads, read full messages/attachments, list drafts/labels/subscriptions, and summarize findings—if the user asks to send, draft, organize, or delete emails, politely explain that Gmail permission needs to be set to "Read & Propose" in Soul Permissions.'
-      }\n[/GMAIL WORKSPACE RULES]`
-    );
-  }
-
-  if (permissions.calendar !== 'off' || permissions.tasks !== 'off') {
-    const calEnabled = permissions.calendar !== 'off';
-    const tasksEnabled = permissions.tasks !== 'off';
-    const calCanWrite = permissions.calendar === 'propose_actions';
-    const tasksCanWrite = permissions.tasks === 'propose_actions';
-    const localNowParts = getLocalClockParts(params.now || new Date(), timeInfo.timeZone);
-    const calTasksRules: string[] = [
-      '\n[CALENDAR & TASKS WORKSPACE RULES]',
-      `- Relative Date & Timezone Precision: Resolve relative phrases ("today", "tomorrow", "this Friday", "next Monday", "later today") directly from [LIVE TEMPORAL CONTEXT] (${localNowParts.weekday}, ${localNowParts.fullDate} / ${localNowParts.dateKey}, timezone ${timeInfo.timeZone}) WITHOUT asking the user what day or timezone it is. Single-day event queries must cover local 00:00:00 through 23:59:59.`,
-      '- Events vs. Tasks Distinction: Treat Google Calendar as time-blocked meetings, appointments, and scheduled intervals, and Google Tasks as actionable to-dos, reminders, and deadlines. When the user asks "what do I have going on today?", "what\'s on my plate?", or asks for a schedule overview, inspect BOTH permitted sources (Calendar events AND open Tasks) before answering.',
-      '- Clean User-Facing Output: Refer to events and tasks by title, formatted local date/time, location/Meet link, or due date—NEVER output raw internal calendar IDs, event IDs, task IDs, or tasklist IDs.',
-    ];
-    if (calEnabled) {
-      calTasksRules.push(
-        calCanWrite
-          ? '- Google Calendar Actions: Use calendar_list_events / calendar_find_free_slots to verify conflicts before proposing times. Confirm via confirmation cards before sending external guest invites or deleting/canceling events; never claim an invite or deletion succeeded before user confirmation.'
-          : '- Google Calendar (Read-Only): You can list calendars, fetch chronological events, read event details, and find free slots—if asked to create, reschedule, RSVP, or delete events, politely explain Google Calendar permission needs to be set to "Read & Propose" in Soul Permissions.'
-      );
-    }
-    if (tasksEnabled) {
-      calTasksRules.push(
-        tasksCanWrite
-          ? '- Google Tasks Actions: Use tasks_create_task, tasks_update_task, tasks_complete_task, and tasks_delete_task. Deleting a task requires clicking Confirm on the confirmation card; completing or updating executes directly (completing a repeating RRULE task schedules the next occurrence automatically).'
-          : '- Google Tasks (Read-Only): You can list task lists and inspect open/recurring tasks—if asked to add, edit, complete, or delete tasks, politely explain Google Tasks permission needs to be set to "Read & Propose" in Soul Permissions.'
-      );
-    }
-    calTasksRules.push('[/CALENDAR & TASKS WORKSPACE RULES]');
-    lines.push(calTasksRules.join('\n'));
   }
 
   if (soul.responseDirective.trim()) {

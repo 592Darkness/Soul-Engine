@@ -99,13 +99,12 @@ function setupMockSupabaseSession(userId: string, jwt: string, hasStoredRow = tr
 test('Google Workspace service scopes match exact requirements', () => {
   assert.ok(GOOGLE_WORKSPACE_SERVICES.gmail.scopes.includes('https://www.googleapis.com/auth/gmail.readonly'));
   assert.ok(GOOGLE_WORKSPACE_SERVICES.gmail.scopes.includes('https://www.googleapis.com/auth/gmail.compose'));
-  assert.ok(GOOGLE_WORKSPACE_SERVICES.gmail.scopes.includes('https://www.googleapis.com/auth/gmail.modify'));
   assert.ok(GOOGLE_WORKSPACE_SERVICES.calendar.scopes.includes('https://www.googleapis.com/auth/calendar.readonly'));
   assert.ok(GOOGLE_WORKSPACE_SERVICES.calendar.scopes.includes('https://www.googleapis.com/auth/calendar.events'));
   assert.ok(GOOGLE_WORKSPACE_SERVICES.tasks.scopes.includes('https://www.googleapis.com/auth/tasks'));
   assert.ok(GOOGLE_WORKSPACE_SERVICES.drive.scopes.includes('https://www.googleapis.com/auth/drive.readonly'));
   assert.ok(GOOGLE_WORKSPACE_SERVICES.contacts.scopes.includes('https://www.googleapis.com/auth/contacts.readonly'));
-  assert.equal(ALL_GOOGLE_WORKSPACE_SCOPES.length, 8);
+  assert.equal(ALL_GOOGLE_WORKSPACE_SCOPES.length, 7);
 });
 
 test('checkHasGrantedScopes verifies all required scopes accurately', () => {

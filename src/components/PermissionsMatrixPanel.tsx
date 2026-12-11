@@ -10,7 +10,6 @@ interface PermissionsMatrixPanelProps {
   soulName: string;
   permissions: SoulServicePermissions;
   onChange: (key: ContextSourceKey, level: ServicePermissionLevel) => void;
-  onBatchChange?: (updates: Partial<Record<ContextSourceKey, ServicePermissionLevel>>) => void;
   onInspectRawContext?: () => void;
   compact?: boolean;
 }
@@ -23,47 +22,18 @@ const LEVELS: Array<{
 }> = [
   { value: 'off', label: 'Off', shortLabel: 'Off', Icon: ShieldOff },
   { value: 'read', label: 'Read Context', shortLabel: 'Read', Icon: Eye },
-  { value: 'propose_actions', label: 'Full Workspace', shortLabel: 'Full Workspace', Icon: ShieldCheck },
+  { value: 'propose_actions', label: 'Read & Propose', shortLabel: 'Propose', Icon: ShieldCheck },
 ];
 
 export const PermissionsMatrixPanel: React.FC<PermissionsMatrixPanelProps> = ({
   soulName,
   permissions,
   onChange,
-  onBatchChange,
   onInspectRawContext,
   compact = false,
 }) => {
   const googleSources = CONTEXT_SOURCE_META.filter((m) => m.group === 'google');
   const personalSources = CONTEXT_SOURCE_META.filter((m) => m.group === 'personal');
-
-  const isAllFull =
-    permissions.gmail === 'propose_actions' &&
-    permissions.calendar === 'propose_actions' &&
-    permissions.tasks === 'propose_actions';
-  const isAllRead =
-    permissions.gmail === 'read' &&
-    permissions.calendar === 'read' &&
-    permissions.tasks === 'read';
-  const isAllOff =
-    (permissions.gmail || 'off') === 'off' &&
-    (permissions.calendar || 'off') === 'off' &&
-    (permissions.tasks || 'off') === 'off';
-
-  const applyWorkspacePreset = (level: ServicePermissionLevel) => {
-    const updates: Partial<Record<ContextSourceKey, ServicePermissionLevel>> = {
-      gmail: level,
-      calendar: level,
-      tasks: level,
-    };
-    if (onBatchChange) {
-      onBatchChange(updates);
-    } else {
-      onChange('gmail', level);
-      onChange('calendar', level);
-      onChange('tasks', level);
-    }
-  };
 
   const renderRow = (meta: (typeof CONTEXT_SOURCE_META)[number]) => {
     const rawLevel = permissions[meta.key] || 'off';
@@ -151,45 +121,8 @@ export const PermissionsMatrixPanel: React.FC<PermissionsMatrixPanelProps> = ({
       </div>
 
       <div className="space-y-1.5">
-        <div className="flex flex-wrap items-center justify-between gap-2 pb-0.5">
-          <div className="text-[10px] font-semibold uppercase tracking-wider text-[#5F677A] dark:text-[#71717A]">
-            Google Workspace Connectors
-          </div>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              onClick={() => applyWorkspacePreset('propose_actions')}
-              className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
-                isAllFull
-                  ? 'bg-[#D94A56] text-white'
-                  : 'border border-[#E1E6F0] bg-white text-[#5F677A] hover:text-[#111318] dark:border-[#272730] dark:bg-[#18181B] dark:text-[#A1A1AA] dark:hover:text-[#F2F2F5]'
-              }`}
-            >
-              ⚡ Full Assistant
-            </button>
-            <button
-              type="button"
-              onClick={() => applyWorkspacePreset('read')}
-              className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
-                isAllRead
-                  ? 'bg-sky-500/20 text-sky-700 dark:text-sky-300 border border-sky-500/30'
-                  : 'border border-[#E1E6F0] bg-white text-[#5F677A] hover:text-[#111318] dark:border-[#272730] dark:bg-[#18181B] dark:text-[#A1A1AA] dark:hover:text-[#F2F2F5]'
-              }`}
-            >
-              📖 Read-Only
-            </button>
-            <button
-              type="button"
-              onClick={() => applyWorkspacePreset('off')}
-              className={`px-2 py-0.5 rounded text-[10px] font-medium transition-colors ${
-                isAllOff
-                  ? 'bg-[#111318] text-white dark:bg-[#272730] dark:text-[#F2F2F5]'
-                  : 'border border-[#E1E6F0] bg-white text-[#5F677A] hover:text-[#111318] dark:border-[#272730] dark:bg-[#18181B] dark:text-[#A1A1AA] dark:hover:text-[#F2F2F5]'
-              }`}
-            >
-              🎭 Fiction Only
-            </button>
-          </div>
+        <div className="text-[10px] font-semibold uppercase tracking-wider text-[#5F677A] dark:text-[#71717A]">
+          Google Workspace Connectors
         </div>
         {googleSources.map(renderRow)}
       </div>

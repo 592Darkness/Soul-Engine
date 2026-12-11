@@ -1,18 +1,13 @@
 import type {
   AnchorAngle,
   AvatarConfig,
-  CalendarCardEventMeta,
   ExpressionState,
   GeminiModelId,
-  GmailActionAttachmentMeta,
-  GmailConfirmItemMeta,
   MemoryCategory,
   MemoryTier,
   MindMapState,
-  ServicePermissionLevel,
   Soul,
   SoulVisualAnchors,
-  TasksCardItemMeta,
   ThinkingMode,
   VoiceName,
   VoiceNoteAttachment,
@@ -52,230 +47,6 @@ export interface RetryStatusInfo {
   attempt: number;
   delayMs: number;
   reason: string;
-}
-
-export type GmailUiActionPayload =
-  | {
-      type: 'gmail_compose_card';
-      mode: 'compose' | 'reply' | 'forward';
-      to: string;
-      cc: string;
-      bcc: string;
-      subject: string;
-      body: string;
-      threadId?: string;
-      replyToMessageId?: string;
-      sourceMessageId?: string;
-      inReplyTo?: string;
-      references?: string;
-      replyAll?: boolean;
-      draftId?: string;
-      originalSender?: string;
-      originalDate?: string;
-      attachments?: GmailActionAttachmentMeta[];
-    }
-  | {
-      type: 'gmail_confirm_action';
-      action: 'delete_draft' | 'trash_threads' | 'mark_spam' | 'unsubscribe';
-      title: string;
-      summary: string;
-      draftId?: string;
-      threadIds?: string[];
-      items?: GmailConfirmItemMeta[];
-      senderEmail?: string;
-      senderName?: string;
-      latestSubject?: string;
-      supportsOneClickPost?: boolean;
-      unsubscribeUrl?: string;
-      unsubscribeMailto?: string;
-    }
-  | {
-      type: 'gmail_scope_upgrade';
-      requiredScope: string;
-      message: string;
-      needsReconnect?: boolean;
-    }
-  | {
-      type: 'calendar_events_card';
-      mode: 'list' | 'created' | 'updated' | 'rsvp' | 'detail' | 'deleted';
-      title: string;
-      timeZone: string;
-      rangeLabel?: string;
-      events: CalendarCardEventMeta[];
-    }
-  | {
-      type: 'calendar_confirm_action';
-      action: 'delete_event' | 'create_event';
-      title: string;
-      summary: string;
-      calendarId: string;
-      eventId?: string;
-      eventPreview?: CalendarCardEventMeta;
-      createPayload?: Record<string, unknown>;
-    }
-  | {
-      type: 'tasks_checklist_card';
-      mode: 'list' | 'created' | 'updated';
-      title: string;
-      tasklistId: string;
-      tasks: TasksCardItemMeta[];
-    }
-  | {
-      type: 'tasks_confirm_action';
-      action: 'delete_task';
-      title: string;
-      summary: string;
-      tasklistId: string;
-      taskId: string;
-      taskPreview?: TasksCardItemMeta;
-    }
-  | {
-      type: 'workspace_scope_upgrade';
-      service: 'gmail' | 'calendar' | 'tasks';
-      requiredScope: string;
-      message: string;
-      needsReconnect?: boolean;
-    };
-
-export type WorkspaceUiActionPayload = GmailUiActionPayload;
-
-export class GmailScopeUpgradeNeededError extends Error {
-  readonly code = 'insufficient_gmail_scope';
-  readonly requiredScope: string;
-  readonly service?: 'gmail' | 'calendar' | 'tasks';
-
-  constructor(message: string, requiredScope: string, service?: 'gmail' | 'calendar' | 'tasks') {
-    super(message);
-    this.name = 'GmailScopeUpgradeNeededError';
-    this.requiredScope = requiredScope;
-    this.service = service;
-  }
-}
-
-export async function executeConfirmedGmailActionClient(
-  payload: Record<string, unknown>
-): Promise<{ ok: boolean; message: string; data?: Record<string, unknown> }> {
-  const token = await getSupabaseAccessToken();
-  if (!token) {
-    throw new FatalApiError('Please sign in to your Soul Engine account first.', 401);
-  }
-  const resp = await fetch('/api/google/workspace/gmail/action', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(payload),
-  });
-  const data = (await resp.json().catch(() => ({}))) as {
-    ok?: boolean;
-    message?: string;
-    data?: Record<string, unknown>;
-    code?: string;
-    needsScopeUpgrade?: boolean;
-    requiredScope?: string;
-    error?: string;
-  };
-  if (resp.status === 403 && (data.code === 'insufficient_gmail_scope' || data.needsScopeUpgrade)) {
-    throw new GmailScopeUpgradeNeededError(
-      data.error || 'Additional Gmail permission (gmail.modify) is required.',
-      data.requiredScope || 'https://www.googleapis.com/auth/gmail.modify',
-      'gmail'
-    );
-  }
-  if (!resp.ok) {
-    throw new Error(data.error || `Gmail action failed (${resp.status}).`);
-  }
-  return {
-    ok: data.ok !== false,
-    message: data.message || 'Gmail action completed.',
-    ...(data.data ? { data: data.data } : {}),
-  };
-}
-
-export async function executeConfirmedCalendarActionClient(
-  payload: Record<string, unknown>
-): Promise<{ ok: boolean; message: string; data?: Record<string, unknown> }> {
-  const token = await getSupabaseAccessToken();
-  if (!token) {
-    throw new FatalApiError('Please sign in to your Soul Engine account first.', 401);
-  }
-  const resp = await fetch('/api/google/workspace/calendar/action', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(payload),
-  });
-  const data = (await resp.json().catch(() => ({}))) as {
-    ok?: boolean;
-    message?: string;
-    data?: Record<string, unknown>;
-    code?: string;
-    needsScopeUpgrade?: boolean;
-    requiredScope?: string;
-    error?: string;
-  };
-  if (
-    resp.status === 403 &&
-    (data.code === 'insufficient_calendar_scope' || data.needsScopeUpgrade)
-  ) {
-    throw new GmailScopeUpgradeNeededError(
-      data.error || 'Additional Google Calendar permission is required.',
-      data.requiredScope || 'https://www.googleapis.com/auth/calendar.events',
-      'calendar'
-    );
-  }
-  if (!resp.ok) {
-    throw new Error(data.error || `Google Calendar action failed (${resp.status}).`);
-  }
-  return {
-    ok: data.ok !== false,
-    message: data.message || 'Google Calendar updated.',
-    ...(data.data ? { data: data.data } : {}),
-  };
-}
-
-export async function executeConfirmedTasksActionClient(
-  payload: Record<string, unknown>
-): Promise<{ ok: boolean; message: string; data?: Record<string, unknown> }> {
-  const token = await getSupabaseAccessToken();
-  if (!token) {
-    throw new FatalApiError('Please sign in to your Soul Engine account first.', 401);
-  }
-  const resp = await fetch('/api/google/workspace/tasks/action', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${token}`,
-    },
-    body: JSON.stringify(payload),
-  });
-  const data = (await resp.json().catch(() => ({}))) as {
-    ok?: boolean;
-    message?: string;
-    data?: Record<string, unknown>;
-    code?: string;
-    needsScopeUpgrade?: boolean;
-    requiredScope?: string;
-    error?: string;
-  };
-  if (resp.status === 403 && (data.code === 'insufficient_tasks_scope' || data.needsScopeUpgrade)) {
-    throw new GmailScopeUpgradeNeededError(
-      data.error || 'Google Tasks permission is required.',
-      data.requiredScope || 'https://www.googleapis.com/auth/tasks',
-      'tasks'
-    );
-  }
-  if (!resp.ok) {
-    throw new Error(data.error || `Google Tasks action failed (${resp.status}).`);
-  }
-  return {
-    ok: data.ok !== false,
-    message: data.message || 'Google Tasks updated.',
-    ...(data.data ? { data: data.data } : {}),
-  };
 }
 
 async function getSupabaseAccessToken(): Promise<string | null> {
@@ -536,18 +307,13 @@ export async function streamSoulReply(params: {
   voiceNoteFrequency?: string;
   isOoc?: boolean;
   skipVoiceNote?: boolean;
-  gmailPermission?: ServicePermissionLevel;
-  calendarPermission?: ServicePermissionLevel;
-  tasksPermission?: ServicePermissionLevel;
   signal?: AbortSignal;
   onChunk: (chunk: string) => void;
   onSources?: (sources: GroundingSource[]) => void;
   onRetryStatus?: (status: RetryStatusInfo | null) => void;
-  onToolStatus?: (status: string | null) => void;
 }): Promise<{
   text: string;
   sources: GroundingSource[];
-  uiActions?: GmailUiActionPayload[];
   voiceNote?: VoiceNoteAttachment;
   audioUrl?: string;
   audioDuration?: number;
@@ -603,9 +369,6 @@ export async function streamSoulReply(params: {
           ...(params.voiceNoteFrequency ? { voiceNoteFrequency: params.voiceNoteFrequency } : {}),
           ...(params.isOoc ? { isOoc: true } : {}),
           ...(params.skipVoiceNote ? { skipVoiceNote: true } : {}),
-          ...(params.gmailPermission ? { gmailPermission: params.gmailPermission } : {}),
-          ...(params.calendarPermission ? { calendarPermission: params.calendarPermission } : {}),
-          ...(params.tasksPermission ? { tasksPermission: params.tasksPermission } : {}),
         }),
       });
 
@@ -625,7 +388,6 @@ export async function streamSoulReply(params: {
       let buffer = '';
       let fullText = '';
       let sources: GroundingSource[] = [];
-      let uiActions: GmailUiActionPayload[] = [];
       let serverVoiceNote: VoiceNoteAttachment | undefined;
       let serverAudioUrl: string | undefined;
       let serverAudioDuration: number | undefined;
@@ -640,8 +402,6 @@ export async function streamSoulReply(params: {
           chunk?: string;
           replaceText?: string;
           text?: string;
-          toolStatus?: string | null;
-          uiActions?: GmailUiActionPayload[];
           sources?: GroundingSource[];
           voiceNote?: VoiceNoteAttachment;
           audioUrl?: string;
@@ -664,7 +424,6 @@ export async function streamSoulReply(params: {
         }
 
         if (payload.error) {
-          params.onToolStatus?.(null);
           const cleanError = unwrapApiErrorMessage(payload.error) || payload.error;
           const classified = classifyGeminiError(new Error(cleanError));
           if (!receivedAnyText && classified.retryable) {
@@ -673,19 +432,10 @@ export async function streamSoulReply(params: {
           throw new FatalApiError(cleanError, classified.statusCode);
         }
 
-        if (typeof payload.toolStatus === 'string') {
-          params.onToolStatus?.(payload.toolStatus);
-        }
-
-        if (Array.isArray(payload.uiActions) && payload.uiActions.length > 0) {
-          uiActions = payload.uiActions;
-        }
-
         if (typeof payload.replaceText === 'string') {
           if (!receivedAnyText && payload.replaceText.length > 0) {
             receivedAnyText = true;
             params.onRetryStatus?.(null);
-            params.onToolStatus?.(null);
           }
           fullText = payload.replaceText;
           params.onChunk(fullText);
@@ -693,7 +443,6 @@ export async function streamSoulReply(params: {
           if (!receivedAnyText) {
             receivedAnyText = true;
             params.onRetryStatus?.(null);
-            params.onToolStatus?.(null);
           }
           fullText += payload.chunk;
           params.onChunk(fullText);
@@ -703,10 +452,6 @@ export async function streamSoulReply(params: {
           params.onSources?.(sources);
         }
         if (payload.done) {
-          params.onToolStatus?.(null);
-          if (Array.isArray(payload.uiActions) && payload.uiActions.length > 0) {
-            uiActions = payload.uiActions;
-          }
           if (typeof payload.text === 'string' && payload.text.trim()) {
             fullText = stripVoiceNoteTags(payload.text).replace(
               /\[?\[SEND_PHOTO(?:\s*:[^\]]*)?\]?\]/gi,
@@ -748,16 +493,14 @@ export async function streamSoulReply(params: {
       }
 
       const finalCleanText = stripVoiceNoteTags(fullText);
-      if (!finalCleanText && uiActions.length === 0) {
+      if (!finalCleanText) {
         throw new RetryableError('Upstream stream ended before generating text.');
       }
 
       params.onRetryStatus?.(null);
-      params.onToolStatus?.(null);
       return {
         text: finalCleanText,
         sources,
-        ...(uiActions.length > 0 ? { uiActions } : {}),
         ...(serverVoiceNote ? { voiceNote: serverVoiceNote } : {}),
         ...(serverAudioUrl ? { audioUrl: serverAudioUrl } : {}),
         ...(serverAudioDuration !== undefined ? { audioDuration: serverAudioDuration } : {}),

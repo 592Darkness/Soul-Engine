@@ -43,7 +43,6 @@ import {
 } from '../utils/voiceNoteTriggers';
 import type {
   AppSettings,
-  CalendarCardEventMeta,
   CalendarEvent,
   ChatBranch,
   ChatMessage,
@@ -55,9 +54,7 @@ import type {
   MemoryItem,
   PersonalContextHubState,
   ProposedActionPayload,
-  ProposedActionState,
   Soul,
-  TasksCardItemMeta,
   UserPersona,
 } from '../types/soul';
 import { tryUploadSoulAsset } from '../services/supabaseStorageService';
@@ -102,9 +99,6 @@ import {
 } from '../utils/groupOrchestrator';
 import {
   embedTexts,
-  executeConfirmedCalendarActionClient,
-  executeConfirmedGmailActionClient,
-  executeConfirmedTasksActionClient,
   extractPostTurnTracking,
   fetchProactiveThoughtOrOutreach,
   fetchSoulReaction,
@@ -114,14 +108,9 @@ import {
   streamSoulReply,
   synthesizeVoiceNote,
   transcribeVoiceNote,
-  type GmailUiActionPayload,
   type PostTurnExtractionResult,
   type RetryStatusInfo,
 } from '../services/geminiClient';
-import {
-  grantAdditionalGmailScopes,
-  grantAdditionalWorkspaceScopes,
-} from '../utils/googleOAuthManager';
 import { uid } from '../hooks/useSoulEngineStore';
 import { resolveSoulPortraitStage } from '../data/starterPortraits';
 import {
@@ -138,7 +127,7 @@ import {
   stripStreamingChatPhotoMarker,
 } from '../utils/chatPhotoSynthesis';
 import { isVisualAnchorComplete } from '../utils/visualAnchor';
-import { ActionProposalCard, type ActionApprovalIntent } from './ActionProposalCard';
+import { ActionProposalCard } from './ActionProposalCard';
 import { ConfirmModal } from './ConfirmModal';
 import { HelpTip } from './HelpTip';
 import { LivingPortraitStage } from './LivingPortraitStage';
@@ -197,163 +186,6 @@ interface ChatViewProps {
 
 const REACTION_CHOICES = ['❤️', '😂', '😮', '🔥', '👍', '🥺'];
 
-function hasValidEmailRecipientList(raw?: string): boolean {
-  const cleaned = sanitizeEmailRecipient(raw);
-  if (!cleaned) return false;
-  const parts = cleaned
-    .split(',')
-    .map((p) => p.trim())
-    .filter(Boolean);
-  return parts.length > 0 && parts.every((p) => isValidEmailAddress(p));
-}
-
-function mapGmailUiActionsToProposals(uiActions?: GmailUiActionPayload[]): ProposedActionState[] {
-  if (!Array.isArray(uiActions) || uiActions.length === 0) return [];
-  const mapped: ProposedActionState[] = [];
-  for (const act of uiActions) {
-    const actionId = uid('act');
-    if (act.type === 'gmail_compose_card') {
-      mapped.push({
-        id: actionId,
-        status: 'pending',
-        payload: {
-          actionId,
-          type: 'gmail_compose_card',
-          mode: act.mode,
-          to: act.to || '',
-          cc: act.cc || '',
-          bcc: act.bcc || '',
-          subject: act.subject || '',
-          body: act.body || '',
-          ...(act.threadId ? { threadId: act.threadId } : {}),
-          ...(act.replyToMessageId ? { replyToMessageId: act.replyToMessageId } : {}),
-          ...(act.sourceMessageId ? { sourceMessageId: act.sourceMessageId } : {}),
-          ...(act.inReplyTo ? { inReplyTo: act.inReplyTo } : {}),
-          ...(act.references ? { references: act.references } : {}),
-          ...(typeof act.replyAll === 'boolean' ? { replyAll: act.replyAll } : {}),
-          ...(act.draftId ? { draftId: act.draftId } : {}),
-          ...(act.originalSender ? { originalSender: act.originalSender } : {}),
-          ...(act.originalDate ? { originalDate: act.originalDate } : {}),
-          ...(Array.isArray(act.attachments) && act.attachments.length > 0
-            ? { attachments: act.attachments }
-            : {}),
-        },
-      });
-    } else if (act.type === 'gmail_confirm_action') {
-      mapped.push({
-        id: actionId,
-        status: 'pending',
-        payload: {
-          actionId,
-          type: 'gmail_confirm_action',
-          gmailAction: act.action,
-          title: act.title,
-          summary: act.summary,
-          ...(act.draftId ? { draftId: act.draftId } : {}),
-          ...(act.threadIds ? { threadIds: act.threadIds } : {}),
-          ...(act.items ? { items: act.items } : {}),
-          ...(act.senderEmail ? { senderEmail: act.senderEmail } : {}),
-          ...(act.senderName ? { senderName: act.senderName } : {}),
-          ...(act.latestSubject ? { latestSubject: act.latestSubject } : {}),
-          ...(typeof act.supportsOneClickPost === 'boolean'
-            ? { supportsOneClickPost: act.supportsOneClickPost }
-            : {}),
-          ...(act.unsubscribeUrl ? { unsubscribeUrl: act.unsubscribeUrl } : {}),
-          ...(act.unsubscribeMailto ? { unsubscribeMailto: act.unsubscribeMailto } : {}),
-        },
-      });
-    } else if (
-      act.type === 'gmail_scope_upgrade' ||
-      act.type === 'workspace_scope_upgrade' ||
-      (act as { type: string }).type === 'calendar_scope_upgrade' ||
-      (act as { type: string }).type === 'tasks_scope_upgrade'
-    ) {
-      const upgradeType =
-        act.type === 'gmail_scope_upgrade' ? 'gmail_scope_upgrade' : 'workspace_scope_upgrade';
-      const svc =
-        (act as { service?: 'gmail' | 'calendar' | 'tasks' }).service ||
-        ((act as { type: string }).type === 'calendar_scope_upgrade'
-          ? 'calendar'
-          : (act as { type: string }).type === 'tasks_scope_upgrade'
-            ? 'tasks'
-            : 'gmail');
-      mapped.push({
-        id: actionId,
-        status: 'pending',
-        payload: {
-          actionId,
-          type: upgradeType,
-          service: svc,
-          requiredScope: (act as { requiredScope?: string }).requiredScope || '',
-          message:
-            (act as { message?: string; reason?: string }).message ||
-            (act as { reason?: string }).reason,
-          needsReconnect: Boolean((act as { needsReconnect?: boolean }).needsReconnect),
-        },
-      });
-    } else if (act.type === 'calendar_events_card') {
-      mapped.push({
-        id: actionId,
-        status: 'executed',
-        payload: {
-          actionId,
-          type: 'calendar_events_card',
-          calendarMode: act.mode,
-          title: act.title,
-          timeZone: act.timeZone,
-          ...(act.rangeLabel ? { rangeLabel: act.rangeLabel } : {}),
-          events: act.events,
-        },
-      });
-    } else if (act.type === 'calendar_confirm_action') {
-      mapped.push({
-        id: actionId,
-        status: 'pending',
-        payload: {
-          actionId,
-          type: 'calendar_confirm_action',
-          calendarAction: act.action,
-          title: act.title,
-          summary: act.summary,
-          calendarId: act.calendarId,
-          ...(act.eventId ? { eventId: act.eventId } : {}),
-          ...(act.eventPreview ? { eventPreview: act.eventPreview } : {}),
-          ...(act.createPayload ? { createPayload: act.createPayload } : {}),
-        },
-      });
-    } else if (act.type === 'tasks_checklist_card') {
-      mapped.push({
-        id: actionId,
-        status: 'executed',
-        payload: {
-          actionId,
-          type: 'tasks_checklist_card',
-          tasksMode: act.mode,
-          title: act.title,
-          tasklistId: act.tasklistId,
-          tasks: act.tasks,
-        },
-      });
-    } else if (act.type === 'tasks_confirm_action') {
-      mapped.push({
-        id: actionId,
-        status: 'pending',
-        payload: {
-          actionId,
-          type: 'tasks_confirm_action',
-          tasksAction: act.action,
-          title: act.title,
-          summary: act.summary,
-          tasklistId: act.tasklistId,
-          taskId: act.taskId,
-          ...(act.taskPreview ? { taskPreview: act.taskPreview } : {}),
-        },
-      });
-    }
-  }
-  return mapped;
-}
-
 export const ChatView: React.FC<ChatViewProps> = ({
   activeSoul,
   activeGroup,
@@ -402,7 +234,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [streamingText, setStreamingText] = useState('');
   const [streamingSpeaker, setStreamingSpeaker] = useState<Soul | null>(null);
   const [retryStatus, setRetryStatus] = useState<RetryStatusInfo | null>(null);
-  const [toolStatus, setToolStatus] = useState<string | null>(null);
   const [queuedCount, setQueuedCount] = useState(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -866,7 +697,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
     pendingTurnQueueRef.current = [];
     setQueuedCount(0);
     setRetryStatus(null);
-    setToolStatus(null);
     setStreamingText('');
     setIsGeneratingVoiceNote(false);
     setIsGeneratingChatPhoto(false);
@@ -895,7 +725,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
     setIsStreaming(true);
     setStreamingText('');
     setRetryStatus(null);
-    setToolStatus(null);
     setStreamingSpeaker(speaker);
 
     const localController = options?.signal ? null : new AbortController();
@@ -1006,11 +835,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
       const replyMsgId = options?.regenerateMessageId || uid('msg');
 
-      const resolvedPermissions = resolveSoulPermissions(speaker);
       const {
         text: finalReply,
         sources,
-        uiActions: serverUiActions,
         voiceNote: serverVoiceNote,
       } = await streamSoulReply({
         model: settings.model,
@@ -1041,13 +868,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
         voiceNoteFrequency: speaker.proactive.voiceNoteFrequency,
         isOoc: Boolean(options?.oocDirective),
         skipVoiceNote: Boolean(activeGroup || options?.oocDirective),
-        gmailPermission: activeGroup ? 'off' : resolvedPermissions.gmail,
-        calendarPermission: activeGroup ? 'off' : resolvedPermissions.calendar,
-        tasksPermission: activeGroup ? 'off' : resolvedPermissions.tasks,
         signal,
         onChunk: (partial) => {
           setRetryStatus(null);
-          setToolStatus(null);
           const idx = partial.indexOf('[[PROPOSED_ACTION');
           const visible = idx >= 0 ? partial.slice(0, idx).trimEnd() : partial;
           setStreamingText(
@@ -1057,48 +880,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
           );
         },
         onRetryStatus: (st) => setRetryStatus(st),
-        onToolStatus: (st) => {
-          if (pipelineRunIdRef.current === activeRunId) {
-            setToolStatus(st);
-          }
-        },
       });
 
-      const { cleanText, proposals: legacyProposals } = parseActionProposalsFromReply(
+      const { cleanText, proposals } = parseActionProposalsFromReply(
         finalReply,
-        resolvedPermissions
+        resolveSoulPermissions(speaker)
       );
-      const serverProposals = mapGmailUiActionsToProposals(serverUiActions);
-      const hasComposeUiCard = serverProposals.some(
-        (p) => p.payload.type === 'gmail_compose_card'
-      );
-      const hasCalendarUiCard = serverProposals.some(
-        (p) =>
-          p.payload.type === 'calendar_events_card' || p.payload.type === 'calendar_confirm_action'
-      );
-      const hasTasksUiCard = serverProposals.some(
-        (p) => p.payload.type === 'tasks_checklist_card' || p.payload.type === 'tasks_confirm_action'
-      );
-      const filteredLegacyProposals = legacyProposals.filter((p) => {
-        if (
-          hasComposeUiCard &&
-          (p.payload.type === 'create_email_draft' || p.payload.type === 'send_email')
-        ) {
-          return false;
-        }
-        if (hasCalendarUiCard && p.payload.type === 'create_calendar_event') {
-          return false;
-        }
-        if (
-          hasTasksUiCard &&
-          (p.payload.type === 'create_task' || p.payload.type === 'complete_task')
-        ) {
-          return false;
-        }
-        return true;
-      });
-      const combinedProposals = [...serverProposals, ...filteredLegacyProposals];
-
       const { isVoiceNote: modelRequestedVoiceNote, cleanText: strippedVoiceText } =
         extractVoiceNoteDirective(stripLeadingTimestampBracket(cleanText));
       const {
@@ -1106,14 +893,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
         sceneHint,
         cleanText: strippedPhotoText,
       } = extractChatPhotoDirective(strippedVoiceText);
-      const hasPendingProposal = combinedProposals.some((p) => p.status === 'pending');
       let finalCleanReply =
         stripLeadingTimestampBracket(strippedPhotoText).trim() ||
-        (combinedProposals.length > 0
-          ? hasPendingProposal
-            ? 'Proposed a Workspace action below for your approval.'
-            : 'Pulled up the Workspace details below.'
-          : '');
+        (proposals.length > 0 ? 'Proposed a Workspace action below for your approval.' : '');
 
       const shouldSendChatPhoto =
         !activeGroup && !options?.oocDirective && (hasPhotoDirective || userAskedForPhoto);
@@ -1263,7 +1045,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           sources: sources.length > 0 ? sources : msg.sources,
           ...(generatedChatImageUrl ? { imageUrl: generatedChatImageUrl } : {}),
           ...(voiceNoteAttachment ? { voiceNote: voiceNoteAttachment } : {}),
-          ...(combinedProposals.length > 0 ? { actionProposals: combinedProposals } : {}),
+          ...(proposals.length > 0 ? { actionProposals: proposals } : {}),
         }));
         return null;
       }
@@ -1278,7 +1060,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         ...(generatedChatImageUrl ? { imageUrl: generatedChatImageUrl } : {}),
         ...(voiceNoteAttachment ? { voiceNote: voiceNoteAttachment } : {}),
         ...(sources.length > 0 ? { sources } : {}),
-        ...(combinedProposals.length > 0 ? { actionProposals: combinedProposals } : {}),
+        ...(proposals.length > 0 ? { actionProposals: proposals } : {}),
       };
       onAppendMessage(target, replyMsg);
 
@@ -1345,7 +1127,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
     } finally {
       if (pipelineRunIdRef.current === activeRunId) {
         setRetryStatus(null);
-        setToolStatus(null);
         setStreamingText('');
         if (!options?.keepBusy) {
           isProcessingRef.current = false;
@@ -1509,11 +1290,11 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
-  const handleSend = async (overrideText?: string) => {
+  const handleSend = async () => {
     // Pause any playing voice note when user sends a new message
     voiceNoteAudio.stop();
 
-    const text = (overrideText !== undefined ? overrideText : draft).trim();
+    const text = draft.trim();
     if (!target || (!text && !pendingImageUrl)) return;
     const currentTargetKey =
       target.type === 'soul' ? `soul:${target.soulId}` : `group:${target.groupId}`;
@@ -1528,7 +1309,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         isOOC: true,
       };
       onAppendMessage(target, oocMsg);
-      if (overrideText === undefined) setDraft('');
+      setDraft('');
       setOocMode(false);
       if (isProcessingRef.current) {
         pendingTurnQueueRef.current.push({
@@ -1554,7 +1335,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
     };
 
     const replyToSnapshot = replyTo;
-    if (overrideText === undefined) setDraft('');
+    setDraft('');
     setPendingImageUrl(null);
     setReplyTo(null);
     onAppendMessage(target, userMsg);
@@ -1936,24 +1717,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const handleApproveActionProposal = async (
     messageId: string,
     actionId: string,
-    editedPayload: ProposedActionPayload,
-    intent: ActionApprovalIntent = 'default'
+    editedPayload: ProposedActionPayload
   ) => {
     if (!target) return;
     const normalizedPayload: ProposedActionPayload =
-      editedPayload.type === 'create_email_draft' ||
-      editedPayload.type === 'send_email' ||
-      editedPayload.type === 'gmail_compose_card'
-        ? {
-            ...editedPayload,
-            to: sanitizeEmailRecipient(editedPayload.to),
-            ...(editedPayload.cc !== undefined
-              ? { cc: sanitizeEmailRecipient(editedPayload.cc) }
-              : {}),
-            ...(editedPayload.bcc !== undefined
-              ? { bcc: sanitizeEmailRecipient(editedPayload.bcc) }
-              : {}),
-          }
+      editedPayload.type === 'create_email_draft' || editedPayload.type === 'send_email'
+        ? { ...editedPayload, to: sanitizeEmailRecipient(editedPayload.to) }
         : editedPayload;
 
     onUpdateMessage(target, messageId, (m) => ({
@@ -1965,72 +1734,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
       ),
     }));
 
-    if (
-      intent === 'grant_scope' ||
-      normalizedPayload.type === 'gmail_scope_upgrade' ||
-      normalizedPayload.type === 'workspace_scope_upgrade'
-    ) {
-      try {
-        const targetService =
-          normalizedPayload.service ||
-          (/calendar/i.test(normalizedPayload.requiredScope || '')
-            ? 'calendar'
-            : /tasks/i.test(normalizedPayload.requiredScope || '')
-              ? 'tasks'
-              : 'gmail');
-        if (targetService === 'gmail') {
-          await grantAdditionalGmailScopes(
-            normalizedPayload.requiredScope ? [normalizedPayload.requiredScope] : undefined
-          );
-        } else {
-          await grantAdditionalWorkspaceScopes(
-            targetService,
-            normalizedPayload.requiredScope ? [normalizedPayload.requiredScope] : []
-          );
-        }
-        if (
-          normalizedPayload.type === 'gmail_scope_upgrade' ||
-          normalizedPayload.type === 'workspace_scope_upgrade'
-        ) {
-          onUpdateMessage(target, messageId, (m) => ({
-            ...m,
-            actionProposals: (m.actionProposals || []).map((p) =>
-              p.id === actionId
-                ? {
-                    ...p,
-                    payload: normalizedPayload,
-                    status: 'executed',
-                    resultMessage:
-                      'Google Workspace permission granted. Ask your Soul to retry the action.',
-                    executedAt: Date.now(),
-                  }
-                : p
-            ),
-          }));
-        } else {
-          onUpdateMessage(target, messageId, (m) => ({
-            ...m,
-            actionProposals: (m.actionProposals || []).map((p) =>
-              p.id === actionId
-                ? { ...p, payload: normalizedPayload, status: 'pending', error: undefined }
-                : p
-            ),
-          }));
-        }
-      } catch (err) {
-        const errMsg = (err as Error).message || 'Could not grant additional Google permission.';
-        onUpdateMessage(target, messageId, (m) => ({
-          ...m,
-          actionProposals: (m.actionProposals || []).map((p) =>
-            p.id === actionId
-              ? { ...p, payload: normalizedPayload, status: 'failed', error: errMsg }
-              : p
-          ),
-        }));
-      }
-      return;
-    }
-
     try {
       let resultMessage = '';
       switch (normalizedPayload.type) {
@@ -2040,12 +1743,12 @@ export const ChatView: React.FC<ChatViewProps> = ({
             notes: normalizedPayload.notes,
             due: normalizedPayload.due,
           });
-          resultMessage = `Created Google Task "${task.title}"`;
+          resultMessage = `Created Google Task "${task.title}" (ID: ${task.id})`;
           break;
         }
         case 'complete_task': {
           const updated = await completeGoogleTask(normalizedPayload.taskId || '');
-          resultMessage = `Completed task "${updated.title || normalizedPayload.title || 'Task'}"`;
+          resultMessage = `Completed task "${updated.title || normalizedPayload.title || updated.id}"`;
           break;
         }
         case 'create_calendar_event': {
@@ -2056,7 +1759,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             location: normalizedPayload.location,
             description: normalizedPayload.description,
           });
-          resultMessage = `Scheduled event${created.htmlLink ? ` ${created.htmlLink}` : ''}`;
+          resultMessage = `Scheduled event (ID: ${created.id})${created.htmlLink ? ` ${created.htmlLink}` : ''}`;
           break;
         }
         case 'create_email_draft': {
@@ -2079,97 +1782,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
             body: normalizedPayload.body || '',
           });
           resultMessage = `Sent Gmail message (ID: ${sendRes.messageId})`;
-          break;
-        }
-        case 'gmail_compose_card': {
-          if (intent === 'save_draft') {
-            const draftRes = await executeConfirmedGmailActionClient({
-              action: 'save_draft',
-              to: normalizedPayload.to || '',
-              cc: normalizedPayload.cc || '',
-              bcc: normalizedPayload.bcc || '',
-              subject: normalizedPayload.subject || '',
-              body: normalizedPayload.body || '',
-              threadId: normalizedPayload.threadId,
-              inReplyTo: normalizedPayload.inReplyTo,
-              references: normalizedPayload.references,
-              draftId: normalizedPayload.draftId,
-              isHtml: normalizedPayload.isHtml,
-              attachments: normalizedPayload.attachments,
-            });
-            if (draftRes.data && typeof draftRes.data.draftId === 'string') {
-              normalizedPayload.draftId = draftRes.data.draftId;
-            }
-            resultMessage = draftRes.message;
-            break;
-          }
-          const recipient = normalizedPayload.to || '';
-          if (!recipient || !hasValidEmailRecipientList(recipient)) {
-            throw new Error('A valid recipient email address is required before sending an email.');
-          }
-          if (normalizedPayload.cc && !hasValidEmailRecipientList(normalizedPayload.cc)) {
-            throw new Error('One or more Cc email addresses are invalid.');
-          }
-          if (normalizedPayload.bcc && !hasValidEmailRecipientList(normalizedPayload.bcc)) {
-            throw new Error('One or more Bcc email addresses are invalid.');
-          }
-          const sendRes = await executeConfirmedGmailActionClient({
-            action: 'send_email',
-            to: recipient,
-            cc: normalizedPayload.cc || '',
-            bcc: normalizedPayload.bcc || '',
-            subject: normalizedPayload.subject || '',
-            body: normalizedPayload.body || '',
-            threadId: normalizedPayload.threadId,
-            inReplyTo: normalizedPayload.inReplyTo,
-            references: normalizedPayload.references,
-            isHtml: normalizedPayload.isHtml,
-            attachments: normalizedPayload.attachments,
-          });
-          resultMessage = sendRes.message;
-          break;
-        }
-        case 'gmail_confirm_action': {
-          const confirmRes = await executeConfirmedGmailActionClient({
-            action: normalizedPayload.gmailAction || '',
-            draftId: normalizedPayload.draftId,
-            threadIds: normalizedPayload.threadIds,
-            senderEmail: normalizedPayload.senderEmail,
-            supportsOneClickPost: normalizedPayload.supportsOneClickPost,
-            unsubscribeUrl: normalizedPayload.unsubscribeUrl,
-          });
-          if (!confirmRes.ok) {
-            throw new Error(confirmRes.message || 'Gmail action could not be completed.');
-          }
-          resultMessage = confirmRes.message;
-          break;
-        }
-        case 'calendar_confirm_action': {
-          const calRes = await executeConfirmedCalendarActionClient({
-            action: normalizedPayload.calendarAction || '',
-            calendarId: normalizedPayload.calendarId || 'primary',
-            eventId: normalizedPayload.eventId,
-            createPayload: normalizedPayload.createPayload,
-          });
-          if (!calRes.ok) {
-            throw new Error(calRes.message || 'Google Calendar action could not be completed.');
-          }
-          if (calRes.data && calRes.data.event && typeof calRes.data.event === 'object') {
-            normalizedPayload.eventPreview = calRes.data.event as CalendarCardEventMeta;
-          }
-          resultMessage = calRes.message;
-          break;
-        }
-        case 'tasks_confirm_action': {
-          const taskRes = await executeConfirmedTasksActionClient({
-            action: normalizedPayload.tasksAction || 'delete_task',
-            tasklistId: normalizedPayload.tasklistId || '@default',
-            taskId: normalizedPayload.taskId,
-          });
-          if (!taskRes.ok) {
-            throw new Error(taskRes.message || 'Google Tasks action could not be completed.');
-          }
-          resultMessage = taskRes.message;
           break;
         }
       }
@@ -2197,89 +1809,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
         ),
       }));
     }
-  };
-
-  const handleToggleTaskItem = async (
-    messageId: string,
-    actionId: string,
-    task: TasksCardItemMeta,
-    nextCompleted: boolean
-  ) => {
-    if (!target) return;
-    const res = await executeConfirmedTasksActionClient({
-      action: 'toggle_task',
-      taskId: task.id,
-      tasklistId: task.tasklistId || '@default',
-      completed: nextCompleted,
-    });
-    const updatedTask =
-      (res.data?.task as TasksCardItemMeta | undefined) || {
-        ...task,
-        status: nextCompleted ? 'completed' : 'needsAction',
-      };
-    const nextOccurrence = res.data?.nextOccurrenceTask as TasksCardItemMeta | undefined;
-
-    onUpdateMessage(target, messageId, (m) => ({
-      ...m,
-      actionProposals: (m.actionProposals || []).map((p) => {
-        if (p.id !== actionId) return p;
-        const currentList = p.payload.tasks || [];
-        const updatedList = currentList.map((item) =>
-          item.id === task.id ? { ...item, ...updatedTask } : item
-        );
-        if (
-          nextOccurrence &&
-          !updatedList.some((existing) => existing.id === nextOccurrence.id)
-        ) {
-          updatedList.push(nextOccurrence);
-        }
-        return {
-          ...p,
-          resultMessage: res.message,
-          payload: {
-            ...p.payload,
-            tasks: updatedList,
-          },
-        };
-      }),
-    }));
-  };
-
-  const handleRsvpEvent = async (
-    messageId: string,
-    actionId: string,
-    event: CalendarCardEventMeta,
-    responseStatus: 'accepted' | 'tentative' | 'declined'
-  ) => {
-    if (!target) return;
-    const res = await executeConfirmedCalendarActionClient({
-      action: 'rsvp_event',
-      calendarId: event.calendarId || 'primary',
-      eventId: event.id,
-      responseStatus,
-    });
-    const updatedEvent =
-      (res.data?.event as CalendarCardEventMeta | undefined) || {
-        ...event,
-        selfResponseStatus: responseStatus,
-      };
-
-    onUpdateMessage(target, messageId, (m) => ({
-      ...m,
-      actionProposals: (m.actionProposals || []).map((p) => {
-        if (p.id !== actionId) return p;
-        return {
-          ...p,
-          resultMessage: res.message,
-          payload: {
-            ...p.payload,
-            events: (p.payload.events || []).map((ev) =>
-              ev.id === event.id ? { ...ev, ...updatedEvent } : ev
-            ),
-          },
-        };
-      }),
-    }));
   };
 
   const handleDismissActionProposal = (messageId: string, actionId: string) => {
@@ -3135,17 +2664,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           key={prop.id}
                           proposal={prop}
                           soulName={speaker?.name || 'Soul'}
-                          onApprove={(edited, intent) =>
-                            handleApproveActionProposal(msg.id, prop.id, edited, intent)
+                          onApprove={(edited) =>
+                            handleApproveActionProposal(msg.id, prop.id, edited)
                           }
                           onDismiss={() => handleDismissActionProposal(msg.id, prop.id)}
-                          onToggleTaskItem={(task, nextCompleted) =>
-                            handleToggleTaskItem(msg.id, prop.id, task, nextCompleted)
-                          }
-                          onRsvpEvent={(ev, status) =>
-                            handleRsvpEvent(msg.id, prop.id, ev, status)
-                          }
-                          onRetryWorkspaceAction={(promptText) => void handleSend(promptText)}
                         />
                       ))}
                     </div>
@@ -3311,11 +2833,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
                   >
                     Cancel
                   </button>
-                </div>
-              ) : toolStatus ? (
-                <div className="flex items-center gap-2 text-xs text-[#5F677A] dark:text-[#9898A6]">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D94A56] shrink-0" />
-                  <span>{toolStatus}</span>
                 </div>
               ) : (
                 <span className="text-xs text-[#5F677A] dark:text-[#9898A6]">

@@ -267,81 +267,7 @@ export type ProposedActionType =
   | 'complete_task'
   | 'create_calendar_event'
   | 'create_email_draft'
-  | 'send_email'
-  | 'gmail_compose_card'
-  | 'gmail_confirm_action'
-  | 'gmail_scope_upgrade'
-  | 'calendar_events_card'
-  | 'calendar_confirm_action'
-  | 'tasks_checklist_card'
-  | 'tasks_confirm_action'
-  | 'workspace_scope_upgrade';
-
-export interface GmailActionAttachmentMeta {
-  filename: string;
-  mimeType?: string;
-  contentText?: string;
-  contentBase64?: string;
-  attachmentId?: string;
-  sourceMessageId?: string;
-  size?: number;
-}
-
-export interface GmailConfirmItemMeta {
-  id: string;
-  subject?: string;
-  sender?: string;
-  to?: string;
-  date?: string;
-  snippet?: string;
-}
-
-export interface CalendarCardAttendeeMeta {
-  email: string;
-  displayName?: string;
-  responseStatus: string;
-  self?: boolean;
-  organizer?: boolean;
-  optional?: boolean;
-  comment?: string;
-}
-
-export interface CalendarCardEventMeta {
-  id: string;
-  calendarId: string;
-  calendarSummary?: string;
-  title: string;
-  description?: string;
-  location?: string;
-  start: string;
-  end: string;
-  isAllDay: boolean;
-  timeZone: string;
-  formattedDate: string;
-  formattedTimeRange: string;
-  hangoutLink?: string;
-  htmlLink?: string;
-  status: string;
-  recurrence?: string[];
-  colorId?: string;
-  attendees: CalendarCardAttendeeMeta[];
-  selfResponseStatus?: string;
-}
-
-export interface TasksCardItemMeta {
-  id: string;
-  tasklistId: string;
-  title: string;
-  notes?: string;
-  status: 'needsAction' | 'completed';
-  dueDate?: string;
-  dueTime?: string;
-  due?: string;
-  completed?: string;
-  recurrenceRule?: string;
-  recurrenceSummary?: string;
-  matchedOccurrenceDate?: string;
-}
+  | 'send_email';
 
 export interface ProposedActionPayload {
   actionId: string;
@@ -355,55 +281,8 @@ export interface ProposedActionPayload {
   description?: string;
   location?: string;
   to?: string;
-  cc?: string;
-  bcc?: string;
   subject?: string;
   body?: string;
-  // Gmail compose/reply/forward card fields
-  mode?: 'compose' | 'reply' | 'forward';
-  threadId?: string;
-  replyToMessageId?: string;
-  sourceMessageId?: string;
-  inReplyTo?: string;
-  references?: string;
-  replyAll?: boolean;
-  draftId?: string;
-  originalSender?: string;
-  originalDate?: string;
-  isHtml?: boolean;
-  attachments?: GmailActionAttachmentMeta[];
-  // Gmail destructive confirmation card fields
-  gmailAction?: 'delete_draft' | 'trash_threads' | 'mark_spam' | 'unsubscribe';
-  summary?: string;
-  threadIds?: string[];
-  items?: GmailConfirmItemMeta[];
-  senderEmail?: string;
-  senderName?: string;
-  latestSubject?: string;
-  supportsOneClickPost?: boolean;
-  unsubscribeUrl?: string;
-  unsubscribeMailto?: string;
-  // Gmail / Workspace scope upgrade card fields
-  service?: 'gmail' | 'calendar' | 'tasks';
-  requiredScope?: string;
-  needsReconnect?: boolean;
-  message?: string;
-  // Calendar card & confirm action fields
-  calendarMode?: 'list' | 'created' | 'updated' | 'rsvp' | 'detail' | 'deleted';
-  calendarAction?: 'delete_event' | 'create_event';
-  calendarId?: string;
-  eventId?: string;
-  timeZone?: string;
-  rangeLabel?: string;
-  events?: CalendarCardEventMeta[];
-  eventPreview?: CalendarCardEventMeta;
-  createPayload?: Record<string, unknown>;
-  // Tasks checklist & confirm action fields
-  tasksMode?: 'list' | 'created' | 'updated';
-  tasksAction?: 'delete_task';
-  tasklistId?: string;
-  tasks?: TasksCardItemMeta[];
-  taskPreview?: TasksCardItemMeta;
 }
 
 export type ActionStatus = 'pending' | 'executing' | 'executed' | 'failed' | 'dismissed';
