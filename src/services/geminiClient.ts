@@ -310,7 +310,16 @@ export async function streamSoulReply(params: {
   signal?: AbortSignal;
   onChunk: (chunk: string) => void;
   onSources?: (sources: GroundingSource[]) => void;
+  onGmailComposeCard?: (card: Record<string, unknown>) => void;
+  onCalendarEventCards?: (cards: Array<Record<string, unknown>>) => void;
+  onTaskCards?: (cards: Array<Record<string, unknown>>) => void;
+  onWorkspaceReconnectCard?: (card: Record<string, unknown>) => void;
   onRetryStatus?: (status: RetryStatusInfo | null) => void;
+  workspaceTools?: {
+    gmail?: boolean;
+    calendar?: boolean;
+    tasks?: boolean;
+  };
 }): Promise<{
   text: string;
   sources: GroundingSource[];
@@ -360,6 +369,24 @@ export async function streamSoulReply(params: {
           ...(params.userMessage ? { userMessage: params.userMessage } : {}),
           ...(params.replyMessageId ? { replyMessageId: params.replyMessageId } : {}),
           ...(params.timeZone ? { timeZone: params.timeZone } : {}),
+          ...(params.workspaceTools ? { workspaceTools: params.workspaceTools } : {}),
+          clientTimeContext: (() => {
+            const now = new Date();
+            const tz =
+              params.timeZone ||
+              Intl.DateTimeFormat().resolvedOptions().timeZone ||
+              'UTC';
+            return {
+              localDate: now.toLocaleDateString('en-CA', { timeZone: tz }),
+              dayOfWeek: now.toLocaleDateString('en-US', { weekday: 'long', timeZone: tz }),
+              localTime: now.toLocaleTimeString('en-US', {
+                hour: '2-digit',
+                minute: '2-digit',
+                timeZone: tz,
+              }),
+              timeZone: tz,
+            };
+          })(),
           ...(params.skipExtraction ? { skipExtraction: true } : {}),
           ...(params.voiceName ? { voiceName: params.voiceName } : {}),
           ...(params.ttsModel ? { ttsModel: normalizeTtsModel(params.ttsModel) } : {}),
@@ -437,15 +464,27 @@ export async function streamSoulReply(params: {
             receivedAnyText = true;
             params.onRetryStatus?.(null);
           }
-          fullText = payload.replaceText;
+          fullText = payload.replaceText.replace(/<\/?untrusted_external_data>/gi, '');
           params.onChunk(fullText);
         } else if (payload.chunk) {
           if (!receivedAnyText) {
             receivedAnyText = true;
             params.onRetryStatus?.(null);
           }
-          fullText += payload.chunk;
+          fullText += payload.chunk.replace(/<\/?untrusted_external_data>/gi, '');
           params.onChunk(fullText);
+        }
+        if (payload.gmailComposeCard && typeof payload.gmailComposeCard === 'object') {
+          params.onGmailComposeCard?.(payload.gmailComposeCard as Record<string, unknown>);
+        }
+        if (Array.isArray(payload.calendarEventCards) && payload.calendarEventCards.length > 0) {
+          params.onCalendarEventCards?.(payload.calendarEventCards as Array<Record<string, unknown>>);
+        }
+        if (Array.isArray(payload.taskCards) && payload.taskCards.length > 0) {
+          params.onTaskCards?.(payload.taskCards as Array<Record<string, unknown>>);
+        }
+        if (payload.workspaceReconnectCard && typeof payload.workspaceReconnectCard === 'object') {
+          params.onWorkspaceReconnectCard?.(payload.workspaceReconnectCard as Record<string, unknown>);
         }
         if (payload.sources && payload.sources.length > 0) {
           sources = payload.sources;

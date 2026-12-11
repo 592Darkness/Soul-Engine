@@ -128,6 +128,10 @@ import {
 } from '../utils/chatPhotoSynthesis';
 import { isVisualAnchorComplete } from '../utils/visualAnchor';
 import { ActionProposalCard } from './ActionProposalCard';
+import { GmailComposeCard } from './GmailComposeCard';
+import { CalendarEventCard } from './CalendarEventCard';
+import { TaskChecklistCard } from './TaskChecklistCard';
+import { WorkspaceReconnectCard } from './WorkspaceReconnectCard';
 import { ConfirmModal } from './ConfirmModal';
 import { HelpTip } from './HelpTip';
 import { LivingPortraitStage } from './LivingPortraitStage';
@@ -2668,6 +2672,173 @@ export const ChatView: React.FC<ChatViewProps> = ({
                             handleApproveActionProposal(msg.id, prop.id, edited)
                           }
                           onDismiss={() => handleDismissActionProposal(msg.id, prop.id)}
+                        />
+                      ))}
+                    </div>
+                  )}
+
+                  {!isUser && msg.workspaceReconnectCards && msg.workspaceReconnectCards.length > 0 && (
+                    <div className="w-full space-y-2 mt-1">
+                      {msg.workspaceReconnectCards.map((card, wIdx) => (
+                        <WorkspaceReconnectCard
+                          key={wIdx}
+                          card={card}
+                          onReconnect={() => {
+                            window.dispatchEvent(new CustomEvent('soul:open-connected-accounts'));
+                          }}
+                        />
+                      ))}
+                    </div>
+                  )}
+
+                  {!isUser && msg.taskCards && msg.taskCards.length > 0 && (
+                    <div className="w-full space-y-2 mt-1">
+                      {msg.taskCards.map((card, tIdx) => (
+                        <TaskChecklistCard
+                          key={tIdx}
+                          card={card}
+                          onToggleTask={async (task, nextCompleted) => {
+                            if (!target) return;
+                            const resp = await fetch('/api/workspace/tasks/toggle', {
+                              method: 'POST',
+                              headers: { 'Content-Type': 'application/json' },
+                              credentials: 'include',
+                              body: JSON.stringify({
+                                taskId: task.id,
+                                tasklistId: task.tasklistId,
+                                completed: nextCompleted,
+                              }),
+                            });
+                            if (!resp.ok) return;
+                            onUpdateMessage(target, msg.id, (m) => ({
+                              ...m,
+                              taskCards: (m.taskCards || []).map((c, idx) =>
+                                idx === tIdx
+                                  ? {
+                                      ...c,
+                                      tasks: c.tasks.map((item) =>
+                                        item.id === task.id
+                                          ? {
+                                              ...item,
+                                              status: nextCompleted ? 'completed' : 'needsAction',
+                                            }
+                                          : item
+                                      ),
+                                    }
+                                  : c
+                              ),
+                            }));
+                          }}
+                        />
+                      ))}
+                    </div>
+                  )}
+
+                  {!isUser && msg.calendarEventCards && msg.calendarEventCards.length > 0 && (
+                    <div className="w-full space-y-2 mt-1">
+                      {msg.calendarEventCards.map((ev, evIdx) => (
+                        <CalendarEventCard key={evIdx} event={ev} />
+                      ))}
+                    </div>
+                  )}
+
+                  {!isUser && msg.gmailComposeCards && msg.gmailComposeCards.length > 0 && (
+                    <div className="w-full space-y-2 mt-1">
+                      {msg.gmailComposeCards.map((card) => (
+                        <GmailComposeCard
+                          key={card.id}
+                          card={card}
+                          onSend={async (cardId, payload) => {
+                            if (!target) return;
+                            onUpdateMessage(target, msg.id, (m) => ({
+                              ...m,
+                              gmailComposeCards: (m.gmailComposeCards || []).map((c) =>
+                                c.id === cardId ? { ...c, status: 'sending', error: undefined } : c
+                              ),
+                            }));
+                            try {
+                              const resp = await fetch('/api/workspace/gmail/send', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                credentials: 'include',
+                                body: JSON.stringify(payload),
+                              });
+                              const data = (await resp.json().catch(() => ({}))) as {
+                                error?: string;
+                              };
+                              if (!resp.ok) {
+                                throw new Error(data.error || `Send failed (${resp.status})`);
+                              }
+                              onUpdateMessage(target, msg.id, (m) => ({
+                                ...m,
+                                gmailComposeCards: (m.gmailComposeCards || []).map((c) =>
+                                  c.id === cardId
+                                    ? { ...c, ...payload, status: 'sent', error: undefined }
+                                    : c
+                                ),
+                              }));
+                            } catch (err) {
+                              onUpdateMessage(target, msg.id, (m) => ({
+                                ...m,
+                                gmailComposeCards: (m.gmailComposeCards || []).map((c) =>
+                                  c.id === cardId
+                                    ? {
+                                        ...c,
+                                        status: 'failed',
+                                        error: err instanceof Error ? err.message : String(err),
+                                      }
+                                    : c
+                                ),
+                              }));
+                            }
+                          }}
+                          onSaveDraft={async (cardId, payload) => {
+                            if (!target) return;
+                            try {
+                              const resp = await fetch('/api/workspace/gmail/draft', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                credentials: 'include',
+                                body: JSON.stringify(payload),
+                              });
+                              const data = (await resp.json().catch(() => ({}))) as {
+                                error?: string;
+                              };
+                              if (!resp.ok) {
+                                throw new Error(data.error || `Save draft failed (${resp.status})`);
+                              }
+                              onUpdateMessage(target, msg.id, (m) => ({
+                                ...m,
+                                gmailComposeCards: (m.gmailComposeCards || []).map((c) =>
+                                  c.id === cardId
+                                    ? { ...c, ...payload, status: 'saved_draft', error: undefined }
+                                    : c
+                                ),
+                              }));
+                            } catch (err) {
+                              onUpdateMessage(target, msg.id, (m) => ({
+                                ...m,
+                                gmailComposeCards: (m.gmailComposeCards || []).map((c) =>
+                                  c.id === cardId
+                                    ? {
+                                        ...c,
+                                        status: 'failed',
+                                        error: err instanceof Error ? err.message : String(err),
+                                      }
+                                    : c
+                                ),
+                              }));
+                            }
+                          }}
+                          onDiscard={(cardId) => {
+                            if (!target) return;
+                            onUpdateMessage(target, msg.id, (m) => ({
+                              ...m,
+                              gmailComposeCards: (m.gmailComposeCards || []).map((c) =>
+                                c.id === cardId ? { ...c, status: 'discarded' } : c
+                              ),
+                            }));
+                          }}
                         />
                       ))}
                     </div>

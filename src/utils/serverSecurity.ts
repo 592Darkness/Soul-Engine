@@ -1364,3 +1364,64 @@ export function validateGoogleWorkspaceProxyUrl(
 
   return { valid: true, url: parsed };
 }
+
+const FORBIDDEN_GEMINI_SCHEMA_KEYS = new Set([
+  'default',
+  'additionalProperties',
+  '$schema',
+]);
+
+/**
+ * Recursively strips forbidden JSON-Schema keys (`default`, `additionalProperties`, `$schema`)
+ * from Gemini function declaration parameter schemas so the Gemini REST API never rejects them
+ * with 400 INVALID_ARGUMENT.
+ */
+export function sanitizeGeminiSchema<T>(node: T): T {
+  if (Array.isArray(node)) {
+    return node.map((item) => sanitizeGeminiSchema(item)) as unknown as T;
+  }
+  if (node && typeof node === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(node as Record<string, unknown>)) {
+      if (FORBIDDEN_GEMINI_SCHEMA_KEYS.has(key)) continue;
+      out[key] = sanitizeGeminiSchema(val);
+    }
+    return out as T;
+  }
+  return node;
+}
+
+export function sanitizeFunctionDeclarations<T extends readonly Record<string, unknown>[]>(
+  declarations: T
+): T {
+  return declarations.map((decl) => sanitizeGeminiSchema(decl)) as unknown as T;
+}
+
+/**
+ * Wraps any tool return value into a plain non-null JSON object for `functionResponse.response`.
+ */
+export function wrapFunctionResponsePayload(out: unknown): Record<string, unknown> {
+  if (typeof out === 'object' && out !== null && !Array.isArray(out)) {
+    return out as Record<string, unknown>;
+  }
+  return { result: out };
+}
+
+/**
+ * Appends the exact raw `candidate.content` object (preserving `role`, `thought`,
+ * `thoughtSignature` / `thought_signature`, and `functionCall` parts verbatim) followed by
+ * a single `user` turn containing all parallel `functionResponse` parts.
+ */
+export function appendModelCandidateAndToolResponses(
+  conversationContents: unknown[],
+  rawModelContent: unknown,
+  responseParts: Array<{
+    functionResponse: { name: string; response: Record<string, unknown> };
+  }>
+): unknown[] {
+  return [
+    ...conversationContents,
+    rawModelContent,
+    { role: 'user', parts: responseParts },
+  ];
+}

@@ -62,6 +62,100 @@ import {
   stripWorkspaceSecretsFromClientResponse,
   verifySupabaseUserJwt,
 } from './src/utils/googleWorkspaceServer.ts';
+import {
+  GMAIL_FUNCTION_DECLARATIONS,
+  gmailCreateDraft,
+  handleGmailToolCall,
+  sendGmailMessage,
+} from './server/workspace/gmail.ts';
+import {
+  CALENDAR_FUNCTION_DECLARATIONS,
+  handleCalendarToolCall,
+} from './server/workspace/calendar.ts';
+import {
+  TASKS_FUNCTION_DECLARATIONS,
+  handleTasksToolCall,
+  tasksCompleteTask,
+} from './server/workspace/tasks.ts';
+import {
+  appendModelCandidateAndToolResponses,
+  sanitizeFunctionDeclarations,
+  wrapFunctionResponsePayload,
+} from './src/utils/serverSecurity.ts';
+
+const SANITIZED_GMAIL_DECLARATIONS = sanitizeFunctionDeclarations(GMAIL_FUNCTION_DECLARATIONS);
+const SANITIZED_CALENDAR_DECLARATIONS = sanitizeFunctionDeclarations(CALENDAR_FUNCTION_DECLARATIONS);
+const SANITIZED_TASKS_DECLARATIONS = sanitizeFunctionDeclarations(TASKS_FUNCTION_DECLARATIONS);
+
+async function checkWorkspaceScopesForTool(
+  userId: string,
+  toolName: string
+): Promise<{
+  ok: true;
+} | {
+  ok: false;
+  card: {
+    actionType: 'workspace_reconnect_card';
+    missingScopes: string[];
+    serviceLabel: string;
+  };
+}> {
+  const { deps } = createWorkspaceServerDeps();
+  if (!deps) return { ok: true };
+  const tokenRes = await getOrRefreshWorkspaceTokenForUser(deps, { userId });
+  const grantedScopes: string[] = Array.isArray(tokenRes.body?.scopes)
+    ? (tokenRes.body.scopes as string[])
+    : [];
+
+  const isGmail = toolName.startsWith('gmail_');
+  const isCalendar = toolName.startsWith('calendar_');
+  const isTasks = toolName.startsWith('tasks_');
+
+  const requiredScopes = isGmail
+    ? [
+        'https://www.googleapis.com/auth/gmail.modify',
+        'https://www.googleapis.com/auth/gmail.compose',
+        'https://www.googleapis.com/auth/gmail.settings.basic',
+      ]
+    : isCalendar
+      ? ['https://www.googleapis.com/auth/calendar']
+      : isTasks
+        ? ['https://www.googleapis.com/auth/tasks']
+        : [];
+
+  const serviceLabel = isGmail
+    ? 'Gmail'
+    : isCalendar
+      ? 'Google Calendar'
+      : isTasks
+        ? 'Google Tasks'
+        : 'Google Workspace';
+
+  if (!tokenRes.ok || !tokenRes.body?.accessToken) {
+    return {
+      ok: false,
+      card: {
+        actionType: 'workspace_reconnect_card',
+        missingScopes: requiredScopes,
+        serviceLabel,
+      },
+    };
+  }
+
+  const missingScopes = requiredScopes.filter((s) => !grantedScopes.includes(s));
+  if (missingScopes.length > 0) {
+    return {
+      ok: false,
+      card: {
+        actionType: 'workspace_reconnect_card',
+        missingScopes,
+        serviceLabel,
+      },
+    };
+  }
+
+  return { ok: true };
+}
 import { startAutonomousHeartbeatLoop } from './src/utils/autonomousHeartbeat.ts';
 import {
   PROACTIVE_PUSH_INTERVAL_MS,
@@ -959,13 +1053,24 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
     return;
   }
 
-  const { model: reqModel, thinkingMode, systemInstruction, webSearchEnabled, hasUrls } =
+  const { model: reqModel, thinkingMode, systemInstruction, webSearchEnabled, hasUrls, clientTimeContext, workspaceTools } =
     req.body as {
       model?: string;
       thinkingMode?: string;
       systemInstruction?: string;
       webSearchEnabled?: boolean;
       hasUrls?: boolean;
+      clientTimeContext?: {
+        localDate?: string;
+        dayOfWeek?: string;
+        localTime?: string;
+        timeZone?: string;
+      };
+      workspaceTools?: {
+        gmail?: boolean;
+        calendar?: boolean;
+        tasks?: boolean;
+      };
     };
 
   const normalizedContents = payloadCheck.normalizedContents;
@@ -1008,11 +1113,32 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
         /^[a-z0-9][a-z0-9._-]{2,64}$/i.test(normalizedReqModel))
         ? normalizedReqModel
         : DEFAULT_CHAT_MODEL;
-    const baseTools: Array<Record<string, Record<string, never>>> = [];
+    const baseTools: Array<Record<string, unknown>> = [];
     if (hasUrls) baseTools.push({ urlContext: {} });
-    const tools: Array<Record<string, Record<string, never>>> = webSearchEnabled
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
+    if (verifiedUserId) {
+      const enabledDeclarations = [
+        ...(workspaceTools?.gmail !== false ? SANITIZED_GMAIL_DECLARATIONS : []),
+        ...(workspaceTools?.calendar !== false ? SANITIZED_CALENDAR_DECLARATIONS : []),
+        ...(workspaceTools?.tasks !== false ? SANITIZED_TASKS_DECLARATIONS : []),
+      ];
+      if (enabledDeclarations.length > 0) {
+        baseTools.push({ functionDeclarations: enabledDeclarations });
+      }
+    }
+    const tools: Array<Record<string, unknown>> = webSearchEnabled
       ? [{ googleSearch: {} }, ...baseTools]
       : baseTools;
+
+    const clockContextRule = clientTimeContext?.localDate
+      ? `\n\n[CURRENT LOCAL CLOCK]\nDate: ${clientTimeContext.localDate} (${clientTimeContext.dayOfWeek || ''})\nTime: ${clientTimeContext.localTime || ''}\nTimezone: ${clientTimeContext.timeZone || 'UTC'}\nUse this exact local clock to resolve relative dates ("today", "tomorrow", "this Friday") without guessing.`
+      : '';
+    const gmailSystemRule = verifiedUserId
+      ? '\n\n[GMAIL RULES]\nAlways hydrate full message bodies via gmail_get_thread before quoting email details, and keep outbound emails clean plain text unless HTML is requested.\n\n[SCHEDULE & TASKS RULES]\nSeparate time-blocked meetings (Google Calendar) from actionable to-dos/deadlines (Google Tasks). Whenever asked "what\'s on my schedule/plate today?", query BOTH calendar_list_events and tasks_list_tasks.'
+      : '';
+    const effectiveSystemInstruction = systemInstruction
+      ? `${systemInstruction}${clockContextRule}${gmailSystemRule}`
+      : `${clockContextRule}${gmailSystemRule}` || undefined;
 
     const sourceMap = new Map<string, { title: string; uri: string }>();
     let fullText = '';
@@ -1041,47 +1167,161 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
     const runStreamPass = async (
       targetModel: string,
       includeThinking: boolean,
-      passTools: Array<Record<string, Record<string, never>>>
+      passTools: Array<Record<string, unknown>>
     ) => {
       const targetThinkingLevel = includeThinking
         ? resolveThinkingLevel(targetModel, thinkingMode)
         : undefined;
 
-      const stream = await activeAi.models.generateContentStream({
-        model: targetModel,
-        contents: normalizedContents,
-        config: {
-          abortSignal: abortController.signal,
-          systemInstruction: systemInstruction || undefined,
-          ...(targetThinkingLevel ? { thinkingConfig: { thinkingLevel: targetThinkingLevel } } : {}),
-          ...(passTools.length > 0 ? { tools: passTools } : {}),
-        },
-      });
+      let conversationContents: unknown[] = [...normalizedContents];
+      for (let round = 0; round < 6; round++) {
+        const stream = await activeAi.models.generateContentStream({
+          model: targetModel,
+          contents: conversationContents,
+          config: {
+            abortSignal: abortController.signal,
+            systemInstruction: effectiveSystemInstruction,
+            ...(targetThinkingLevel ? { thinkingConfig: { thinkingLevel: targetThinkingLevel } } : {}),
+            ...(passTools.length > 0 ? { tools: passTools } : {}),
+          },
+        });
 
-      const timestampSanitizer = createLeadingTimestampStreamSanitizer();
+        const timestampSanitizer = createLeadingTimestampStreamSanitizer();
+        const pendingFunctionCalls: Array<{ name: string; args?: Record<string, unknown> }> = [];
+        let rawModelContent: { role?: string; parts?: unknown[] } | null = null;
 
-      for await (const chunk of stream) {
-        if (clientClosed) break;
-        const chunkReason =
-          chunk.candidates?.[0]?.finishReason ||
-          (chunk as { promptFeedback?: { blockReason?: string } }).promptFeedback?.blockReason;
-        if (chunkReason) {
-          finishReason = String(chunkReason);
-        }
-        if (chunk.text) {
-          const sanitizedDelta = timestampSanitizer.push(chunk.text);
-          if (sanitizedDelta) {
-            fullText += sanitizedDelta;
-            sendEvent({ chunk: sanitizedDelta });
+        for await (const chunk of stream) {
+          if (clientClosed) break;
+          const candidateContent = (
+            chunk.candidates?.[0] as { content?: { role?: string; parts?: unknown[] } } | undefined
+          )?.content;
+          if (candidateContent && Array.isArray(candidateContent.parts)) {
+            if (!rawModelContent) {
+              rawModelContent = {
+                role: candidateContent.role || 'model',
+                parts: [...candidateContent.parts],
+              };
+            } else {
+              rawModelContent.parts = [
+                ...(rawModelContent.parts || []),
+                ...candidateContent.parts,
+              ];
+            }
           }
+          const chunkReason =
+            chunk.candidates?.[0]?.finishReason ||
+            (chunk as { promptFeedback?: { blockReason?: string } }).promptFeedback?.blockReason;
+          if (chunkReason) {
+            finishReason = String(chunkReason);
+          }
+          if (Array.isArray(chunk.functionCalls) && chunk.functionCalls.length > 0) {
+            for (const fc of chunk.functionCalls) {
+              if (fc?.name) {
+                pendingFunctionCalls.push({
+                  name: fc.name,
+                  args: (fc.args as Record<string, unknown>) || {},
+                });
+              }
+            }
+          }
+          if (chunk.text) {
+            const sanitizedDelta = timestampSanitizer.push(chunk.text);
+            if (sanitizedDelta) {
+              fullText += sanitizedDelta;
+              sendEvent({ chunk: sanitizedDelta });
+            }
+          }
+          collectGroundingSources(chunk.candidates);
         }
-        collectGroundingSources(chunk.candidates);
-      }
 
-      const flushedRemainder = timestampSanitizer.flush();
-      if (flushedRemainder && !clientClosed) {
-        fullText += flushedRemainder;
-        sendEvent({ chunk: flushedRemainder });
+        const flushedRemainder = timestampSanitizer.flush();
+        if (flushedRemainder && !clientClosed) {
+          fullText += flushedRemainder;
+          sendEvent({ chunk: flushedRemainder });
+        }
+
+        if (pendingFunctionCalls.length === 0 || !verifiedUserId || clientClosed) {
+          break;
+        }
+
+        const responseParts = await Promise.all(
+          pendingFunctionCalls.map(async (fc) => {
+            try {
+              const scopeCheck = await checkWorkspaceScopesForTool(verifiedUserId, fc.name);
+              if (!scopeCheck.ok) {
+                sendEvent({ workspaceReconnectCard: scopeCheck.card });
+                return {
+                  functionResponse: {
+                    name: fc.name,
+                    response: wrapFunctionResponsePayload(scopeCheck.card),
+                  },
+                };
+              }
+
+              const result = fc.name.startsWith('calendar_')
+                ? await handleCalendarToolCall(
+                    verifiedUserId,
+                    fc.name,
+                    fc.args || {},
+                    clientTimeContext?.timeZone
+                  )
+                : fc.name.startsWith('tasks_')
+                  ? await handleTasksToolCall(verifiedUserId, fc.name, fc.args || {})
+                  : await handleGmailToolCall(verifiedUserId, fc.name, fc.args || {});
+
+              if (
+                result &&
+                typeof result === 'object' &&
+                (result as { actionType?: string }).actionType === 'gmail_compose_card'
+              ) {
+                sendEvent({ gmailComposeCard: result });
+              }
+              if (
+                result &&
+                typeof result === 'object' &&
+                Array.isArray((result as { cards?: unknown[] }).cards) &&
+                (result as { cards: unknown[] }).cards.length > 0
+              ) {
+                const firstCard = (result as { cards: Array<{ actionType?: string }> }).cards[0];
+                if (firstCard?.actionType === 'task_checklist_card') {
+                  sendEvent({
+                    taskCards: (result as { cards: unknown[] }).cards,
+                  });
+                } else {
+                  sendEvent({
+                    calendarEventCards: (result as { cards: unknown[] }).cards,
+                  });
+                }
+              }
+
+              return {
+                functionResponse: {
+                  name: fc.name,
+                  response: wrapFunctionResponsePayload(result),
+                },
+              };
+            } catch (toolErr) {
+              return {
+                functionResponse: {
+                  name: fc.name,
+                  response: { error: sanitizeErrorMessage(toolErr) },
+                },
+              };
+            }
+          })
+        );
+
+        const fallbackModelContent = rawModelContent || {
+          role: 'model',
+          parts: pendingFunctionCalls.map((fc) => ({
+            functionCall: { name: fc.name, args: fc.args || {} },
+          })),
+        };
+        conversationContents = appendModelCandidateAndToolResponses(
+          conversationContents,
+          fallbackModelContent,
+          responseParts
+        );
       }
     };
 
@@ -4860,6 +5100,105 @@ app.post('/api/google/workspace/token', proxyRateLimit, async (req, res) => {
   } catch (err) {
     res.status(500).json({
       error: `Workspace token refresh error: ${sanitizeErrorMessage(err)}`,
+    });
+  }
+});
+
+app.post('/api/workspace/gmail/send', proxyRateLimit, async (req, res) => {
+  try {
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
+    if (!verifiedUserId) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const { to, cc, bcc, subject, body, threadId, inReplyTo, references } = (req.body || {}) as {
+      to?: string;
+      cc?: string;
+      bcc?: string;
+      subject?: string;
+      body?: string;
+      threadId?: string;
+      inReplyTo?: string;
+      references?: string;
+    };
+    if (!to?.trim() || !subject?.trim()) {
+      res.status(400).json({ error: 'Both "to" and "subject" are required.' });
+      return;
+    }
+    const sent = await sendGmailMessage(verifiedUserId, {
+      to: to.trim(),
+      cc: cc?.trim() || undefined,
+      bcc: bcc?.trim() || undefined,
+      subject: subject.trim(),
+      body: body ?? '',
+      threadId: threadId?.trim() || undefined,
+      inReplyTo: inReplyTo?.trim() || undefined,
+      references: references?.trim() || undefined,
+    });
+    res.json({ sent: true, ...sent });
+  } catch (err) {
+    res.status(500).json({
+      error: `Gmail send error: ${sanitizeErrorMessage(err)}`,
+    });
+  }
+});
+
+app.post('/api/workspace/gmail/draft', proxyRateLimit, async (req, res) => {
+  try {
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
+    if (!verifiedUserId) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const { to, cc, bcc, subject, body, replyToMessageId } = (req.body || {}) as {
+      to?: string;
+      cc?: string;
+      bcc?: string;
+      subject?: string;
+      body?: string;
+      replyToMessageId?: string;
+    };
+    const draft = await gmailCreateDraft(verifiedUserId, {
+      to: to?.trim() || '',
+      cc: cc?.trim() || undefined,
+      bcc: bcc?.trim() || undefined,
+      subject: subject?.trim() || '',
+      body: body ?? '',
+      replyToMessageId: replyToMessageId?.trim() || undefined,
+    });
+    res.json({ saved: true, draft });
+  } catch (err) {
+    res.status(500).json({
+      error: `Gmail draft error: ${sanitizeErrorMessage(err)}`,
+    });
+  }
+});
+
+app.post('/api/workspace/tasks/toggle', proxyRateLimit, async (req, res) => {
+  try {
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
+    if (!verifiedUserId) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const { taskId, completed, tasklistId } = (req.body || {}) as {
+      taskId?: string;
+      completed?: boolean;
+      tasklistId?: string;
+    };
+    if (!taskId?.trim()) {
+      res.status(400).json({ error: '"taskId" is required.' });
+      return;
+    }
+    const result = await tasksCompleteTask(verifiedUserId, {
+      taskId: taskId.trim(),
+      completed: Boolean(completed),
+      tasklistId: tasklistId?.trim() || '@default',
+    });
+    res.json({ updated: true, ...result });
+  } catch (err) {
+    res.status(500).json({
+      error: `Tasks toggle error: ${sanitizeErrorMessage(err)}`,
     });
   }
 });

@@ -154,6 +154,11 @@ export interface SoulCadenceProfile {
 }
 
 export interface Soul {
+  workspaceTools?: {
+    gmail?: boolean;
+    calendar?: boolean;
+    tasks?: boolean;
+  };
   id: string;
   name: string;
   aliases?: string;
@@ -304,6 +309,60 @@ export interface VoiceNoteAttachment {
   voiceName: string;
 }
 
+export interface GmailComposeCardState {
+  id: string;
+  actionType: 'gmail_compose_card';
+  mode: 'compose' | 'reply' | 'reply_all' | 'forward';
+  threadId?: string;
+  inReplyTo?: string;
+  references?: string;
+  to: string;
+  cc?: string;
+  bcc?: string;
+  subject: string;
+  body: string;
+  status: 'pending' | 'sending' | 'sent' | 'saved_draft' | 'discarded' | 'failed';
+  error?: string;
+}
+
+export interface CalendarEventCardState {
+  actionType: 'calendar_event_card';
+  operation: 'listed' | 'created' | 'updated' | 'deleted';
+  title: string;
+  startTime: string;
+  endTime: string;
+  isAllDay?: boolean;
+  timeZone?: string;
+  location?: string;
+  meetLink?: string;
+  attendees?: Array<{ email: string; responseStatus?: string }>;
+}
+
+export interface TaskChecklistItemState {
+  id: string;
+  tasklistId: string;
+  title: string;
+  notes?: string;
+  status: 'needsAction' | 'completed';
+  due?: string;
+  dueTime?: string;
+  recurrenceRule?: string;
+  completed?: string;
+}
+
+export interface TaskChecklistCardState {
+  actionType: 'task_checklist_card';
+  operation: 'listed' | 'created' | 'updated' | 'completed';
+  tasklistId: string;
+  tasks: TaskChecklistItemState[];
+}
+
+export interface WorkspaceReconnectCardState {
+  actionType: 'workspace_reconnect_card';
+  missingScopes: string[];
+  serviceLabel: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'soul';
@@ -322,6 +381,10 @@ export interface ChatMessage {
   urlPreviews?: UrlPreviewCard[];
   thoughtBubble?: string;
   actionProposals?: ProposedActionState[];
+  gmailComposeCards?: GmailComposeCardState[];
+  calendarEventCards?: CalendarEventCardState[];
+  taskCards?: TaskChecklistCardState[];
+  workspaceReconnectCards?: WorkspaceReconnectCardState[];
   callTranscript?: string;
   callDurationSec?: number;
 }

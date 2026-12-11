@@ -22,6 +22,10 @@ import {
 } from './proactivePushOutreach';
 import {
   SlidingWindowRateLimiter,
+  sanitizeGeminiSchema,
+  sanitizeFunctionDeclarations,
+  wrapFunctionResponsePayload,
+  appendModelCandidateAndToolResponses,
   signOAuthStateToken,
   verifyOAuthStateToken,
   validateImageAttachmentMimeAndSize,
@@ -3079,6 +3083,77 @@ test('/ws/live-call WebSocket session setup injects [VOCAL DELIVERY & ACTING DIR
     await new Promise<void>((resolve) => wss.close(() => resolve()));
     await new Promise<void>((resolve) => httpServer.close(() => resolve()));
   }
+});
+
+test('appendModelCandidateAndToolResponses preserves thoughtSignature verbatim across multi-turn tool hops', () => {
+  const rawCandidateContent = {
+    role: 'model',
+    parts: [
+      { thought: true, text: 'Checking calendar and tasks...' },
+      {
+        functionCall: { name: 'calendar_list_events', args: { startTime: '2026-12-10' } },
+        thoughtSignature: 'sig-abc-123-verbatim',
+      },
+      {
+        functionCall: { name: 'tasks_list_tasks', args: {} },
+        thought_signature: 'sig-xyz-456-verbatim',
+      },
+    ],
+  };
+
+  const nextContents = appendModelCandidateAndToolResponses(
+    [{ role: 'user', parts: [{ text: 'What is on my plate today?' }] }],
+    rawCandidateContent,
+    [
+      { functionResponse: { name: 'calendar_list_events', response: { events: [] } } },
+      { functionResponse: { name: 'tasks_list_tasks', response: { tasks: [] } } },
+    ]
+  );
+
+  assert.equal(nextContents.length, 3);
+  assert.strictEqual(nextContents[1], rawCandidateContent);
+  const modelParts = (nextContents[1] as { parts: Array<Record<string, unknown>> }).parts;
+  assert.equal(modelParts[1].thoughtSignature, 'sig-abc-123-verbatim');
+  assert.equal(modelParts[2].thought_signature, 'sig-xyz-456-verbatim');
+});
+
+test('sanitizeFunctionDeclarations strips forbidden schema keys (default, additionalProperties, $schema)', () => {
+  const dirty = [
+    {
+      name: 'test_tool',
+      description: 'Test',
+      parameters: {
+        type: 'OBJECT',
+        additionalProperties: false,
+        $schema: 'http://json-schema.org/draft-07/schema#',
+        properties: {
+          limit: { type: 'INTEGER', default: 10 },
+          nested: {
+            type: 'OBJECT',
+            additionalProperties: true,
+            properties: {
+              flag: { type: 'BOOLEAN', default: false },
+            },
+          },
+        },
+      },
+    },
+  ];
+
+  const cleaned = sanitizeFunctionDeclarations(dirty);
+  const serialized = JSON.stringify(cleaned);
+  assert.equal(serialized.includes('"default"'), false);
+  assert.equal(serialized.includes('"additionalProperties"'), false);
+  assert.equal(serialized.includes('"$schema"'), false);
+  assert.equal(sanitizeGeminiSchema({ type: 'STRING', default: 'x' }).type, 'STRING');
+});
+
+test('wrapFunctionResponsePayload wraps primitive and array tool results into { result }', () => {
+  assert.deepEqual(wrapFunctionResponsePayload('ok'), { result: 'ok' });
+  assert.deepEqual(wrapFunctionResponsePayload(42), { result: 42 });
+  assert.deepEqual(wrapFunctionResponsePayload(null), { result: null });
+  assert.deepEqual(wrapFunctionResponsePayload(['a', 'b']), { result: ['a', 'b'] });
+  assert.deepEqual(wrapFunctionResponsePayload({ events: [1] }), { events: [1] });
 });
 
 
