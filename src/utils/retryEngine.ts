@@ -141,6 +141,13 @@ export function formatGeminiErrorPayload(
   const combined = `${rawMsg} ${cleanMsg}`;
   const statusCode = extractStatusCode(err) ?? extractStatusCode({ message: rawMsg });
 
+  if (isAbortError(err) || /aborted|the operation was aborted/i.test(combined)) {
+    return {
+      status: 499,
+      message: 'This operation was aborted.',
+    };
+  }
+
   if (
     statusCode === 401 ||
     statusCode === 403 ||

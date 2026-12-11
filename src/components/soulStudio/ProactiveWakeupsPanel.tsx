@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { BellRing, CalendarClock, Loader2, Play, Plus, Trash2 } from 'lucide-react';
+import { BellRing, CalendarClock, Loader2, Mic, Play, Plus, Trash2, Volume2 } from 'lucide-react';
 import type { SoulSchedule, SoulScheduleCronType } from '../../types/soul';
 import {
   createSoulSchedule,
@@ -106,6 +106,7 @@ export const ProactiveWakeupsPanel: React.FC<ProactiveWakeupsPanelProps> = ({
   const [timezone, setTimezone] = useState(() => getDefaultTimeZone());
   const [prompt, setPrompt] = useState(WAKEUP_PRESETS[0].prompt);
   const [includeWorkspaceContext, setIncludeWorkspaceContext] = useState(true);
+  const [voiceNoteEnabled, setVoiceNoteEnabled] = useState(false);
 
   const loadSchedules = useCallback(async () => {
     if (!soulId) return;
@@ -123,6 +124,14 @@ export const ProactiveWakeupsPanel: React.FC<ProactiveWakeupsPanelProps> = ({
 
   useEffect(() => {
     void loadSchedules();
+  }, [loadSchedules]);
+
+  useEffect(() => {
+    const handleUpdated = () => {
+      void loadSchedules();
+    };
+    window.addEventListener('soul:schedules-updated', handleUpdated);
+    return () => window.removeEventListener('soul:schedules-updated', handleUpdated);
   }, [loadSchedules]);
 
   const handlePresetAdd = async (preset: SchedulePreset) => {
@@ -167,6 +176,7 @@ export const ProactiveWakeupsPanel: React.FC<ProactiveWakeupsPanelProps> = ({
           prompt.trim() ||
           'Check in warmly based on recent context, upcoming calendar events, and active goals.',
         includeWorkspaceContext,
+        voiceNoteEnabled,
         enabled: true,
       });
       setSchedules((prev) => [...prev, created]);
@@ -188,6 +198,22 @@ export const ProactiveWakeupsPanel: React.FC<ProactiveWakeupsPanelProps> = ({
       setSchedules((prev) => prev.map((s) => (s.id === item.id ? updated : s)));
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not update schedule.');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleToggleVoiceNote = async (item: SoulSchedule) => {
+    if (busyId) return;
+    setBusyId(item.id);
+    setErrorMsg(null);
+    try {
+      const updated = await updateSoulSchedule(item.id, {
+        voiceNoteEnabled: !item.voiceNoteEnabled,
+      });
+      setSchedules((prev) => prev.map((s) => (s.id === item.id ? updated : s)));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not update voice note setting.');
     } finally {
       setBusyId(null);
     }
@@ -366,16 +392,31 @@ export const ProactiveWakeupsPanel: React.FC<ProactiveWakeupsPanelProps> = ({
                 />
               </label>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                <label className="flex items-center gap-2 text-xs text-[#111318] dark:text-[#E4E4EC] cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={includeWorkspaceContext}
-                    onChange={(e) => setIncludeWorkspaceContext(e.target.checked)}
-                    className="h-4 w-4 accent-[#D94A56]"
-                  />
-                  <span>Include Google Calendar, Gmail &amp; Tasks context</span>
-                </label>
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                <div className="flex flex-wrap items-center gap-4">
+                  <label className="flex items-center gap-2 text-xs text-[#111318] dark:text-[#E4E4EC] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={includeWorkspaceContext}
+                      onChange={(e) => setIncludeWorkspaceContext(e.target.checked)}
+                      className="h-4 w-4 accent-[#D94A56]"
+                    />
+                    <span>Include Google Calendar, Gmail &amp; Tasks context</span>
+                  </label>
+
+                  <label className="flex items-center gap-2 text-xs text-[#111318] dark:text-[#E4E4EC] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={voiceNoteEnabled}
+                      onChange={(e) => setVoiceNoteEnabled(e.target.checked)}
+                      className="h-4 w-4 accent-[#D94A56]"
+                    />
+                    <span className="inline-flex items-center gap-1">
+                      <Mic className="w-3.5 h-3.5 text-[#D94A56]" />
+                      <span>Deliver as Voice Note</span>
+                    </span>
+                  </label>
+                </div>
 
                 <button
                   type="submit"
@@ -450,7 +491,23 @@ export const ProactiveWakeupsPanel: React.FC<ProactiveWakeupsPanelProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleToggleVoiceNote(item)}
+                        aria-pressed={Boolean(item.voiceNoteEnabled)}
+                        title="Toggle spoken TTS voice note delivery"
+                        className={`px-2 py-1 rounded-lg border text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 ${
+                          item.voiceNoteEnabled
+                            ? 'border-[#D94A56] bg-[#D94A56]/15 text-[#D94A56]'
+                            : 'border-[#D9E0EC] dark:border-[#27272F] bg-white dark:bg-[#18181B] text-[#5F677A] dark:text-[#9898A6] hover:border-[#D94A56]'
+                        }`}
+                      >
+                        <Volume2 className="w-3 h-3 shrink-0" />
+                        <span>Voice Note</span>
+                      </button>
+
                       <label className="flex items-center gap-1.5 text-xs text-[#5F677A] dark:text-[#A1A1AA] cursor-pointer whitespace-nowrap">
                         <input
                           type="checkbox"

@@ -51,7 +51,7 @@ import {
   processLiveCallCompletion,
   type LiveCallSessionSummary,
 } from './utils/liveCallTranscript';
-import type { ChatMessage, Soul } from './types/soul';
+import type { ChatMessage, Soul, SoulActionEvent } from './types/soul';
 import { ControlCenterSidebar } from './components/ControlCenterSidebar';
 import { ChatView } from './components/ChatView';
 import {
@@ -281,6 +281,17 @@ export default function App() {
       setWorkspaceTab('chat');
     },
     [selectSoul]
+  );
+
+  const handleSoulActionEventsApplied = useCallback(
+    (events: SoulActionEvent[]) => {
+      if (!events || events.length === 0) return;
+      void retryCloudSync();
+      if (events.some((ev) => ev.type === 'schedule_created')) {
+        window.dispatchEvent(new CustomEvent('soul:schedules-updated'));
+      }
+    },
+    [retryCloudSync]
   );
 
   useEffect(() => {
@@ -872,6 +883,7 @@ export default function App() {
               onAutoConsolidate={handleConsolidateForSoul}
               onApplyPostTurnExtraction={applyPostTurnExtraction}
               onOutreachDispatched={handleOutreachDispatched}
+              onActionEventsApplied={handleSoulActionEventsApplied}
             />
           )}
 
@@ -1192,6 +1204,7 @@ export default function App() {
             timeZone={state.settings.timeZone}
             onClose={() => setCallOpen(false)}
             onCallComplete={handleLiveCallComplete}
+            onActionEventsApplied={handleSoulActionEventsApplied}
           />
         </Suspense>
       )}

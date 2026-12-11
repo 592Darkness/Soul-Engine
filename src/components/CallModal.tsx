@@ -1,14 +1,19 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Camera,
   Globe,
+  Loader2,
   Mic,
   MicOff,
+  MonitorOff,
+  MonitorUp,
   PhoneOff,
   RefreshCw,
+  VideoOff,
   X,
 } from 'lucide-react';
-import type { Soul } from '../types/soul';
+import type { Soul, SoulActionEvent } from '../types/soul';
 import {
   SpeechCadenceAnalyzer,
   base64Pcm16ToFloat32,
@@ -36,6 +41,32 @@ interface CallModalProps {
   timeZone?: string;
   onClose: () => void;
   onCallComplete?: (summary: LiveCallSessionSummary) => void;
+  onActionEventsApplied?: (events: SoulActionEvent[]) => void;
+}
+
+function getLiveToolStatusLabel(name: string): string {
+  switch (name) {
+    case 'web_search':
+      return 'Checking web…';
+    case 'read_url':
+      return 'Reading link…';
+    case 'pin_memory':
+      return 'Pinning memory…';
+    case 'create_soul_schedule':
+      return 'Scheduling wake-up…';
+    case 'list_unread_emails':
+    case 'gmail_search_threads':
+    case 'gmail_get_thread':
+      return 'Checking Gmail…';
+    case 'list_upcoming_events':
+    case 'calendar_list_events':
+    case 'calendar_list_calendars':
+      return 'Checking Calendar…';
+    case 'tasks_list_tasks':
+      return 'Checking Tasks…';
+    default:
+      return 'Running tool…';
+  }
 }
 
 const LANGUAGES = [
@@ -57,6 +88,7 @@ export function CallModal({
   timeZone,
   onClose,
   onCallComplete,
+  onActionEventsApplied,
 }: CallModalProps) {
   const [status, setStatus] = useState<'connecting' | 'live' | 'reconnecting' | 'error'>('connecting');
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
@@ -67,6 +99,9 @@ export function CallModal({
   const [language, setLanguage] = useState(soul.voiceLanguage || 'en-US');
   const [userCaption, setUserCaption] = useState('');
   const [soulCaption, setSoulCaption] = useState('');
+  const [activeToolStatus, setActiveToolStatus] = useState<string | null>(null);
+  const [videoMode, setVideoMode] = useState<'off' | 'camera' | 'screen'>('off');
+  const [videoError, setVideoError] = useState<string | null>(null);
 
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
@@ -74,6 +109,8 @@ export function CallModal({
   languageRef.current = language;
   const onCallCompleteRef = useRef(onCallComplete);
   onCallCompleteRef.current = onCallComplete;
+  const onActionEventsAppliedRef = useRef(onActionEventsApplied);
+  onActionEventsAppliedRef.current = onActionEventsApplied;
 
   const speakingLevelRef = useRef(0);
 
@@ -82,6 +119,135 @@ export function CallModal({
   const nextStartTimeRef = useRef(0);
   const accumulatorRef = useRef<LiveCallTranscriptAccumulator | null>(null);
   const finalizedRef = useRef(false);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const videoElRef = useRef<HTMLVideoElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const frameTimerRef = useRef<number | null>(null);
+
+  const stopVideoCapture = useCallback(() => {
+    if (frameTimerRef.current !== null) {
+      window.clearInterval(frameTimerRef.current);
+      frameTimerRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      for (const track of mediaStreamRef.current.getTracks()) {
+        try {
+          track.onended = null;
+          track.stop();
+        } catch {
+          // ignore
+        }
+      }
+      mediaStreamRef.current = null;
+    }
+    if (videoElRef.current) {
+      videoElRef.current.srcObject = null;
+    }
+    setVideoMode('off');
+  }, []);
+
+  const sendScaledVideoFrame = useCallback(() => {
+    const ws = wsRef.current;
+    const videoEl = videoElRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN || !videoEl) return;
+    const vw = videoEl.videoWidth;
+    const vh = videoEl.videoHeight;
+    if (!vw || !vh) return;
+
+    const maxSide = 1024;
+    const scale = Math.min(1, maxSide / Math.max(vw, vh));
+    const targetW = Math.max(1, Math.round(vw * scale));
+    const targetH = Math.max(1, Math.round(vh * scale));
+
+    if (!canvasRef.current) {
+      canvasRef.current = document.createElement('canvas');
+    }
+    const canvas = canvasRef.current;
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(videoEl, 0, 0, targetW, targetH);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.7);
+    const b64 = dataUrl.split(',')[1];
+    if (b64) {
+      ws.send(JSON.stringify({ video: b64 }));
+    }
+  }, []);
+
+  const startVideoCapture = useCallback(
+    async (mode: 'camera' | 'screen') => {
+      setVideoError(null);
+      if (videoMode === mode) {
+        stopVideoCapture();
+        return;
+      }
+      stopVideoCapture();
+
+      try {
+        if (!navigator.mediaDevices) {
+          throw new Error('Video capture is unavailable in this browser.');
+        }
+        const stream =
+          mode === 'camera'
+            ? await navigator.mediaDevices.getUserMedia({
+                video: {
+                  width: { ideal: 1024 },
+                  height: { ideal: 768 },
+                  facingMode: 'user',
+                },
+                audio: false,
+              })
+            : await navigator.mediaDevices.getDisplayMedia({
+                video: { frameRate: 2 },
+                audio: false,
+              });
+
+        const [track] = stream.getVideoTracks();
+        if (track) {
+          track.onended = () => {
+            stopVideoCapture();
+          };
+        }
+        mediaStreamRef.current = stream;
+        setVideoMode(mode);
+
+        frameTimerRef.current = window.setInterval(() => {
+          sendScaledVideoFrame();
+        }, 1000);
+      } catch (err) {
+        stopVideoCapture();
+        const domErr = err as DOMException;
+        if (domErr?.name === 'NotAllowedError' || domErr?.name === 'AbortError') {
+          setVideoError(
+            mode === 'camera'
+              ? 'Camera sharing was cancelled or denied.'
+              : 'Screen sharing was cancelled or denied.'
+          );
+        } else {
+          setVideoError(
+            err instanceof Error
+              ? err.message
+              : `Could not start ${mode === 'camera' ? 'camera' : 'screen'} sharing.`
+          );
+        }
+      }
+    },
+    [sendScaledVideoFrame, stopVideoCapture, videoMode]
+  );
+
+  useEffect(() => {
+    if (videoMode === 'off') return;
+    const videoEl = videoElRef.current;
+    const stream = mediaStreamRef.current;
+    if (!videoEl || !stream) return;
+    if (videoEl.srcObject !== stream) {
+      videoEl.srcObject = stream;
+    }
+    void videoEl.play().catch(() => {});
+  }, [videoMode]);
 
   useEffect(() => {
     setLanguage(soul.voiceLanguage || 'en-US');
@@ -90,6 +256,9 @@ export function CallModal({
   // Preserve transcript turns across transient reconnects within the same open call session
   useEffect(() => {
     if (!open) {
+      stopVideoCapture();
+      setVideoError(null);
+      setActiveToolStatus(null);
       accumulatorRef.current = null;
       finalizedRef.current = false;
       return;
@@ -102,6 +271,7 @@ export function CallModal({
       timeZone,
     });
     return () => {
+      stopVideoCapture();
       if (!finalizedRef.current && accumulatorRef.current?.hasSpokenTurns()) {
         finalizedRef.current = true;
         const summary = accumulatorRef.current.finalize(Date.now());
@@ -111,9 +281,10 @@ export function CallModal({
       }
       accumulatorRef.current = null;
     };
-  }, [open, soul.id]);
+  }, [open, soul.id, stopVideoCapture]);
 
   const handleHangUp = () => {
+    stopVideoCapture();
     if (!finalizedRef.current && accumulatorRef.current) {
       finalizedRef.current = true;
       const summary = accumulatorRef.current.finalize(Date.now());
@@ -293,6 +464,13 @@ export function CallModal({
           turnComplete?: boolean;
           inputTranscript?: string;
           outputTranscript?: string;
+          toolCall?: {
+            functionCalls?: Array<{
+              id?: string;
+              name?: string;
+              args?: Record<string, unknown>;
+            }>;
+          };
         };
         if (msg.error) {
           const isFatal = msg.fatal === true || !classifyGeminiError(msg.error).retryable;
@@ -337,6 +515,100 @@ export function CallModal({
               queuedSourcesRef.current = queuedSourcesRef.current.filter((n) => n !== srcNode);
             };
           }
+        }
+        if (msg.toolCall?.functionCalls && msg.toolCall.functionCalls.length > 0) {
+          const calls = msg.toolCall.functionCalls;
+          void (async () => {
+            try {
+              const supabase = getSupabaseClient();
+              const { data } = (await supabase?.auth.getSession()) || { data: { session: null } };
+              const authToken = data?.session?.access_token;
+              const functionResponses: Array<{
+                id?: string;
+                name: string;
+                response: Record<string, unknown>;
+              }> = [];
+              const collectedEvents: SoulActionEvent[] = [];
+
+              for (const fc of calls) {
+                if (cancelled || terminalFatal) return;
+                const toolName = String(fc.name || '').trim();
+                if (!toolName) continue;
+                setActiveToolStatus(getLiveToolStatusLabel(toolName));
+
+                try {
+                  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+                  if (authToken) headers.Authorization = `Bearer ${authToken}`;
+                  const resp = await fetch('/api/live/tool-execute', {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({
+                      soulId: soul.id,
+                      toolName,
+                      args: fc.args || {},
+                      timeZone,
+                    }),
+                  });
+                  const payload = await resp.json().catch(() => ({}));
+                  if (!resp.ok) {
+                    functionResponses.push({
+                      id: fc.id,
+                      name: toolName,
+                      response: {
+                        error:
+                          typeof payload?.error === 'string'
+                            ? payload.error
+                            : `Tool execution failed (${resp.status})`,
+                      },
+                    });
+                  } else {
+                    if (payload?.actionEvent) {
+                      collectedEvents.push(payload.actionEvent as SoulActionEvent);
+                    }
+                    const rawResult = payload?.result;
+                    functionResponses.push({
+                      id: fc.id,
+                      name: toolName,
+                      response:
+                        rawResult && typeof rawResult === 'object' && !Array.isArray(rawResult)
+                          ? (rawResult as Record<string, unknown>)
+                          : { output: rawResult ?? { ok: true } },
+                    });
+                  }
+                } catch (toolErr) {
+                  functionResponses.push({
+                    id: fc.id,
+                    name: toolName,
+                    response: {
+                      error: toolErr instanceof Error ? toolErr.message : 'Tool execution error',
+                    },
+                  });
+                }
+              }
+
+              if (collectedEvents.length > 0 && !cancelled) {
+                onActionEventsAppliedRef.current?.(collectedEvents);
+              }
+
+              if (
+                !cancelled &&
+                !terminalFatal &&
+                ws.readyState === WebSocket.OPEN &&
+                functionResponses.length > 0
+              ) {
+                ws.send(
+                  JSON.stringify({
+                    type: 'toolResponse',
+                    functionResponses,
+                  })
+                );
+              }
+            } finally {
+              if (!cancelled) {
+                setActiveToolStatus(null);
+              }
+            }
+          })();
         }
         if (msg.interrupted) {
           stopQueuedPlayback();
@@ -570,7 +842,7 @@ export function CallModal({
             className="h-full w-full"
           />
 
-          {/* Connecting / Reconnecting / Error Overlay */}
+          {/* Connecting / Reconnecting / Tool Status / Error Overlays */}
           {(status === 'connecting' || status === 'reconnecting') && (
             <div className="pointer-events-none absolute top-4 left-4 z-20 rounded-xl border border-white/15 bg-black/75 backdrop-blur-sm px-3 py-1.5 text-xs text-stone-100 flex items-center gap-2">
               <span className="h-2 w-2 rounded-full bg-amber-400 animate-pulse" />
@@ -579,6 +851,53 @@ export function CallModal({
                   ? `${reconnectReason || 'Connection interrupted'} — reconnecting (attempt ${reconnectAttempt})…`
                   : 'Handshaking with Gemini Live…'}
               </span>
+            </div>
+          )}
+
+          {activeToolStatus && (
+            <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 z-20 rounded-full border border-[#D94A56]/40 bg-[#121216]/90 backdrop-blur-md px-3.5 py-1.5 text-xs font-medium text-stone-100 shadow-lg flex items-center gap-2">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D94A56]" />
+              <span>{activeToolStatus}</span>
+            </div>
+          )}
+
+          {videoMode !== 'off' && (
+            <div className="absolute top-4 right-4 z-20 w-32 sm:w-40 overflow-hidden rounded-2xl border border-white/15 bg-[#09090B] shadow-2xl">
+              <video
+                ref={videoElRef}
+                muted
+                playsInline
+                autoPlay
+                className="h-24 sm:h-28 w-full object-cover"
+              />
+              <div className="flex items-center justify-between bg-black/80 px-2 py-1 text-[10px] font-medium text-stone-200">
+                <span className="flex items-center gap-1">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#D94A56] animate-pulse" />
+                  {videoMode === 'camera' ? 'Camera · 1 FPS' : 'Screen · 1 FPS'}
+                </span>
+                <button
+                  type="button"
+                  onClick={stopVideoCapture}
+                  aria-label="Stop video sharing"
+                  className="rounded p-0.5 text-stone-300 hover:bg-white/10 hover:text-white"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {videoError && (
+            <div className="absolute inset-x-4 top-16 z-20 rounded-xl border border-amber-500/40 bg-amber-950/90 px-3 py-2 text-xs text-amber-100 flex items-center justify-between gap-2">
+              <span>{videoError}</span>
+              <button
+                type="button"
+                onClick={() => setVideoError(null)}
+                aria-label="Dismiss video notice"
+                className="text-amber-200 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
           )}
 
@@ -614,7 +933,7 @@ export function CallModal({
           </div>
         </div>
 
-        {/* Audio-Only Call Controls */}
+        {/* Live Call Controls */}
         <div className="flex flex-wrap items-center justify-center gap-2.5 border-t border-[#E1E6F0] bg-[#F4F7FC] dark:border-stone-800/90 dark:bg-[#141211] px-4 py-3.5">
           <button
             type="button"
@@ -627,6 +946,42 @@ export function CallModal({
           >
             {muted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
             <span>{muted ? 'Unmute' : 'Mute'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void startVideoCapture('camera')}
+            disabled={status !== 'live'}
+            className={`flex min-h-[44px] items-center gap-2 rounded-2xl px-4 text-xs font-medium transition disabled:opacity-50 ${
+              videoMode === 'camera'
+                ? 'bg-[#D94A56]/15 text-[#D94A56] border border-[#D94A56]/40 dark:bg-[#D94A56]/20 dark:text-rose-200'
+                : 'border border-[#E1E6F0] bg-white text-[#111318] hover:bg-[#F1F4FA] dark:border-transparent dark:bg-stone-800 dark:text-stone-200 dark:hover:bg-stone-700'
+            }`}
+          >
+            {videoMode === 'camera' ? (
+              <VideoOff className="h-4 w-4" />
+            ) : (
+              <Camera className="h-4 w-4" />
+            )}
+            <span>{videoMode === 'camera' ? 'Stop Camera' : 'Share Camera'}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void startVideoCapture('screen')}
+            disabled={status !== 'live'}
+            className={`flex min-h-[44px] items-center gap-2 rounded-2xl px-4 text-xs font-medium transition disabled:opacity-50 ${
+              videoMode === 'screen'
+                ? 'bg-[#D94A56]/15 text-[#D94A56] border border-[#D94A56]/40 dark:bg-[#D94A56]/20 dark:text-rose-200'
+                : 'border border-[#E1E6F0] bg-white text-[#111318] hover:bg-[#F1F4FA] dark:border-transparent dark:bg-stone-800 dark:text-stone-200 dark:hover:bg-stone-700'
+            }`}
+          >
+            {videoMode === 'screen' ? (
+              <MonitorOff className="h-4 w-4" />
+            ) : (
+              <MonitorUp className="h-4 w-4" />
+            )}
+            <span>{videoMode === 'screen' ? 'Stop Screen' : 'Share Screen'}</span>
           </button>
 
           <button

@@ -8,6 +8,7 @@ import type {
   MemoryTier,
   MindMapState,
   Soul,
+  SoulActionEvent,
   SoulSchedule,
   SoulScheduleCronType,
   SoulVisualAnchors,
@@ -320,6 +321,7 @@ export async function streamSoulReply(params: {
   onCalendarEventCards?: (cards: Array<Record<string, unknown>>) => void;
   onTaskCards?: (cards: Array<Record<string, unknown>>) => void;
   onWorkspaceReconnectCard?: (card: Record<string, unknown>) => void;
+  onActionEvents?: (events: SoulActionEvent[]) => void;
   onRetryStatus?: (status: RetryStatusInfo | null) => void;
   workspaceTools?: {
     gmail?: boolean;
@@ -329,6 +331,7 @@ export async function streamSoulReply(params: {
 }): Promise<{
   text: string;
   sources: GroundingSource[];
+  actionEvents?: SoulActionEvent[];
   voiceNote?: VoiceNoteAttachment;
   audioUrl?: string;
   audioDuration?: number;
@@ -434,6 +437,7 @@ export async function streamSoulReply(params: {
       let buffer = '';
       let fullText = '';
       let sources: GroundingSource[] = [];
+      let actionEvents: SoulActionEvent[] = [];
       let serverVoiceNote: VoiceNoteAttachment | undefined;
       let serverAudioUrl: string | undefined;
       let serverAudioDuration: number | undefined;
@@ -449,6 +453,7 @@ export async function streamSoulReply(params: {
           replaceText?: string;
           text?: string;
           sources?: GroundingSource[];
+          actionEvents?: SoulActionEvent[];
           voiceNote?: VoiceNoteAttachment;
           audioUrl?: string;
           audioDuration?: number;
@@ -526,6 +531,10 @@ export async function streamSoulReply(params: {
             params.onSources?.(sources);
           }
         }
+        if (Array.isArray(payload.actionEvents) && payload.actionEvents.length > 0) {
+          actionEvents = payload.actionEvents;
+          params.onActionEvents?.(actionEvents);
+        }
         if (payload.done) {
           if (typeof payload.text === 'string' && payload.text.trim()) {
             fullText = stripUntrustedExternalData(
@@ -534,6 +543,9 @@ export async function streamSoulReply(params: {
                 ''
               )
             ).trim();
+          }
+          if (Array.isArray(payload.actionEvents) && payload.actionEvents.length > 0) {
+            actionEvents = payload.actionEvents;
           }
           if (payload.voiceNote) {
             serverVoiceNote = payload.voiceNote;
@@ -578,6 +590,7 @@ export async function streamSoulReply(params: {
       return {
         text: finalCleanText,
         sources,
+        ...(actionEvents.length > 0 ? { actionEvents } : {}),
         ...(serverVoiceNote ? { voiceNote: serverVoiceNote } : {}),
         ...(serverAudioUrl ? { audioUrl: serverAudioUrl } : {}),
         ...(serverAudioDuration !== undefined ? { audioDuration: serverAudioDuration } : {}),
@@ -1580,6 +1593,7 @@ export async function createSoulSchedule(
     timezone: string;
     prompt: string;
     includeWorkspaceContext?: boolean;
+    voiceNoteEnabled?: boolean;
     enabled?: boolean;
   },
   signal?: AbortSignal
@@ -1608,6 +1622,7 @@ export async function updateSoulSchedule(
       | 'timezone'
       | 'prompt'
       | 'includeWorkspaceContext'
+      | 'voiceNoteEnabled'
       | 'enabled'
     >
   >,

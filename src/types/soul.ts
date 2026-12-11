@@ -392,11 +392,17 @@ export interface SoulSchedule {
   timezone: string;
   prompt: string;
   includeWorkspaceContext: boolean;
+  voiceNoteEnabled?: boolean;
   enabled: boolean;
   lastRunAt?: string | null;
   nextRunAt: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface SoulActionEvent {
+  type: 'schedule_created' | 'memory_pinned' | 'lorebook_updated' | string;
+  label: string;
 }
 
 export interface ChatMessage {
@@ -418,6 +424,7 @@ export interface ChatMessage {
   urlPreviews?: UrlPreviewCard[];
   thoughtBubble?: string;
   actionProposals?: ProposedActionState[];
+  actionEvents?: SoulActionEvent[];
   gmailComposeCards?: GmailComposeCardState[];
   calendarEventCards?: CalendarEventCardState[];
   taskCards?: TaskChecklistCardState[];

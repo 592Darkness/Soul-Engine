@@ -375,6 +375,17 @@ const liveAi = new GoogleGenAI({
   },
 });
 
+const decisionsAi = new GoogleGenAI({
+  apiKey: process.env.GEMINI_API_KEY,
+  apiVersion: 'v1beta',
+  httpOptions: {
+    headers: {
+      'User-Agent': 'aistudio-build',
+    },
+    retryOptions: { attempts: 1 },
+  },
+});
+
 function formatApiError(
   err: unknown,
   hasApiKey = Boolean(process.env.GEMINI_API_KEY)
@@ -603,6 +614,23 @@ export async function generateBackgroundWithFallback(
     };
 
     if (isGemma) {
+      if (
+        rawSystemInstruction ||
+        expectsJson ||
+        Boolean(baseConfig.responseSchema) ||
+        Boolean(baseConfig.responseMimeType)
+      ) {
+        try {
+          const compat = buildGemmaCompatibleRequest();
+          return await invokeModel(compat.contents, compat.config);
+        } catch (compatErr) {
+          if (options?.signal?.aborted || isAbortError(compatErr)) throw compatErr;
+          if (isAuthError(compatErr)) throw compatErr;
+          lastErr = compatErr;
+          lastStatus = extractHttpStatus(compatErr) || 502;
+          continue;
+        }
+      }
       const primaryConfig: Record<string, unknown> = { ...baseConfig };
       delete primaryConfig.thinkingConfig;
       try {
@@ -766,6 +794,377 @@ export const SANITIZED_READ_URL_DECLARATION = sanitizeFunctionDeclarations([
   },
 ]);
 
+export const SANITIZED_SOUL_SELF_TOOL_DECLARATIONS = sanitizeFunctionDeclarations([
+  {
+    name: 'create_soul_schedule',
+    description:
+      'Schedule a proactive autonomous wake-up, reminder, or check-in for this Soul at a specific time of day.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        label: {
+          type: Type.STRING,
+          description: 'Short label for the schedule, e.g. "Morning Briefing" or "Nightly Reflection"',
+        },
+        cron_type: {
+          type: Type.STRING,
+          description: 'Recurrence frequency: "daily", "weekdays", "weekends", or "once"',
+        },
+        time_of_day: {
+          type: Type.STRING,
+          description: '24-hour time of day in "HH:MM" format (e.g. "08:30" or "21:00")',
+        },
+        timezone: {
+          type: Type.STRING,
+          description: 'Optional IANA timezone (e.g. "America/New_York", "UTC")',
+        },
+        prompt: {
+          type: Type.STRING,
+          description: 'Directive for what the Soul should say/check when waking up',
+        },
+        include_workspace_context: {
+          type: Type.BOOLEAN,
+          description: 'Whether to inspect upcoming calendar/email context when waking up (default true)',
+        },
+        voice_note_enabled: {
+          type: Type.BOOLEAN,
+          description: 'Whether the Soul should voice the wakeup as an audio note (default false)',
+        },
+      },
+      required: ['label', 'cron_type', 'time_of_day', 'prompt'],
+    },
+  },
+  {
+    name: 'pin_memory',
+    description:
+      'Permanently pin a key fact, preference, relationship milestone, or episode into durable memory.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        summary: {
+          type: Type.STRING,
+          description: 'Concise summary of the memory to retain',
+        },
+        category: {
+          type: Type.STRING,
+          description: 'Category: "fact", "episode", "preference", or "relationship"',
+        },
+        importance: {
+          type: Type.INTEGER,
+          description: 'Importance rating from 1 to 3 (default 3 for pinned)',
+        },
+      },
+      required: ['summary', 'category'],
+    },
+  },
+  {
+    name: 'upsert_lorebook_entry',
+    description:
+      'Create or update an entry in the lorebook / journal with keywords and reference content.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: {
+          type: Type.STRING,
+          description: 'Title or topic of the lorebook entry',
+        },
+        keywords: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: 'Search keywords that trigger this lorebook entry',
+        },
+        content: {
+          type: Type.STRING,
+          description: 'Detailed lorebook knowledge or reference text',
+        },
+        pinned_always: {
+          type: Type.BOOLEAN,
+          description: 'Whether this entry is always pinned into context (default false)',
+        },
+        scope: {
+          type: Type.STRING,
+          description: '"soul" for this Soul only, or "global" across all Souls (default "soul")',
+        },
+      },
+      required: ['title', 'keywords', 'content'],
+    },
+  },
+]);
+
+export interface SoulSelfActionEvent {
+  type: 'schedule_created' | 'memory_pinned' | 'lorebook_updated';
+  label: string;
+}
+
+export async function executeSoulSelfToolCall(params: {
+  userId: string;
+  soulId?: string;
+  toolName: string;
+  args: Record<string, unknown>;
+  supabaseAdmin?: ReturnType<typeof getSupabaseAdminClient>;
+  defaultTimeZone?: string;
+}): Promise<{
+  result: Record<string, unknown>;
+  actionEvent: SoulSelfActionEvent;
+}> {
+  const supabaseAdmin = params.supabaseAdmin ?? getSupabaseAdminClient();
+  if (!supabaseAdmin) {
+    throw new Error('Server Supabase admin client is not configured.');
+  }
+  const userId = String(params.userId || '').trim();
+  const soulId = String(params.soulId || '').trim();
+  const args = params.args || {};
+
+  if (params.toolName === 'create_soul_schedule') {
+    if (!soulId) {
+      throw new Error('An active Soul is required to create a scheduled wake-up.');
+    }
+    const label = String(args.label || 'Scheduled Check-In').trim().slice(0, 80) || 'Scheduled Check-In';
+    const cronType = normalizeScheduleCronType(args.cron_type);
+    const timeOfDay = normalizeTimeOfDay(args.time_of_day);
+    if (!timeOfDay) {
+      throw new Error('time_of_day must be in 24-hour "HH:MM" format.');
+    }
+
+    let timezone = '';
+    if (typeof args.timezone === 'string' && args.timezone.trim()) {
+      timezone = normalizeValidTimezone(args.timezone);
+    } else {
+      try {
+        const { data: latestSched } = await supabaseAdmin
+          .from('soul_schedules')
+          .select('timezone')
+          .eq('user_id', userId)
+          .order('created_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (latestSched && typeof (latestSched as { timezone?: unknown }).timezone === 'string') {
+          timezone = normalizeValidTimezone((latestSched as { timezone: string }).timezone);
+        }
+      } catch {
+        // fallback below
+      }
+      if (!timezone) {
+        timezone = normalizeValidTimezone(params.defaultTimeZone || 'UTC');
+      }
+    }
+
+    const prompt = String(args.prompt || '').trim().slice(0, 2000);
+    const includeWorkspaceContext = args.include_workspace_context !== false;
+    const voiceNoteEnabled = Boolean(args.voice_note_enabled);
+    const id = `sched_${crypto.randomUUID()}`;
+    const nextRunAt = computeNextRunAt(timeOfDay, cronType, timezone).toISOString();
+
+    const { data, error } = await supabaseAdmin
+      .from('soul_schedules')
+      .insert({
+        id,
+        user_id: userId,
+        soul_id: soulId,
+        label,
+        time_of_day: timeOfDay,
+        cron_type: cronType,
+        timezone,
+        prompt,
+        include_workspace_context: includeWorkspaceContext,
+        voice_note_enabled: voiceNoteEnabled,
+        enabled: true,
+        next_run_at: nextRunAt,
+      })
+      .select('*')
+      .single();
+
+    if (error || !data) {
+      throw new Error(error?.message || 'Failed to save scheduled wake-up.');
+    }
+
+    return {
+      result: {
+        ok: true,
+        schedule: mapScheduleRowToApi(data as Record<string, unknown>),
+      },
+      actionEvent: {
+        type: 'schedule_created',
+        label: `${label} (${timeOfDay})`,
+      },
+    };
+  }
+
+  if (params.toolName === 'pin_memory') {
+    if (!soulId) {
+      throw new Error('An active Soul is required to pin a memory.');
+    }
+    const summary = String(args.summary || '').trim().slice(0, 500);
+    if (!summary) {
+      throw new Error('Memory summary cannot be empty.');
+    }
+    const rawCat = String(args.category || 'fact').trim().toLowerCase();
+    const category: MemoryCategory =
+      rawCat === 'episode' || rawCat === 'preference' || rawCat === 'relationship'
+        ? rawCat
+        : 'fact';
+    const rawImp = Number(args.importance);
+    const importance: 1 | 2 | 3 = rawImp === 1 || rawImp === 2 || rawImp === 3 ? rawImp : 3;
+    const id = `mem_${crypto.randomUUID()}`;
+    const nowIso = new Date().toISOString();
+
+    const { data, error } = await supabaseAdmin
+      .from('memories')
+      .insert({
+        id,
+        user_id: userId,
+        soul_id: soulId,
+        summary,
+        category,
+        tier: 'long',
+        importance,
+        pinned: true,
+        created_at: nowIso,
+        updated_at: nowIso,
+      })
+      .select('*')
+      .single();
+
+    if (error) {
+      throw new Error(error.message || 'Failed to pin memory.');
+    }
+
+    return {
+      result: {
+        ok: true,
+        memory: data || {
+          id,
+          soul_id: soulId,
+          summary,
+          category,
+          tier: 'long',
+          importance,
+          pinned: true,
+        },
+      },
+      actionEvent: {
+        type: 'memory_pinned',
+        label: summary.length > 52 ? `${summary.slice(0, 49)}...` : summary,
+      },
+    };
+  }
+
+  if (params.toolName === 'upsert_lorebook_entry') {
+    const title = String(args.title || '').trim().slice(0, 120);
+    const content = String(args.content || '').trim().slice(0, 8000);
+    if (!title || !content) {
+      throw new Error('Lorebook title and content are required.');
+    }
+    const keywords = Array.isArray(args.keywords)
+      ? args.keywords
+          .map((k) => String(k || '').trim())
+          .filter(Boolean)
+          .slice(0, 24)
+      : [];
+    const pinnedAlways = Boolean(args.pinned_always);
+    const scope = String(args.scope || 'soul').trim().toLowerCase() === 'global' ? 'global' : 'soul';
+    const effectiveSoulId = scope === 'global' ? null : soulId || null;
+    const nowIso = new Date().toISOString();
+
+    let existingQuery = supabaseAdmin
+      .from('journals')
+      .select('*')
+      .eq('user_id', userId);
+    existingQuery = effectiveSoulId
+      ? existingQuery.eq('soul_id', effectiveSoulId)
+      : existingQuery.is('soul_id', null);
+
+    const { data: existingRows } = await existingQuery;
+    const matched = Array.isArray(existingRows)
+      ? existingRows.find(
+          (row: Record<string, unknown>) =>
+            String(row.title || '').trim().toLowerCase() === title.toLowerCase()
+        )
+      : undefined;
+
+    if (matched && typeof (matched as { id?: unknown }).id === 'string') {
+      const existingId = String((matched as { id: string }).id);
+      const { data: updatedRow, error: updErr } = await supabaseAdmin
+        .from('journals')
+        .update({
+          keywords,
+          content,
+          pinned_always: pinnedAlways,
+          updated_at: nowIso,
+        })
+        .eq('id', existingId)
+        .eq('user_id', userId)
+        .select('*')
+        .single();
+
+      if (updErr) {
+        throw new Error(updErr.message || 'Failed to update lorebook entry.');
+      }
+
+      return {
+        result: {
+          ok: true,
+          updated: true,
+          entry: updatedRow || {
+            id: existingId,
+            soul_id: effectiveSoulId,
+            title,
+            keywords,
+            content,
+            pinned_always: pinnedAlways,
+          },
+        },
+        actionEvent: {
+          type: 'lorebook_updated',
+          label: title,
+        },
+      };
+    }
+
+    const newId = `jour_${crypto.randomUUID()}`;
+    const { data: insertedRow, error: insErr } = await supabaseAdmin
+      .from('journals')
+      .insert({
+        id: newId,
+        user_id: userId,
+        soul_id: effectiveSoulId,
+        title,
+        keywords,
+        content,
+        pinned_always: pinnedAlways,
+        created_at: nowIso,
+        updated_at: nowIso,
+      })
+      .select('*')
+      .single();
+
+    if (insErr) {
+      throw new Error(insErr.message || 'Failed to create lorebook entry.');
+    }
+
+    return {
+      result: {
+        ok: true,
+        updated: false,
+        entry: insertedRow || {
+          id: newId,
+          soul_id: effectiveSoulId,
+          title,
+          keywords,
+          content,
+          pinned_always: pinnedAlways,
+        },
+      },
+      actionEvent: {
+        type: 'lorebook_updated',
+        label: title,
+      },
+    };
+  }
+
+  throw new Error(`Unsupported Soul tool: ${params.toolName}`);
+}
+
 export interface GroundedWebSource {
   title: string;
   url: string;
@@ -812,9 +1211,75 @@ export async function executeWebSearch(
 
 export async function executeReadUrl(
   rawUrl: string,
-  fetchFn: typeof fetch = fetch
+  fetchFn: typeof fetch = fetch,
+  aiClient?: { models: { generateContent: (params: any) => Promise<any> } } | GoogleGenAI
 ): Promise<{ title: string; url: string; content: string }> {
   let currentUrl = validateExternalHttpUrl(rawUrl);
+
+  // Upgrade 4: YouTube link comprehension
+  const ytMatch = currentUrl.toString().match(
+    /(?:youtube\.com\/(?:watch\?.*v=|shorts\/|live\/)|youtu\.be\/|m\.youtube\.com\/(?:watch\?.*v=|shorts\/))([a-zA-Z0-9_-]{11})/i
+  );
+  if (ytMatch) {
+    const videoId = ytMatch[1];
+    const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const targetAi = aiClient || ai;
+
+    if (targetAi && (Boolean(aiClient) || Boolean(process.env.GEMINI_API_KEY))) {
+      try {
+        const ytResp = await targetAi.models.generateContent({
+          model: 'gemini-2.5-flash-lite',
+          contents: [
+            {
+              fileData: {
+                fileUri: canonicalUrl,
+                mimeType: 'video/mp4',
+              },
+            },
+            {
+              text: "Analyze this YouTube video. Provide: 1. Video title and creator/channel name. 2. Key timestamps and chapter breakdown. 3. Detailed summary and core takeaways of the video's content and spoken dialogue.",
+            },
+          ],
+        });
+        const ytText = extractResponseText(ytResp).trim();
+        if (ytText) {
+          const titleMatch = ytText.match(/^(?:Title:\s*|#\s*)?([^\n]+)/i);
+          const title = titleMatch ? titleMatch[1].replace(/^[#*\s]+|[#*\s]+$/g, '') : `YouTube Video (${videoId})`;
+          return {
+            title,
+            url: canonicalUrl,
+            content: ytText.slice(0, 8000),
+          };
+        }
+      } catch {
+        // Native fileData inspection failed; proceed to oEmbed fallback
+      }
+    }
+
+    // OEmbed fallback for video title and creator
+    try {
+      const oembedResp = await fetchFn(
+        `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`,
+        {
+          headers: { 'User-Agent': 'Mozilla/5.0 (compatible; SoulEngineReader/1.0)' },
+          signal: AbortSignal.timeout(6000),
+        }
+      );
+      if (oembedResp.ok) {
+        const oembed = (await oembedResp.json()) as { title?: string; author_name?: string };
+        const title = oembed.title || `YouTube Video (${videoId})`;
+        const author = oembed.author_name || 'YouTube Creator';
+        return {
+          title: `${title} - ${author}`,
+          url: canonicalUrl,
+          content: `YouTube Video: "${title}" by ${author}.\nURL: ${canonicalUrl}\nNote: Video metadata retrieved successfully.`,
+        };
+      }
+    } catch {
+      // Continue to standard web fetch
+    }
+  }
+
   const timeoutSignal = AbortSignal.timeout(8000);
   let resp: Response | null = null;
 
@@ -928,6 +1393,118 @@ export function appendVocalDeliveryDirectionBlock(
   return [trimmedBase, lines.join('\n')].filter(Boolean).join('\n\n');
 }
 
+export const SANITIZED_LIVE_CALL_TOOL_DECLARATIONS = sanitizeFunctionDeclarations([
+  {
+    name: 'web_search',
+    description:
+      'Search the live web using Google Search for real-time news, facts, weather, release dates, documentation, or current information.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description: 'Concise search query to run against live Google Search.',
+        },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'read_url',
+    description:
+      'Read a public web page or summarize a YouTube video link.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        url: {
+          type: Type.STRING,
+          description: 'Full public http:// or https:// URL to fetch and read.',
+        },
+      },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'pin_memory',
+    description:
+      'Permanently pin a key fact, preference, relationship milestone, or episode into durable memory.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        summary: { type: Type.STRING, description: 'Concise summary of the memory to retain' },
+        category: {
+          type: Type.STRING,
+          description: 'Category: "fact", "episode", "preference", or "relationship"',
+        },
+        importance: { type: Type.INTEGER, description: 'Importance from 1 to 3 (default 3)' },
+      },
+      required: ['summary', 'category'],
+    },
+  },
+  {
+    name: 'create_soul_schedule',
+    description:
+      'Schedule a proactive autonomous wake-up or check-in for this Soul at a specific time of day.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        label: { type: Type.STRING, description: 'Short label for the schedule' },
+        cron_type: {
+          type: Type.STRING,
+          description: 'Recurrence: "daily", "weekdays", "weekends", or "once"',
+        },
+        time_of_day: { type: Type.STRING, description: '24-hour time in "HH:MM" format' },
+        timezone: { type: Type.STRING, description: 'Optional IANA timezone' },
+        prompt: { type: Type.STRING, description: 'Directive for what to say when waking up' },
+        voice_note_enabled: {
+          type: Type.BOOLEAN,
+          description: 'Whether to deliver as a spoken audio voice note (default false)',
+        },
+      },
+      required: ['label', 'cron_type', 'time_of_day', 'prompt'],
+    },
+  },
+  {
+    name: 'list_unread_emails',
+    description:
+      'List recent unread or matching emails from the user Gmail inbox.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description: 'Gmail search query (default "is:unread in:inbox")',
+        },
+        maxResults: { type: Type.INTEGER, description: 'Max threads to return (default 8)' },
+      },
+    },
+  },
+  {
+    name: 'gmail_get_thread',
+    description: 'Read full messages inside a Gmail thread by threadId.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        threadId: { type: Type.STRING, description: 'Gmail thread ID to read' },
+      },
+      required: ['threadId'],
+    },
+  },
+  {
+    name: 'list_upcoming_events',
+    description: 'List upcoming Google Calendar events for the user.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        startTime: { type: Type.STRING, description: 'Optional ISO start bound' },
+        endTime: { type: Type.STRING, description: 'Optional ISO end bound' },
+        query: { type: Type.STRING, description: 'Optional text filter' },
+        maxResults: { type: Type.INTEGER, description: 'Max events to return (default 10)' },
+      },
+    },
+  },
+]);
+
 export function buildLiveCallSessionConfig(params: {
   voiceName?: string;
   systemInstruction: string;
@@ -935,6 +1512,7 @@ export function buildLiveCallSessionConfig(params: {
   vocalDelivery?: string;
   cadence?: unknown;
   cadenceNotes?: string;
+  tools?: Array<Record<string, unknown>>;
 }) {
   const resolvedVoice = resolveLiveVoiceName(params.voiceName);
   const effectiveVocalStyle = (params.vocalStyle || params.vocalDelivery || '').trim();
@@ -958,6 +1536,7 @@ export function buildLiveCallSessionConfig(params: {
       },
     },
     systemInstruction: finalSystemInstruction,
+    ...(params.tools && params.tools.length > 0 ? { tools: params.tools } : {}),
   };
 }
 
@@ -1044,6 +1623,7 @@ export interface SoulEngineAppOptions {
   ttsAiClient?: { models: GoogleGenAI['models'] };
   fetchFn?: typeof fetch;
   cloudflareConfig?: { accountId?: string; apiToken?: string };
+  supabaseAdmin?: ReturnType<typeof getSupabaseAdminClient>;
 }
 
 const CF_FLUX_2_DEV_MODEL = '@cf/black-forest-labs/flux-2-dev';
@@ -1592,6 +2172,9 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
         ? normalizedReqModel
         : DEFAULT_CHAT_MODEL;
     const verifiedUserId = String(res.locals.verifiedUserId || '');
+    const rawTargetSoulId = (req.body as { soulId?: unknown })?.soulId;
+    const targetSoulId = typeof rawTargetSoulId === 'string' ? rawTargetSoulId.trim() : '';
+    const selfDeclarations = verifiedUserId ? SANITIZED_SOUL_SELF_TOOL_DECLARATIONS : [];
     const workspaceDeclarations = verifiedUserId
       ? [
           ...(workspaceTools?.gmail !== false ? SANITIZED_GMAIL_DECLARATIONS : []),
@@ -1600,25 +2183,30 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
         ]
       : [];
     const baseTools: Array<Record<string, unknown>> =
-      workspaceDeclarations.length > 0
-        ? [{ functionDeclarations: workspaceDeclarations }]
+      [...workspaceDeclarations, ...selfDeclarations].length > 0
+        ? [{ functionDeclarations: [...workspaceDeclarations, ...selfDeclarations] }]
         : [];
     const webDeclarations = webSearchEnabled
       ? SANITIZED_WEB_TOOL_DECLARATIONS
       : hasUrls
         ? SANITIZED_READ_URL_DECLARATION
         : [];
-    const combinedDeclarations = [...webDeclarations, ...workspaceDeclarations];
+    const combinedDeclarations = [...webDeclarations, ...workspaceDeclarations, ...selfDeclarations];
     const tools: Array<Record<string, unknown>> =
       combinedDeclarations.length > 0
         ? [{ functionDeclarations: combinedDeclarations }]
         : [];
 
+    const actionEvents: Array<{
+      type: 'schedule_created' | 'memory_pinned' | 'lorebook_updated';
+      label: string;
+    }> = [];
+
     const clockContextRule = clientTimeContext?.localDate
       ? `\n\n[CURRENT LOCAL CLOCK]\nDate: ${clientTimeContext.localDate} (${clientTimeContext.dayOfWeek || ''})\nTime: ${clientTimeContext.localTime || ''}\nTimezone: ${clientTimeContext.timeZone || 'UTC'}\nUse this exact local clock to resolve relative dates ("today", "tomorrow", "this Friday") without guessing.`
       : '';
     const gmailSystemRule = verifiedUserId
-      ? '\n\n[GMAIL RULES]\nAlways hydrate full message bodies via gmail_get_thread before quoting email details, and keep outbound emails clean plain text unless HTML is requested.\n\n[SCHEDULE & TASKS RULES]\nSeparate time-blocked meetings (Google Calendar) from actionable to-dos/deadlines (Google Tasks). Whenever asked "what\'s on my schedule/plate today?", query BOTH calendar_list_events and tasks_list_tasks.'
+      ? '\n\n[GMAIL RULES]\nAlways hydrate full message bodies via gmail_get_thread before quoting email details, and keep outbound emails clean plain text unless HTML is requested.\n\n[SCHEDULE & TASKS RULES]\nSeparate time-blocked meetings (Google Calendar) from actionable to-dos/deadlines (Google Tasks). Whenever asked "what\'s on my schedule/plate today?", query BOTH calendar_list_events and tasks_list_tasks.\n\n[SOUL DIRECT ACTIONS]\nYou have direct access to manage your own schedules, memories, and lorebook:\n- When asked to wake up, check in, or remind the user at a time, call `create_soul_schedule`.\n- When the user shares an important fact, preference, or asks you to remember something permanently, call `pin_memory`.\n- When defining a topic or lorebook note, call `upsert_lorebook_entry`.'
       : '';
     const effectiveSystemInstruction = systemInstruction
       ? `${systemInstruction}${clockContextRule}${gmailSystemRule}`
@@ -1774,7 +2362,8 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
               if (fc.name === 'read_url') {
                 const readRes = await executeReadUrl(
                   String(fc.args?.url || ''),
-                  activeFetch
+                  activeFetch,
+                  activeAi
                 );
                 if (readRes.url && !sourceMap.has(readRes.url)) {
                   sourceMap.set(readRes.url, {
@@ -1790,6 +2379,29 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
                   functionResponse: {
                     name: fc.name,
                     response: wrapFunctionResponsePayload(readRes),
+                  },
+                };
+              }
+
+              if (
+                fc.name === 'create_soul_schedule' ||
+                fc.name === 'pin_memory' ||
+                fc.name === 'upsert_lorebook_entry'
+              ) {
+                const selfOutcome = await executeSoulSelfToolCall({
+                  userId: verifiedUserId,
+                  soulId: targetSoulId,
+                  toolName: fc.name,
+                  args: fc.args || {},
+                  supabaseAdmin: options?.supabaseAdmin,
+                  defaultTimeZone: clientTimeContext?.timeZone,
+                });
+                actionEvents.push(selfOutcome.actionEvent);
+                sendEvent({ actionEvents: [...actionEvents] });
+                return {
+                  functionResponse: {
+                    name: fc.name,
+                    response: wrapFunctionResponsePayload(selfOutcome.result),
                   },
                 };
               }
@@ -1986,6 +2598,7 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
     sendEvent({
       done: true,
       ...(collectedSources.length > 0 ? { sources: collectedSources } : {}),
+      ...(actionEvents.length > 0 ? { actionEvents } : {}),
     });
     if (!res.writableEnded) res.end();
   } catch (err) {
@@ -2001,6 +2614,7 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
 
 // 2. Multi-Tier Memory Consolidation & Cumulative 6-Layer Mind Map Synthesis
 app.post('/api/memory/consolidate', aiRateLimit, async (req, res) => {
+  let ac: AbortController | null = null;
   try {
     if (!(await enforceSoulOwnership(req, res))) {
       return;
@@ -2043,9 +2657,9 @@ app.post('/api/memory/consolidate', aiRateLimit, async (req, res) => {
     }
 
     const shouldCascade = Array.isArray(mediumMemoriesToCascade) && mediumMemoriesToCascade.length >= 4;
-    const ac = new AbortController();
+    ac = new AbortController();
     res.on('close', () => {
-      if (!res.writableEnded) ac.abort();
+      if (!res.writableEnded) ac?.abort();
     });
 
     const response = await generateBackgroundWithFallback(
@@ -2189,6 +2803,12 @@ ${recentTranscript}`,
       mindMapPatch: sanitizedPatch,
     });
   } catch (err) {
+    if (isAbortError(err) || ac?.signal.aborted || res.destroyed || res.writableEnded) {
+      if (!res.headersSent && !res.writableEnded) {
+        res.status(499).json({ error: 'This operation was aborted' });
+      }
+      return;
+    }
     const status = (err as { status?: number }).status || formatApiError(err).status || 502;
     const message = err instanceof Error ? err.message : formatApiError(err).message || 'Memory consolidation failed';
     console.error(`[API Error] /api/memory/consolidate failed with status ${status}: ${message}`);
@@ -2243,6 +2863,7 @@ app.post('/api/memory/graduate', aiRateLimit, async (req, res) => {
 
 // 2b. Autonomous Post-Turn Living Tracker, Mind Map & Event Pruning (High-RPD Lite Model)
 app.post(['/api/ai/extract', '/api/memory/post-turn-extract'], aiRateLimit, async (req, res) => {
+  let ac: AbortController | null = null;
   try {
     if (!(await enforceSoulOwnership(req, res))) {
       return;
@@ -2293,9 +2914,9 @@ app.post(['/api/ai/extract', '/api/memory/post-turn-extract'], aiRateLimit, asyn
       return;
     }
 
-    const ac = new AbortController();
+    ac = new AbortController();
     res.on('close', () => {
-      if (!res.writableEnded) ac.abort();
+      if (!res.writableEnded) ac?.abort();
     });
 
     const eventsList =
@@ -2430,6 +3051,12 @@ Instructions:
 
     res.json(normalizePostTurnExtractionResult(parsed));
   } catch (err) {
+    if (isAbortError(err) || ac?.signal.aborted || res.destroyed || res.writableEnded) {
+      if (!res.headersSent && !res.writableEnded) {
+        res.status(499).json({ error: 'This operation was aborted' });
+      }
+      return;
+    }
     const rawStatus = (err as { status?: number }).status || formatApiError(err).status || 502;
     const status = rawStatus === 400 ? 502 : rawStatus;
     const message = err instanceof Error ? err.message : formatApiError(err).message || 'Post-turn extraction failed';
@@ -5954,6 +6581,7 @@ app.post('/api/schedules', async (req, res) => {
     const timezone = normalizeValidTimezone(body.timezone);
     const prompt = String(body.prompt || '').trim().slice(0, 2000);
     const includeWorkspaceContext = Boolean(body.includeWorkspaceContext);
+    const voiceNoteEnabled = Boolean(body.voiceNoteEnabled ?? body.voice_note_enabled);
     const enabled = body.enabled !== false;
 
     if (!soulId || !label || !timeOfDay) {
@@ -5976,6 +6604,7 @@ app.post('/api/schedules', async (req, res) => {
         timezone,
         prompt,
         include_workspace_context: includeWorkspaceContext,
+        voice_note_enabled: voiceNoteEnabled,
         enabled,
         next_run_at: nextRunAt,
       })
@@ -6046,6 +6675,12 @@ app.patch('/api/schedules/:id', async (req, res) => {
       body.includeWorkspaceContext !== undefined
         ? Boolean(body.includeWorkspaceContext)
         : Boolean(existing.include_workspace_context);
+    const voiceNoteEnabled =
+      body.voiceNoteEnabled !== undefined
+        ? Boolean(body.voiceNoteEnabled)
+        : body.voice_note_enabled !== undefined
+          ? Boolean(body.voice_note_enabled)
+          : Boolean(existing.voice_note_enabled);
     const enabled =
       body.enabled !== undefined ? Boolean(body.enabled) : Boolean(existing.enabled);
 
@@ -6065,6 +6700,7 @@ app.patch('/api/schedules/:id', async (req, res) => {
         timezone,
         prompt,
         include_workspace_context: includeWorkspaceContext,
+        voice_note_enabled: voiceNoteEnabled,
         enabled,
         next_run_at: nextRunAt,
       })
@@ -6143,6 +6779,7 @@ app.post('/api/schedules/:id/run-now', aiRateLimit, async (req, res) => {
       row as SoulScheduleDbRow,
       {
         ai: activeAi,
+        ttsAi: activeTtsAi,
         supabaseAdmin,
         webPushModule: webPush,
         vapidConfigured: Boolean(vapidKeys.publicKey && vapidKeys.privateKey),
@@ -6153,12 +6790,144 @@ app.post('/api/schedules/:id/run-now', aiRateLimit, async (req, res) => {
     res.json({
       ok: true,
       message: result.messageText,
+      pushSent: result.pushSent,
+      ...(result.voiceNote ? { voiceNote: result.voiceNote } : {}),
       schedule: result.updatedSchedule
         ? mapScheduleRowToApi(result.updatedSchedule as unknown as Record<string, unknown>)
         : undefined,
     });
   } catch (err) {
     res.status(500).json({ error: sanitizeErrorMessage(err) });
+  }
+});
+
+// 21. Live Voice Call Server-Side Tool Execution
+app.post('/api/live/tool-execute', aiRateLimit, async (req, res) => {
+  try {
+    if (!(await enforceSoulOwnership(req, res))) {
+      return;
+    }
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
+    const body = (req.body || {}) as {
+      soulId?: unknown;
+      toolName?: unknown;
+      args?: unknown;
+      timeZone?: unknown;
+    };
+    const toolName = String(body.toolName || '').trim();
+    const soulId = typeof body.soulId === 'string' ? body.soulId.trim() : '';
+    const args =
+      body.args && typeof body.args === 'object' && !Array.isArray(body.args)
+        ? (body.args as Record<string, unknown>)
+        : {};
+    const timeZone = typeof body.timeZone === 'string' ? body.timeZone.trim() : undefined;
+
+    if (!toolName) {
+      res.status(400).json({ error: 'toolName is required.' });
+      return;
+    }
+
+    if (toolName === 'web_search') {
+      const searchRes = await executeWebSearch(activeAi, String(args.query || ''));
+      res.json({ ok: true, result: searchRes });
+      return;
+    }
+
+    if (toolName === 'read_url') {
+      const readRes = await executeReadUrl(String(args.url || ''), activeFetch, activeAi);
+      res.json({ ok: true, result: readRes });
+      return;
+    }
+
+    if (toolName === 'pin_memory' || toolName === 'create_soul_schedule') {
+      const selfOutcome = await executeSoulSelfToolCall({
+        userId: verifiedUserId,
+        soulId,
+        toolName,
+        args,
+        supabaseAdmin: options?.supabaseAdmin,
+        defaultTimeZone: timeZone,
+      });
+      res.json({
+        ok: true,
+        result: selfOutcome.result,
+        actionEvent: selfOutcome.actionEvent,
+      });
+      return;
+    }
+
+    if (toolName === 'list_unread_emails' || toolName === 'gmail_search_threads' || toolName === 'gmail_get_thread') {
+      const scopeTool = toolName === 'list_unread_emails' ? 'gmail_search_threads' : toolName;
+      const scopeCheck = await checkWorkspaceScopesForTool(verifiedUserId, scopeTool);
+      if (!scopeCheck.ok) {
+        res.status(403).json({
+          ok: false,
+          error: 'Gmail is not connected or needs updated permissions.',
+          reconnectCard: scopeCheck.card,
+        });
+        return;
+      }
+      const gmailArgs =
+        toolName === 'list_unread_emails'
+          ? {
+              query: String(args.query || 'is:unread in:inbox'),
+              maxResults: Number(args.maxResults) || 8,
+            }
+          : args;
+      const result = await handleGmailToolCall(verifiedUserId, scopeTool, gmailArgs);
+      res.json({ ok: true, result });
+      return;
+    }
+
+    if (toolName === 'list_upcoming_events' || toolName === 'calendar_list_events' || toolName === 'calendar_list_calendars') {
+      const scopeTool = toolName === 'list_upcoming_events' ? 'calendar_list_events' : toolName;
+      const scopeCheck = await checkWorkspaceScopesForTool(verifiedUserId, scopeTool);
+      if (!scopeCheck.ok) {
+        res.status(403).json({
+          ok: false,
+          error: 'Google Calendar is not connected or needs updated permissions.',
+          reconnectCard: scopeCheck.card,
+        });
+        return;
+      }
+      const calArgs =
+        toolName === 'list_upcoming_events'
+          ? {
+              startTime: typeof args.startTime === 'string' && args.startTime ? args.startTime : new Date().toISOString(),
+              endTime:
+                typeof args.endTime === 'string' && args.endTime
+                  ? args.endTime
+                  : new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
+              ...(typeof args.query === 'string' && args.query ? { query: args.query } : {}),
+              maxResults: Number(args.maxResults) || 10,
+            }
+          : args;
+      const result = await handleCalendarToolCall(verifiedUserId, scopeTool, calArgs, timeZone);
+      res.json({ ok: true, result });
+      return;
+    }
+
+    if (toolName === 'tasks_list_tasks') {
+      const scopeCheck = await checkWorkspaceScopesForTool(verifiedUserId, 'tasks_list_tasks');
+      if (!scopeCheck.ok) {
+        res.status(403).json({
+          ok: false,
+          error: 'Google Tasks is not connected.',
+          reconnectCard: scopeCheck.card,
+        });
+        return;
+      }
+      const result = await handleTasksToolCall(verifiedUserId, 'tasks_list_tasks', args);
+      res.json({ ok: true, result });
+      return;
+    }
+
+    res.status(400).json({ error: `Unsupported live tool: ${toolName}` });
+  } catch (err) {
+    const status = (err as { status?: number }).status || 500;
+    res.status(status >= 400 && status < 600 ? status : 500).json({
+      error: sanitizeErrorMessage(err, 'Live tool execution failed.'),
+    });
   }
 });
 
@@ -6265,9 +7034,12 @@ export function attachLiveCallHandlers(
     let startedUpstream = false;
 
     const pendingPayloads: Array<{
+      type?: string;
       audio?: string;
+      video?: string;
       language?: string;
       textPrompt?: string;
+      functionResponses?: unknown[];
     }> = [];
 
     let activeSoulId = initialSoulId;
@@ -6287,6 +7059,7 @@ export function attachLiveCallHandlers(
         custom ||
           `You are ${activeSoulName}, on a real-time live voice call with ${activeUserName}. Context: ${initialBackstory.slice(0, 600)}`,
         `LIVE CALL RULES: Speak naturally like a real person on a voice call—warm, spontaneous, expressive, concise spoken turns, and respond smoothly when interrupted.`,
+        `LIVE TOOLS & VISION: When asked for live facts, links/YouTube URLs, saving a memory, creating a scheduled wake-up, or checking unread emails / upcoming calendar events, call the appropriate function tool. If the user shares their camera or screen, you receive live video frames and can comment on what you see naturally.`,
         `Primary spoken language right now: ${lang}. Switch seamlessly if asked.`,
       ].join('\n');
     };
@@ -6301,14 +7074,30 @@ export function attachLiveCallHandlers(
       }).systemInstruction;
 
     const forwardPayloadToSession = (msg: {
+      type?: string;
       audio?: string;
+      video?: string;
       language?: string;
       textPrompt?: string;
+      functionResponses?: unknown[];
     }) => {
       if (!session || closed) return;
       if (msg.audio) {
         session.sendRealtimeInput({
           audio: { data: msg.audio, mimeType: 'audio/pcm;rate=16000' },
+        });
+      }
+      if (typeof msg.video === 'string' && msg.video.trim()) {
+        const cleanVideoB64 = msg.video.replace(/^data:image\/[^;]+;base64,/i, '').trim();
+        if (cleanVideoB64 && cleanVideoB64.length <= 2_800_000) {
+          session.sendRealtimeInput({
+            video: { data: cleanVideoB64, mimeType: 'image/jpeg' },
+          });
+        }
+      }
+      if (msg.type === 'toolResponse' && Array.isArray(msg.functionResponses) && msg.functionResponses.length > 0) {
+        session.sendToolResponse({
+          functionResponses: msg.functionResponses as any,
         });
       }
       if (msg.language) {
@@ -6386,6 +7175,7 @@ export function attachLiveCallHandlers(
               vocalStyle: activeVocalStyle,
               cadence: activeCadence,
               cadenceNotes: activeCadenceNotes,
+              tools: [{ functionDeclarations: SANITIZED_LIVE_CALL_TOOL_DECLARATIONS }],
             }),
             callbacks: {
               onopen: () => {
@@ -6402,6 +7192,9 @@ export function attachLiveCallHandlers(
                   if (part.inlineData?.data) {
                     clientWs.send(JSON.stringify({ audio: part.inlineData.data }));
                   }
+                }
+                if (message.toolCall?.functionCalls && message.toolCall.functionCalls.length > 0) {
+                  clientWs.send(JSON.stringify({ toolCall: message.toolCall }));
                 }
                 if (content?.interrupted) {
                   clientWs.send(JSON.stringify({ interrupted: true }));
@@ -6544,6 +7337,7 @@ export function attachLiveCallHandlers(
           audio?: string;
           video?: string;
           textPrompt?: string;
+          functionResponses?: unknown[];
         };
 
         if (msg.type === 'init' && !startedUpstream) {
@@ -6877,6 +7671,8 @@ async function startServer() {
     });
     startScheduledWakeupLoop({
       ai,
+      ttsAi,
+      decisionsAi,
       webPushModule: webPush,
       vapidConfigured: Boolean(vapidKeys.publicKey && vapidKeys.privateKey),
     });
@@ -6898,6 +7694,7 @@ export interface SoulScheduleDbRow {
   timezone: string;
   prompt: string;
   include_workspace_context: boolean;
+  voice_note_enabled?: boolean;
   enabled: boolean;
   last_run_at: string | null;
   next_run_at: string;
@@ -6946,6 +7743,7 @@ function mapScheduleRowToApi(row: Record<string, unknown>) {
     timezone: String(row.timezone || 'UTC'),
     prompt: String(row.prompt || ''),
     includeWorkspaceContext: Boolean(row.include_workspace_context),
+    voiceNoteEnabled: Boolean(row.voice_note_enabled),
     enabled: Boolean(row.enabled),
     lastRunAt: row.last_run_at ? String(row.last_run_at) : null,
     nextRunAt: String(row.next_run_at || ''),
@@ -7161,6 +7959,7 @@ export async function executeScheduledWakeupRow(
   schedule: SoulScheduleDbRow,
   deps: {
     ai: { models: { generateContent: (params: any) => Promise<any> } } | GoogleGenAI;
+    ttsAi?: { models: { generateContent: (params: any) => Promise<any> } } | GoogleGenAI;
     supabaseAdmin: NonNullable<ReturnType<typeof getSupabaseAdminClient>>;
     webPushModule: {
       sendNotification: (sub: webPush.PushSubscription, data?: string | Buffer | null) => Promise<unknown>;
@@ -7172,6 +7971,13 @@ export async function executeScheduledWakeupRow(
 ): Promise<{
   messageText: string;
   updatedSchedule?: SoulScheduleDbRow;
+  pushSent: number;
+  voiceNote?: {
+    audioUrl: string;
+    durationSec: number;
+    transcript: string;
+    voiceName: string;
+  };
 }> {
   const now = deps.now ?? new Date();
   const nowIso = now.toISOString();
@@ -7326,7 +8132,98 @@ export async function executeScheduledWakeupRow(
     stripLeadingTimestampBracket(extractResponseText(aiResp).trim())
   ).trim();
 
+  let voiceNoteAttachment:
+    | {
+        audioUrl: string;
+        durationSec: number;
+        transcript: string;
+        voiceName: string;
+      }
+    | undefined;
+  let pushSent = 0;
+
   if (cleanText) {
+    const rawSoulVoice = typeof soulData.voiceName === 'string' ? soulData.voiceName.trim() : '';
+    const activeTtsClient = deps.ttsAi || ttsAi;
+    if (
+      Boolean(schedule.voice_note_enabled) &&
+      Boolean(rawSoulVoice) &&
+      (Boolean(process.env.GEMINI_API_KEY) || Boolean(deps.ttsAi))
+    ) {
+      try {
+        const chosenVoice = normalizeCoreVoice(rawSoulVoice);
+        const speechStyle = buildTtsStylePrompt({
+          voiceStyle: typeof soulData.voiceStyle === 'string' ? soulData.voiceStyle : undefined,
+          vocalDelivery:
+            typeof soulData.vocalDelivery === 'string' ? soulData.vocalDelivery : undefined,
+          clonedVoiceProfile:
+            typeof soulData.clonedVoiceProfile === 'string'
+              ? soulData.clonedVoiceProfile
+              : undefined,
+          voiceLanguage:
+            typeof soulData.voiceLanguage === 'string' ? soulData.voiceLanguage : undefined,
+        });
+
+        const synthResult = await executeLockedVoiceTtsWithFallback(
+          {
+            voiceName: chosenVoice,
+            speechStyle: speechStyle || undefined,
+            spokenText: cleanText.slice(0, 1800),
+          },
+          async ({ model: chosenModel, voiceName: lockedVoice, speechStyle: styleText, spokenText }) =>
+            activeTtsClient.models.generateContent({
+              model: chosenModel,
+              contents: [
+                {
+                  role: 'user',
+                  parts: buildTtsPromptParts(chosenModel, spokenText, styleText),
+                },
+              ],
+              config: {
+                abortSignal: AbortSignal.timeout(25000),
+                responseModalities: ['AUDIO'],
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: { voiceName: lockedVoice },
+                  },
+                },
+              },
+            }),
+          (resp) => Boolean(resp?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data)
+        );
+
+        const base64Audio =
+          synthResult.response?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+        if (base64Audio) {
+          const { buffer: wavBuffer } = ensureWavBuffer(base64Audio, 24000);
+          const pcmBytes = Math.max(0, wavBuffer.length - 44);
+          const durationSec = Math.max(1, Math.round(pcmBytes / (24000 * 2)));
+          const storagePath = `${schedule.user_id}/wakeups/${Date.now()}-${schedule.id}.wav`;
+          const storageBucket = deps.supabaseAdmin.storage?.from('soul-assets');
+          if (storageBucket) {
+            const { error: uploadErr } = await storageBucket.upload(storagePath, wavBuffer, {
+              contentType: 'audio/wav',
+              upsert: true,
+            });
+            if (!uploadErr) {
+              const { data: publicUrlData } = storageBucket.getPublicUrl(storagePath);
+              const publicUrl = String(publicUrlData?.publicUrl || '').trim();
+              if (publicUrl) {
+                voiceNoteAttachment = {
+                  audioUrl: publicUrl,
+                  durationSec,
+                  transcript: cleanText,
+                  voiceName: synthResult.voiceName,
+                };
+              }
+            }
+          }
+        }
+      } catch (voiceErr) {
+        console.warn('[ScheduledWakeup] Non-fatal voice note synthesis failure:', voiceErr);
+      }
+    }
+
     const msgId = `sched-msg-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
     const createdAtMs = Date.now();
     await deps.supabaseAdmin.from('messages').insert({
@@ -7335,6 +8232,13 @@ export async function executeScheduledWakeupRow(
       soul_id: schedule.soul_id,
       role: 'soul',
       content: cleanText,
+      ...(voiceNoteAttachment
+        ? {
+            voice_note: voiceNoteAttachment,
+            audio_url: voiceNoteAttachment.audioUrl,
+            audio_duration: Math.round(voiceNoteAttachment.durationSec),
+          }
+        : {}),
       data: {
         id: msgId,
         role: 'soul',
@@ -7342,6 +8246,12 @@ export async function executeScheduledWakeupRow(
         variants: [cleanText],
         activeVariantIndex: 0,
         createdAt: createdAtMs,
+        ...(voiceNoteAttachment
+          ? {
+              voiceNote: voiceNoteAttachment,
+              audioUrl: voiceNoteAttachment.audioUrl,
+            }
+          : {}),
       },
       created_at: new Date(createdAtMs).toISOString(),
     });
@@ -7372,6 +8282,7 @@ export async function executeScheduledWakeupRow(
             pRow.subscription as webPush.PushSubscription,
             pushPayload
           );
+          pushSent += 1;
         } catch (pushErr) {
           const status = extractHttpStatus(pushErr);
           if (status === 404 || status === 410) {
@@ -7386,13 +8297,19 @@ export async function executeScheduledWakeupRow(
     }
   }
 
-  return { messageText: cleanText, updatedSchedule };
+  return {
+    messageText: cleanText,
+    updatedSchedule,
+    pushSent,
+    ...(voiceNoteAttachment ? { voiceNote: voiceNoteAttachment } : {}),
+  };
 }
 
 let isScheduledWakeupRunning = false;
 
 export async function runScheduledWakeupCycle(deps: {
   ai: { models: { generateContent: (params: any) => Promise<any> } } | GoogleGenAI;
+  ttsAi?: { models: { generateContent: (params: any) => Promise<any> } } | GoogleGenAI;
   webPushModule: {
     sendNotification: (sub: webPush.PushSubscription, data?: string | Buffer | null) => Promise<unknown>;
   };
@@ -7422,6 +8339,7 @@ export async function runScheduledWakeupCycle(deps: {
     try {
       const res = await executeScheduledWakeupRow(row as SoulScheduleDbRow, {
         ai: deps.ai,
+        ttsAi: deps.ttsAi,
         supabaseAdmin,
         webPushModule: deps.webPushModule,
         vapidConfigured: deps.vapidConfigured,
@@ -7439,8 +8357,469 @@ export async function runScheduledWakeupCycle(deps: {
   return { checked: dueRows.length, executed };
 }
 
+const SENTINEL_USER_COOLDOWN_MS = 180_000;
+const sentinelLastRunByUser = new Map<string, number>();
+
+export function clearWorkspaceSentinelThrottleForTests() {
+  sentinelLastRunByUser.clear();
+}
+
+export interface WorkspaceSentinelDeps {
+  ai: { models: { generateContent: (params: any) => Promise<any> } } | GoogleGenAI;
+  decisionsAi?: {
+    decisions: {
+      create: (params: any) => Promise<any>;
+    };
+  } | GoogleGenAI;
+  webPushModule: {
+    sendNotification: (sub: webPush.PushSubscription, data?: string | Buffer | null) => Promise<unknown>;
+  };
+  vapidConfigured: boolean;
+  supabaseAdmin?: ReturnType<typeof getSupabaseAdminClient>;
+  getAccessToken?: (userId: string) => Promise<string | null>;
+  fetchFn?: typeof fetch;
+  now?: Date;
+}
+
+export async function runWorkspaceSentinelCycle(
+  deps: WorkspaceSentinelDeps
+): Promise<{ checkedUsers: number; notificationsSent: number }> {
+  const supabaseAdmin = deps.supabaseAdmin ?? getSupabaseAdminClient();
+  if (!supabaseAdmin) {
+    return { checkedUsers: 0, notificationsSent: 0 };
+  }
+
+  const now = deps.now ?? new Date();
+  const nowMs = now.getTime();
+  const activeFetchFn = deps.fetchFn || fetch;
+  const activeDecisionsClient = deps.decisionsAi ?? decisionsAi;
+
+  const { data: tokenRows, error: tokenErr } = await supabaseAdmin
+    .from('google_workspace_tokens')
+    .select('user_id');
+
+  if (tokenErr || !tokenRows || tokenRows.length === 0) {
+    return { checkedUsers: 0, notificationsSent: 0 };
+  }
+
+  const uniqueUserIds = Array.from(
+    new Set(
+      (tokenRows as Array<{ user_id?: unknown }>)
+        .map((r) => String(r.user_id || '').trim())
+        .filter(Boolean)
+    )
+  );
+
+  let checkedUsers = 0;
+  let notificationsSent = 0;
+
+  for (const userId of uniqueUserIds) {
+    const lastRunAt = sentinelLastRunByUser.get(userId) || 0;
+    if (nowMs - lastRunAt < SENTINEL_USER_COOLDOWN_MS) {
+      continue;
+    }
+    sentinelLastRunByUser.set(userId, nowMs);
+    checkedUsers += 1;
+
+    try {
+      const [{ data: soulRows }, { data: settingsRow }, { data: personaRows }] = await Promise.all([
+        supabaseAdmin
+          .from('souls')
+          .select('id, name, data, updated_at')
+          .eq('user_id', userId)
+          .order('updated_at', { ascending: false }),
+        supabaseAdmin
+          .from('user_settings')
+          .select('settings')
+          .eq('user_id', userId)
+          .maybeSingle(),
+        supabaseAdmin
+          .from('personas')
+          .select('name')
+          .eq('user_id', userId)
+          .limit(1),
+      ]);
+
+      const proactiveSouls = ((soulRows || []) as Array<Record<string, unknown>>).filter((row) => {
+        const dataObj =
+          row.data && typeof row.data === 'object' ? (row.data as Record<string, unknown>) : {};
+        const proactive =
+          dataObj.proactive && typeof dataObj.proactive === 'object'
+            ? (dataObj.proactive as Record<string, unknown>)
+            : {};
+        return proactive.actOnItsOwn === true;
+      });
+
+      if (proactiveSouls.length === 0) {
+        continue;
+      }
+
+      const settingsObj =
+        settingsRow?.settings && typeof settingsRow.settings === 'object'
+          ? (settingsRow.settings as Record<string, unknown>)
+          : {};
+      const preferredSoulId =
+        typeof settingsObj.activeSoulId === 'string' ? settingsObj.activeSoulId.trim() : '';
+      const chosenSoulRow =
+        proactiveSouls.find((s) => String(s.id || '') === preferredSoulId) || proactiveSouls[0];
+
+      const soulId = String(chosenSoulRow.id || '').trim();
+      const soulData =
+        chosenSoulRow.data && typeof chosenSoulRow.data === 'object'
+          ? (chosenSoulRow.data as Record<string, unknown>)
+          : {};
+      const soulName = String(chosenSoulRow.name || soulData.name || 'Soul').trim() || 'Soul';
+      const tagline = typeof soulData.tagline === 'string' ? soulData.tagline : '';
+      const systemPromptOverride =
+        typeof soulData.systemPromptOverride === 'string' ? soulData.systemPromptOverride : '';
+      const userName = String(personaRows?.[0]?.name || 'there').trim() || 'there';
+
+      let accessToken: string | null = null;
+      if (deps.getAccessToken) {
+        accessToken = await deps.getAccessToken(userId);
+      } else {
+        const { deps: wsDeps } = createWorkspaceServerDeps();
+        if (wsDeps) {
+          const tokenRes = await getOrRefreshWorkspaceTokenForUser(wsDeps, { userId });
+          if (tokenRes.status === 200 && typeof tokenRes.body?.access_token === 'string') {
+            accessToken = tokenRes.body.access_token;
+          }
+        }
+      }
+      if (!accessToken) {
+        continue;
+      }
+
+      const dispatchSentinelNudge = async (sourceLabel: string, contextLines: string[]) => {
+        const sysInstruction = [
+          `You are ${soulName}${tagline ? ` (${tagline})` : ''}.`,
+          systemPromptOverride,
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+
+        const promptText = [
+          `Send a brief, natural, in-character proactive alert to ${userName} about ${sourceLabel}.`,
+          ...contextLines,
+          'Keep it concise (1-2 sentences), warm, helpful, zero roleplay asterisks, and zero timestamp brackets.',
+        ].join('\n');
+
+        const aiResp = await generateBackgroundWithFallback(
+          deps.ai,
+          {
+            contents: promptText,
+            config: {
+              systemInstruction: sysInstruction,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            },
+          },
+          {
+            route: 'worker:workspace-sentinel-nudge',
+            candidateChain: BACKGROUND_FALLBACK_CANDIDATES,
+          }
+        );
+
+        const cleanText = stripUntrustedExternalData(
+          stripLeadingTimestampBracket(extractResponseText(aiResp).trim())
+        ).trim();
+        if (!cleanText) return false;
+
+        const msgId = `sentinel-msg-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+        const createdAtMs = Date.now();
+        await supabaseAdmin.from('messages').insert({
+          id: msgId,
+          user_id: userId,
+          soul_id: soulId,
+          role: 'soul',
+          content: cleanText,
+          data: {
+            id: msgId,
+            role: 'soul',
+            speakerSoulId: soulId,
+            variants: [cleanText],
+            activeVariantIndex: 0,
+            createdAt: createdAtMs,
+            sentinelSource: sourceLabel,
+          },
+          created_at: new Date(createdAtMs).toISOString(),
+        });
+
+        if (deps.vapidConfigured) {
+          const { data: pushRows } = await supabaseAdmin
+            .from('push_subscriptions')
+            .select('endpoint, subscription')
+            .eq('user_id', userId);
+
+          const targetUrl = `/?soulId=${encodeURIComponent(soulId)}`;
+          const pushPayload = JSON.stringify({
+            title: soulName,
+            body: cleanText.slice(0, 140),
+            icon: '/icon-192x192.png',
+            badge: '/icon-192x192.png',
+            tag: `soul-sentinel-${soulId}`,
+            data: {
+              url: targetUrl,
+              soulId,
+              source: sourceLabel,
+            },
+          });
+
+          for (const pRow of pushRows || []) {
+            try {
+              await deps.webPushModule.sendNotification(
+                pRow.subscription as webPush.PushSubscription,
+                pushPayload
+              );
+            } catch (pushErr) {
+              const status = extractHttpStatus(pushErr);
+              if (status === 404 || status === 410) {
+                await supabaseAdmin
+                  .from('push_subscriptions')
+                  .delete()
+                  .eq('user_id', userId)
+                  .eq('endpoint', String(pRow.endpoint));
+              }
+            }
+          }
+        }
+
+        notificationsSent += 1;
+        return true;
+      };
+
+      const tryClaimSentinelEvent = async (
+        eventKey: string,
+        source: 'calendar' | 'gmail'
+      ): Promise<boolean> => {
+        const { error: claimErr } = await supabaseAdmin.from('soul_sentinel_events').insert({
+          id: `snt_${crypto.randomUUID()}`,
+          user_id: userId,
+          soul_id: soulId,
+          event_key: eventKey,
+          source,
+        });
+        return !claimErr;
+      };
+
+      // 1. Check Calendar events 5-20 minutes from now
+      try {
+        const minIso = new Date(nowMs + 5 * 60_000).toISOString();
+        const maxIso = new Date(nowMs + 20 * 60_000).toISOString();
+        const calResp = await activeFetchFn(
+          `https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(
+            minIso
+          )}&timeMax=${encodeURIComponent(maxIso)}&maxResults=5`,
+          {
+            headers: { Authorization: `Bearer ${accessToken}` },
+            signal: AbortSignal.timeout(5000),
+          }
+        );
+
+        if (calResp.ok) {
+          const calJson = (await calResp.json()) as {
+            items?: Array<{
+              id?: string;
+              summary?: string;
+              location?: string;
+              start?: { dateTime?: string; date?: string };
+            }>;
+          };
+          const events = (calJson.items || []).filter((ev) => Boolean(ev?.id));
+          if (events.length > 0) {
+            const calKeys = events.map((ev) => `cal:${String(ev.id)}`);
+            const { data: existingCal } = await supabaseAdmin
+              .from('soul_sentinel_events')
+              .select('event_key')
+              .eq('user_id', userId)
+              .in('event_key', calKeys);
+            const seenCal = new Set(
+              ((existingCal || []) as Array<{ event_key?: string }>).map((r) =>
+                String(r.event_key || '')
+              )
+            );
+
+            for (const ev of events) {
+              const eventKey = `cal:${String(ev.id)}`;
+              if (seenCal.has(eventKey)) continue;
+              const claimed = await tryClaimSentinelEvent(eventKey, 'calendar');
+              if (!claimed) continue;
+
+              const startAt = ev.start?.dateTime || ev.start?.date || 'soon';
+              await dispatchSentinelNudge('an upcoming Google Calendar event', [
+                `Event: ${ev.summary || '(Untitled event)'}`,
+                `Starts at: ${startAt}`,
+                ev.location ? `Location: ${ev.location}` : '',
+              ].filter(Boolean));
+            }
+          }
+        }
+      } catch (calErr) {
+        console.warn('[WorkspaceSentinel] Non-fatal calendar check error:', calErr);
+      }
+
+      // 2. Check recent unread Gmail messages and triage with gemini-decision-1 (or Gemma fallback)
+      try {
+        const gmailListResp = await activeFetchFn(
+          `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${encodeURIComponent(
+            'is:unread newer_than:1h -category:promotions -category:social'
+          )}&maxResults=5`,
+          {
+            headers: { Authorization: `Bearer ${accessToken}` },
+            signal: AbortSignal.timeout(5000),
+          }
+        );
+
+        if (gmailListResp.ok) {
+          const listJson = (await gmailListResp.json()) as {
+            messages?: Array<{ id?: string }>;
+          };
+          const messageIds = (listJson.messages || [])
+            .map((m) => String(m.id || '').trim())
+            .filter(Boolean)
+            .slice(0, 5);
+
+          if (messageIds.length > 0) {
+            const gmailKeys = messageIds.map((id) => `gmail:${id}`);
+            const { data: existingGmail } = await supabaseAdmin
+              .from('soul_sentinel_events')
+              .select('event_key')
+              .eq('user_id', userId)
+              .in('event_key', gmailKeys);
+            const seenGmail = new Set(
+              ((existingGmail || []) as Array<{ event_key?: string }>).map((r) =>
+                String(r.event_key || '')
+              )
+            );
+
+            for (const msgId of messageIds) {
+              const eventKey = `gmail:${msgId}`;
+              if (seenGmail.has(eventKey)) continue;
+
+              const detailResp = await activeFetchFn(
+                `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(
+                  msgId
+                )}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`,
+                {
+                  headers: { Authorization: `Bearer ${accessToken}` },
+                  signal: AbortSignal.timeout(4000),
+                }
+              );
+              if (!detailResp.ok) continue;
+
+              const detail = (await detailResp.json()) as {
+                snippet?: string;
+                payload?: { headers?: Array<{ name?: string; value?: string }> };
+              };
+              const headers = detail.payload?.headers || [];
+              const from = headers.find((h) => h.name?.toLowerCase() === 'from')?.value || 'unknown';
+              const subject =
+                headers.find((h) => h.name?.toLowerCase() === 'subject')?.value || '(no subject)';
+              const dateHeader =
+                headers.find((h) => h.name?.toLowerCase() === 'date')?.value || '';
+              const snippet = String(detail.snippet || '').slice(0, 400);
+
+              const claimed = await tryClaimSentinelEvent(eventKey, 'gmail');
+              if (!claimed) continue;
+
+              let shouldNotify = false;
+              let triaged = false;
+
+              if (
+                activeDecisionsClient &&
+                (Boolean(process.env.GEMINI_API_KEY) || Boolean(deps.decisionsAi))
+              ) {
+                try {
+                  const decisionResp = await activeDecisionsClient.decisions.create({
+                    model: 'gemini-decision-1',
+                    input: [
+                      `From: ${from}`,
+                      `Subject: ${subject}`,
+                      dateHeader ? `Date: ${dateHeader}` : '',
+                      `Snippet: ${snippet}`,
+                    ]
+                      .filter(Boolean)
+                      .join('\n'),
+                    questions: {
+                      should_notify: {
+                        type: 'noul',
+                        instructions:
+                          'Determine if this new unread email is urgent, directly from a real person, or time-sensitive enough that the user should be notified right away.',
+                        criteria: {
+                          true_description:
+                            'Direct human email, urgent deadline, security/account alert, travel/meeting update, or important time-sensitive message.',
+                          false_description:
+                            'Newsletter, marketing promo, automated digest, social notification, or low-priority receipt.',
+                        },
+                      },
+                    },
+                  });
+                  const answer = decisionResp?.answers?.should_notify;
+                  if (answer && typeof answer.noul === 'number') {
+                    shouldNotify = answer.noul >= 0.5;
+                    triaged = true;
+                  }
+                } catch (decisionErr) {
+                  console.warn(
+                    '[WorkspaceSentinel] gemini-decision-1 triage failed, falling back to Gemma:',
+                    decisionErr
+                  );
+                }
+              }
+
+              if (!triaged) {
+                const triageResp = await generateBackgroundWithFallback(
+                  deps.ai,
+                  {
+                    contents: [
+                      'Respond with strict JSON {"notify": boolean}. Decide if this unread email is urgent/important enough to proactively notify the user right now (true for direct human/urgent/time-sensitive, false for routine/promo/digest).',
+                      `From: ${from}`,
+                      `Subject: ${subject}`,
+                      dateHeader ? `Date: ${dateHeader}` : '',
+                      `Snippet: ${snippet}`,
+                    ]
+                      .filter(Boolean)
+                      .join('\n'),
+                    config: {
+                      responseMimeType: 'application/json',
+                      thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+                    },
+                  },
+                  {
+                    route: 'worker:workspace-sentinel-triage',
+                    candidateChain: ['gemma-4-26b-it', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'],
+                  }
+                );
+                const parsed = parseLooseJsonObject(
+                  extractResponseText(triageResp) || '{}'
+                ) as { notify?: unknown };
+                shouldNotify = parsed.notify === true;
+              }
+
+              if (shouldNotify) {
+                await dispatchSentinelNudge('an important unread email', [
+                  `From: ${from}`,
+                  `Subject: ${subject}`,
+                  snippet ? `Preview: ${snippet}` : '',
+                ].filter(Boolean));
+              }
+            }
+          }
+        }
+      } catch (gmailErr) {
+        console.warn('[WorkspaceSentinel] Non-fatal Gmail triage error:', gmailErr);
+      }
+    } catch (userErr) {
+      console.warn(`[WorkspaceSentinel] Non-fatal error for user ${userId}:`, userErr);
+    }
+  }
+
+  return { checkedUsers, notificationsSent };
+}
+
 export function startScheduledWakeupLoop(deps: {
   ai: GoogleGenAI;
+  ttsAi?: GoogleGenAI;
+  decisionsAi?: GoogleGenAI;
   webPushModule: typeof webPush;
   vapidConfigured: boolean;
 }) {
@@ -7451,6 +8830,16 @@ export function startScheduledWakeupLoop(deps: {
       await runScheduledWakeupCycle(deps);
     } catch (err) {
       console.error('[ScheduledWakeup] Loop error:', err);
+    }
+    try {
+      await runWorkspaceSentinelCycle({
+        ai: deps.ai,
+        decisionsAi: deps.decisionsAi ?? decisionsAi,
+        webPushModule: deps.webPushModule,
+        vapidConfigured: deps.vapidConfigured,
+      });
+    } catch (sentinelErr) {
+      console.error('[WorkspaceSentinel] Loop error:', sentinelErr);
     } finally {
       isScheduledWakeupRunning = false;
     }

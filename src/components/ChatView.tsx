@@ -1,5 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookOpen,
+  Calendar,
   CheckCheck,
   ChevronDown,
   ChevronLeft,
@@ -20,6 +22,7 @@ import {
   PanelRightOpen,
   Paperclip,
   Phone,
+  Pin,
   Plus,
   RefreshCw,
   Reply,
@@ -59,6 +62,7 @@ import type {
   PersonalContextHubState,
   ProposedActionPayload,
   Soul,
+  SoulActionEvent,
   UserPersona,
 } from '../types/soul';
 import { tryUploadChatAttachment, tryUploadSoulAsset } from '../services/supabaseStorageService';
@@ -197,6 +201,7 @@ interface ChatViewProps {
   onAutoConsolidate: (soul: Soul, recentMessages: ChatMessage[]) => void;
   onApplyPostTurnExtraction?: (soulId: string, extraction: PostTurnExtractionResult) => void;
   onOutreachDispatched?: (soul: Soul, previewText: string, messageId: string) => void;
+  onActionEventsApplied?: (events: SoulActionEvent[]) => void;
 }
 
 const REACTION_CHOICES = ['❤️', '😂', '😮', '🔥', '👍', '🥺'];
@@ -235,6 +240,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onAutoConsolidate,
   onApplyPostTurnExtraction,
   onOutreachDispatched,
+  onActionEventsApplied,
 }) => {
   const [draft, setDraft] = useState('');
   const [oocMode, setOocMode] = useState(false);
@@ -854,6 +860,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       const {
         text: finalReply,
         sources,
+        actionEvents: serverActionEvents,
         voiceNote: serverVoiceNote,
       } = await streamSoulReply({
         model: settings.model,
@@ -1067,7 +1074,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
           ...(generatedChatImageUrl ? { imageUrl: generatedChatImageUrl } : {}),
           ...(voiceNoteAttachment ? { voiceNote: voiceNoteAttachment } : {}),
           ...(proposals.length > 0 ? { actionProposals: proposals } : {}),
+          ...(serverActionEvents && serverActionEvents.length > 0
+            ? { actionEvents: serverActionEvents }
+            : {}),
         }));
+        if (serverActionEvents && serverActionEvents.length > 0) {
+          onActionEventsApplied?.(serverActionEvents);
+        }
         return null;
       }
 
@@ -1082,8 +1095,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
         ...(voiceNoteAttachment ? { voiceNote: voiceNoteAttachment } : {}),
         ...(sources.length > 0 ? { sources } : {}),
         ...(proposals.length > 0 ? { actionProposals: proposals } : {}),
+        ...(serverActionEvents && serverActionEvents.length > 0
+          ? { actionEvents: serverActionEvents }
+          : {}),
       };
       onAppendMessage(target, replyMsg);
+      if (serverActionEvents && serverActionEvents.length > 0) {
+        onActionEventsApplied?.(serverActionEvents);
+      }
 
       const sanitizedExtractUserMsg = stripUntrustedExternalData(queryHint || '').trim();
       const sanitizedExtractReply = stripUntrustedExternalData(cleanReply || '').trim();
@@ -2876,6 +2895,37 @@ export const ChatView: React.FC<ChatViewProps> = ({
                       </div>
                     )}
                   </div>
+
+                  {!isUser && msg.actionEvents && msg.actionEvents.length > 0 && (
+                    <div className="mt-1.5 flex flex-wrap gap-1.5">
+                      {msg.actionEvents.map((ev, evIdx) => {
+                        const BadgeIcon =
+                          ev.type === 'schedule_created'
+                            ? Calendar
+                            : ev.type === 'memory_pinned'
+                              ? Pin
+                              : BookOpen;
+                        const prefix =
+                          ev.type === 'schedule_created'
+                            ? 'Scheduled'
+                            : ev.type === 'memory_pinned'
+                              ? 'Pinned memory'
+                              : 'Lorebook updated';
+                        return (
+                          <span
+                            key={`${ev.type}-${evIdx}`}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-[#E1E6F0] dark:border-[#D94A56]/35 bg-[#F4F6FB] dark:bg-[#0E0E11] px-2.5 py-1 text-[11px] text-[#3B4252] dark:text-[#E4E4EC]"
+                          >
+                            <BadgeIcon className="w-3 h-3 text-[#D94A56] shrink-0" />
+                            <span className="font-semibold text-[#111318] dark:text-white">
+                              {prefix}:
+                            </span>
+                            <span className="truncate max-w-[220px]">{ev.label}</span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  )}
 
                   {!isUser && msg.actionProposals && msg.actionProposals.length > 0 && (
                     <div className="w-full space-y-2 mt-1">

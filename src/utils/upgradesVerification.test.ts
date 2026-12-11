@@ -4,13 +4,18 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
   MAX_BACKGROUND_PROMPT_CHARS,
+  buildLiveCallSessionConfig,
   clearCachedWorkingGeminiModelForTests,
+  clearWorkspaceSentinelThrottleForTests,
   computeNextRunAt,
   createSoulEngineApp,
   enforceBackgroundCharBudget,
   executeReadUrl,
+  executeScheduledWakeupRow,
+  executeSoulSelfToolCall,
   executeWebSearch,
   generateBackgroundWithFallback,
+  runWorkspaceSentinelCycle,
   transcribeWithFallback,
 } from '../../server.ts';
 import {
@@ -84,7 +89,7 @@ test('enforceBackgroundCharBudget caps prompts at 36,000 chars by dropping oldes
   assert.ok(String(bounded).includes('RECENT_TURN_KEEP_ME'));
 });
 
-test('generateBackgroundWithFallback retries Gemma without systemInstruction/jsonMode on 400 and falls back cleanly', async () => {
+test('generateBackgroundWithFallback proactively adapts Gemma prompts without systemInstruction/jsonMode and falls back cleanly', async () => {
   const seenCalls: Array<{
     model: string;
     hasSystemInstruction: boolean;
@@ -105,17 +110,10 @@ test('generateBackgroundWithFallback retries Gemma without systemInstruction/jso
           hasResponseMimeType: Boolean(req.config && 'responseMimeType' in req.config),
           promptText: typeof req.contents === 'string' ? req.contents : JSON.stringify(req.contents),
         });
-        // Reject systemInstruction/jsonMode on first Gemma attempt with 400 INVALID_ARGUMENT
-        if (
-          req.model === 'gemma-4-31b-it' &&
-          req.config &&
-          ('systemInstruction' in req.config || 'responseMimeType' in req.config)
-        ) {
-          const err = new Error('Developer instruction is not enabled for this model');
-          (err as { status?: number }).status = 400;
-          throw err;
+        if (req.model === 'gemma-4-31b-it') {
+          return { text: '```json\n{"emoji":"🔥","expression":"playful"}\n```' };
         }
-        return { text: '```json\n{"emoji":"🔥","expression":"playful"}\n```' };
+        return { text: '{"emoji":"✨","expression":"warm"}' };
       },
     },
   };
@@ -134,11 +132,10 @@ test('generateBackgroundWithFallback retries Gemma without systemInstruction/jso
   );
 
   assert.equal(res.modelUsed, 'gemma-4-31b-it');
-  assert.equal(seenCalls.length, 2);
-  assert.equal(seenCalls[0].hasSystemInstruction, true);
-  assert.equal(seenCalls[1].hasSystemInstruction, false);
-  assert.equal(seenCalls[1].hasResponseMimeType, false);
-  assert.ok(seenCalls[1].promptText.includes('Return JSON reaction.'));
+  assert.equal(seenCalls.length, 1);
+  assert.equal(seenCalls[0].hasSystemInstruction, false);
+  assert.equal(seenCalls[0].hasResponseMimeType, false);
+  assert.ok(seenCalls[0].promptText.includes('Return JSON reaction.'));
 });
 
 test('transcribeWithFallback uses gemini-transcribe-1 first and falls back to gemini-3.5-transcribe on 429/404', async () => {
@@ -413,4 +410,828 @@ test('computeNextRunAt calculates accurate next timestamps for daily, weekdays, 
   // Same-day future time (15:00 UTC) -> today Dec 11 15:00 UTC
   const nextOnceLaterToday = computeNextRunAt('15:00', 'once', 'UTC', fridayMorningUtc);
   assert.equal(nextOnceLaterToday.toISOString(), '2026-12-11T15:00:00.000Z');
+});
+
+function createMockSupabaseTableStore(initialTables: Record<string, Array<Record<string, any>>> = {}) {
+  const tables: Record<string, Array<Record<string, any>>> = {
+    soul_schedules: [],
+    memories: [],
+    journals: [],
+    souls: [],
+    messages: [],
+    personas: [],
+    user_settings: [],
+    push_subscriptions: [],
+    google_workspace_tokens: [],
+    soul_sentinel_events: [],
+    ...initialTables,
+  };
+  const uploadedFiles: Array<{ bucket: string; path: string; bytes: number; contentType?: string }> = [];
+
+  class MockQuery {
+    private tableName: string;
+    private filters: Array<(row: Record<string, any>) => boolean> = [];
+    private orderKey: string | null = null;
+    private orderAsc = true;
+    private rowLimit: number | null = null;
+    private pendingOp: 'select' | 'insert' | 'update' | 'delete' = 'select';
+    private payload: any = null;
+    private returnRows = false;
+
+    constructor(tableName: string) {
+      this.tableName = tableName;
+    }
+
+    select(_cols?: string) {
+      if (this.pendingOp === 'select') {
+        this.pendingOp = 'select';
+      } else {
+        this.returnRows = true;
+      }
+      return this;
+    }
+
+    insert(rows: any) {
+      this.pendingOp = 'insert';
+      this.payload = Array.isArray(rows) ? rows : [rows];
+      return this;
+    }
+
+    update(patch: Record<string, any>) {
+      this.pendingOp = 'update';
+      this.payload = patch;
+      return this;
+    }
+
+    delete() {
+      this.pendingOp = 'delete';
+      return this;
+    }
+
+    eq(col: string, val: any) {
+      this.filters.push((r) => r[col] === val);
+      return this;
+    }
+
+    is(col: string, val: any) {
+      this.filters.push((r) => (val === null ? r[col] == null : r[col] === val));
+      return this;
+    }
+
+    in(col: string, vals: any[]) {
+      const set = new Set(vals);
+      this.filters.push((r) => set.has(r[col]));
+      return this;
+    }
+
+    lte(col: string, val: any) {
+      this.filters.push((r) => String(r[col] || '') <= String(val));
+      return this;
+    }
+
+    order(col: string, opts?: { ascending?: boolean }) {
+      this.orderKey = col;
+      this.orderAsc = opts?.ascending !== false;
+      return this;
+    }
+
+    limit(n: number) {
+      this.rowLimit = n;
+      return this;
+    }
+
+    private execute(): { data: any; error: any } {
+      const rows = (tables[this.tableName] ||= []);
+
+      if (this.pendingOp === 'insert') {
+        const inserted: Array<Record<string, any>> = [];
+        for (const item of this.payload as Array<Record<string, any>>) {
+          if (this.tableName === 'soul_sentinel_events') {
+            const dup = rows.some(
+              (r) => r.user_id === item.user_id && r.event_key === item.event_key
+            );
+            if (dup) {
+              return { data: null, error: { code: '23505', message: 'duplicate key value' } };
+            }
+          }
+          const copy = { ...item };
+          rows.push(copy);
+          inserted.push(copy);
+        }
+        return { data: this.returnRows ? inserted : inserted, error: null };
+      }
+
+      if (this.pendingOp === 'update') {
+        const matched = rows.filter((r) => this.filters.every((fn) => fn(r)));
+        for (const r of matched) {
+          Object.assign(r, this.payload);
+        }
+        return { data: matched.map((r) => ({ ...r })), error: null };
+      }
+
+      if (this.pendingOp === 'delete') {
+        const remaining = rows.filter((r) => !this.filters.every((fn) => fn(r)));
+        tables[this.tableName] = remaining;
+        return { data: null, error: null };
+      }
+
+      let res = rows.filter((r) => this.filters.every((fn) => fn(r)));
+      if (this.orderKey) {
+        const key = this.orderKey;
+        res = res.slice().sort((a, b) => {
+          const av = String(a[key] ?? '');
+          const bv = String(b[key] ?? '');
+          return this.orderAsc ? av.localeCompare(bv) : bv.localeCompare(av);
+        });
+      }
+      if (this.rowLimit !== null) {
+        res = res.slice(0, this.rowLimit);
+      }
+      return { data: res.map((r) => ({ ...r })), error: null };
+    }
+
+    async maybeSingle() {
+      const out = this.execute();
+      if (out.error) return out;
+      const first = Array.isArray(out.data) ? (out.data[0] ?? null) : out.data;
+      return { data: first, error: null };
+    }
+
+    async single() {
+      return this.maybeSingle();
+    }
+
+    then<TResult1 = { data: any; error: any }, TResult2 = never>(
+      onfulfilled?: ((value: { data: any; error: any }) => TResult1 | PromiseLike<TResult1>) | null,
+      onrejected?: ((reason: any) => TResult2 | PromiseLike<TResult2>) | null
+    ) {
+      return Promise.resolve(this.execute()).then(onfulfilled, onrejected);
+    }
+  }
+
+  const client = {
+    from: (tableName: string) => new MockQuery(tableName),
+    storage: {
+      from: (bucket: string) => ({
+        upload: async (filePath: string, buf: Buffer, opts?: { contentType?: string }) => {
+          uploadedFiles.push({
+            bucket,
+            path: filePath,
+            bytes: buf.length,
+            contentType: opts?.contentType,
+          });
+          return { data: { path: filePath }, error: null };
+        },
+        getPublicUrl: (filePath: string) => ({
+          data: {
+            publicUrl: `https://storage.example/${bucket}/${filePath}`,
+          },
+        }),
+      }),
+    },
+  };
+
+  return {
+    supabaseAdmin: client as unknown as NonNullable<Parameters<typeof executeSoulSelfToolCall>[0]['supabaseAdmin']>,
+    tables,
+    uploadedFiles,
+  };
+}
+
+test('executeSoulSelfToolCall persists schedule, memory, and lorebook upsert cleanly', async () => {
+  const mock = createMockSupabaseTableStore({
+    soul_schedules: [
+      {
+        id: 'sched_prev',
+        user_id: 'u1',
+        soul_id: 'soul-1',
+        timezone: 'America/New_York',
+        created_at: '2026-12-01T00:00:00Z',
+      },
+    ],
+    journals: [
+      {
+        id: 'jour_existing',
+        user_id: 'u1',
+        soul_id: 'soul-1',
+        title: 'Coffee Ritual',
+        keywords: ['coffee'],
+        content: 'Likes oat latte.',
+        pinned_always: false,
+      },
+    ],
+  });
+
+  const schedOutcome = await executeSoulSelfToolCall({
+    userId: 'u1',
+    soulId: 'soul-1',
+    toolName: 'create_soul_schedule',
+    args: {
+      label: 'Morning Hydration',
+      cron_type: 'daily',
+      time_of_day: '09:00',
+      prompt: 'Remind me to drink water.',
+      voice_note_enabled: true,
+    },
+    supabaseAdmin: mock.supabaseAdmin,
+  });
+  assert.equal(schedOutcome.actionEvent.type, 'schedule_created');
+  assert.equal(mock.tables.soul_schedules.length, 2);
+  assert.equal(mock.tables.soul_schedules[1].timezone, 'America/New_York');
+  assert.equal(mock.tables.soul_schedules[1].voice_note_enabled, true);
+
+  const memOutcome = await executeSoulSelfToolCall({
+    userId: 'u1',
+    soulId: 'soul-1',
+    toolName: 'pin_memory',
+    args: {
+      summary: 'Runs a 5k every Sunday morning',
+      category: 'preference',
+      importance: 3,
+    },
+    supabaseAdmin: mock.supabaseAdmin,
+  });
+  assert.equal(memOutcome.actionEvent.type, 'memory_pinned');
+  assert.equal(mock.tables.memories.length, 1);
+  assert.equal(mock.tables.memories[0].pinned, true);
+  assert.equal(mock.tables.memories[0].tier, 'long');
+
+  // Case-insensitive update of existing lorebook entry
+  const loreUpdate = await executeSoulSelfToolCall({
+    userId: 'u1',
+    soulId: 'soul-1',
+    toolName: 'upsert_lorebook_entry',
+    args: {
+      title: 'coffee ritual',
+      keywords: ['coffee', 'espresso'],
+      content: 'Switched to double espresso in the morning.',
+      pinned_always: true,
+    },
+    supabaseAdmin: mock.supabaseAdmin,
+  });
+  assert.equal(loreUpdate.actionEvent.type, 'lorebook_updated');
+  assert.equal(mock.tables.journals.length, 1);
+  assert.equal(mock.tables.journals[0].id, 'jour_existing');
+  assert.equal(mock.tables.journals[0].pinned_always, true);
+
+  // New global lorebook entry
+  await executeSoulSelfToolCall({
+    userId: 'u1',
+    soulId: 'soul-1',
+    toolName: 'upsert_lorebook_entry',
+    args: {
+      title: 'Home Studio',
+      keywords: ['studio', 'desk'],
+      content: 'Obsidian desk setup with warm key light.',
+      scope: 'global',
+    },
+    supabaseAdmin: mock.supabaseAdmin,
+  });
+  assert.equal(mock.tables.journals.length, 2);
+  assert.equal(mock.tables.journals[1].soul_id, null);
+});
+
+test('POST /api/ai/chat executes self-directed soul tools and emits actionEvents in SSE', async () => {
+  clearCachedWorkingGeminiModelForTests();
+  const mockDb = createMockSupabaseTableStore();
+  let turn = 0;
+
+  const mockAi = {
+    models: {
+      generateContentStream: async () => {
+        turn += 1;
+        if (turn === 1) {
+          return (async function* () {
+            yield {
+              functionCalls: [
+                {
+                  name: 'pin_memory',
+                  args: { summary: 'Allergic to peanuts', category: 'fact', importance: 3 },
+                },
+              ],
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        functionCall: {
+                          name: 'pin_memory',
+                          args: { summary: 'Allergic to peanuts', category: 'fact', importance: 3 },
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            };
+          })();
+        }
+        return (async function* () {
+          yield { text: 'Got it, pinned your peanut allergy so I always remember.' };
+        })();
+      },
+      generateContent: async () => ({ text: 'ok' }),
+    },
+  };
+
+  const app = createSoulEngineApp({
+    verifyJwt: async (jwt: string) => (jwt === 'chat-self-jwt' ? { userId: 'u-self' } : null),
+    verifySoulOwnership: async () => true,
+    aiClient: mockAi as unknown as NonNullable<Parameters<typeof createSoulEngineApp>[0]>['aiClient'],
+    supabaseAdmin: mockDb.supabaseAdmin,
+  });
+  const { baseUrl, close } = await startEphemeralServer(app);
+
+  try {
+    const resp = await fetch(`${baseUrl}/api/ai/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer chat-self-jwt',
+      },
+      body: JSON.stringify({
+        soulId: 'soul-self',
+        contents: [{ role: 'user', parts: [{ text: 'Remember that I am allergic to peanuts.' }] }],
+      }),
+    });
+    assert.equal(resp.status, 200);
+    const sseText = await resp.text();
+    assert.ok(sseText.includes('"memory_pinned"'));
+    assert.ok(sseText.includes('Got it, pinned your peanut allergy'));
+    assert.equal(mockDb.tables.memories.length, 1);
+    assert.equal(mockDb.tables.memories[0].summary, 'Allergic to peanuts');
+  } finally {
+    clearCachedWorkingGeminiModelForTests();
+    await close();
+  }
+});
+
+test('executeReadUrl analyzes YouTube URLs with gemini-2.5-flash-lite fileData and falls back to oEmbed', async () => {
+  const seenCalls: Array<{ model: string; fileUri?: string }> = [];
+  const mockAi = {
+    models: {
+      generateContent: async (req: {
+        model: string;
+        contents: Array<{ fileData?: { fileUri?: string; mimeType?: string } }>;
+      }) => {
+        seenCalls.push({
+          model: req.model,
+          fileUri: req.contents?.[0]?.fileData?.fileUri,
+        });
+        return {
+          text: 'Title: Building a Spaceship\n00:00 Intro\nTakeaway: Modular propulsion wins.',
+        };
+      },
+    },
+  };
+
+  const analyzed = await executeReadUrl(
+    'https://youtu.be/dQw4w9WgXcQ?t=12',
+    fetch,
+    mockAi
+  );
+  assert.equal(seenCalls.length, 1);
+  assert.equal(seenCalls[0].model, 'gemini-2.5-flash-lite');
+  assert.equal(seenCalls[0].fileUri, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+  assert.equal(analyzed.title, 'Building a Spaceship');
+  assert.ok(analyzed.content.includes('Modular propulsion'));
+
+  // OEmbed fallback when Gemini YouTube fileData rejects
+  const failingAi = {
+    models: {
+      generateContent: async () => {
+        throw new Error('Cannot access private video');
+      },
+    },
+  };
+  const fakeFetch = (async () =>
+    new Response(
+      JSON.stringify({ title: 'Fallback Clip', author_name: 'Studio Channel' }),
+      { status: 200, headers: { 'content-type': 'application/json' } }
+    )) as unknown as typeof fetch;
+
+  const fallbackOut = await executeReadUrl(
+    'https://www.youtube.com/shorts/abcDEF12345',
+    fakeFetch,
+    failingAi
+  );
+  assert.equal(fallbackOut.title, 'Fallback Clip - Studio Channel');
+  assert.ok(fallbackOut.content.includes('Studio Channel'));
+});
+
+test('POST /api/live/tool-execute runs web_search and pin_memory, and live session config omits thinkingConfig', async () => {
+  const cfg = buildLiveCallSessionConfig({
+    voiceName: 'Aoede',
+    systemInstruction: 'Speak warmly.',
+    tools: [{ functionDeclarations: [{ name: 'web_search', description: 'search' }] }],
+  }) as unknown as Record<string, unknown>;
+  assert.equal('thinkingConfig' in cfg, false);
+  assert.ok(Array.isArray(cfg.tools));
+
+  const mockDb = createMockSupabaseTableStore();
+  const mockAi = {
+    models: {
+      generateContent: async () => ({
+        text: 'Live result: coffee helps.',
+        candidates: [
+          {
+            groundingMetadata: {
+              groundingChunks: [{ web: { uri: 'https://coffee.example', title: 'Coffee Guide' } }],
+            },
+          },
+        ],
+      }),
+    },
+  };
+
+  const app = createSoulEngineApp({
+    verifyJwt: async (jwt: string) => (jwt === 'live-jwt' ? { userId: 'u-live' } : null),
+    verifySoulOwnership: async () => true,
+    aiClient: mockAi as unknown as NonNullable<Parameters<typeof createSoulEngineApp>[0]>['aiClient'],
+    supabaseAdmin: mockDb.supabaseAdmin,
+  });
+  const { baseUrl, close } = await startEphemeralServer(app);
+
+  try {
+    const searchResp = await fetch(`${baseUrl}/api/live/tool-execute`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer live-jwt',
+      },
+      body: JSON.stringify({
+        soulId: 'soul-live',
+        toolName: 'web_search',
+        args: { query: 'pour over temperature' },
+      }),
+    });
+    assert.equal(searchResp.status, 200);
+    const searchJson = (await searchResp.json()) as { ok: boolean; result: { answer: string } };
+    assert.equal(searchJson.ok, true);
+    assert.ok(searchJson.result.answer.includes('coffee helps'));
+
+    const pinResp = await fetch(`${baseUrl}/api/live/tool-execute`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer live-jwt',
+      },
+      body: JSON.stringify({
+        soulId: 'soul-live',
+        toolName: 'pin_memory',
+        args: { summary: 'Prefers V60 pour-over at 93C', category: 'preference' },
+      }),
+    });
+    assert.equal(pinResp.status, 200);
+    const pinJson = (await pinResp.json()) as {
+      ok: boolean;
+      actionEvent?: { type: string };
+    };
+    assert.equal(pinJson.ok, true);
+    assert.equal(pinJson.actionEvent?.type, 'memory_pinned');
+    assert.equal(mockDb.tables.memories.length, 1);
+  } finally {
+    await close();
+  }
+});
+
+test('executeScheduledWakeupRow synthesizes 24 kHz WAV voice note when enabled and stays non-fatal on TTS 429', async () => {
+  const pcmSample = Buffer.alloc(4800, 1).toString('base64');
+  const mockDb = createMockSupabaseTableStore({
+    souls: [
+      {
+        id: 'soul-w1',
+        user_id: 'u-w1',
+        name: 'Nova',
+        data: { name: 'Nova', voiceName: 'Aoede', voiceStyle: 'warm' },
+      },
+    ],
+    personas: [{ user_id: 'u-w1', name: 'Alex' }],
+    push_subscriptions: [
+      {
+        user_id: 'u-w1',
+        endpoint: 'https://push.example/1',
+        subscription: { endpoint: 'https://push.example/1', keys: { p256dh: 'k', auth: 'a' } },
+      },
+    ],
+  });
+
+  const baseSchedule = {
+    id: 'sched-voice-1',
+    user_id: 'u-w1',
+    soul_id: 'soul-w1',
+    label: 'Morning Boost',
+    time_of_day: '08:30',
+    cron_type: 'daily' as const,
+    timezone: 'UTC',
+    prompt: 'Say good morning.',
+    include_workspace_context: false,
+    voice_note_enabled: true,
+    enabled: true,
+    last_run_at: null,
+    next_run_at: '2026-12-11T08:30:00Z',
+    created_at: '2026-12-10T00:00:00Z',
+    updated_at: '2026-12-10T00:00:00Z',
+  };
+  mockDb.tables.soul_schedules.push({ ...baseSchedule });
+
+  const mockAi = {
+    models: {
+      generateContent: async () => ({ text: 'Good morning Alex, ready to crush today?' }),
+    },
+  };
+  const mockTtsAi = {
+    models: {
+      generateContent: async () => ({
+        candidates: [
+          {
+            content: {
+              parts: [{ inlineData: { mimeType: 'audio/pcm', data: pcmSample } }],
+            },
+          },
+        ],
+      }),
+    },
+  };
+
+  let pushesSent = 0;
+  const res = await executeScheduledWakeupRow(baseSchedule, {
+    ai: mockAi,
+    ttsAi: mockTtsAi,
+    supabaseAdmin: mockDb.supabaseAdmin,
+    webPushModule: {
+      sendNotification: async () => {
+        pushesSent += 1;
+      },
+    },
+    vapidConfigured: true,
+    now: new Date('2026-12-11T08:30:05Z'),
+  });
+
+  assert.ok(res.voiceNote?.audioUrl.includes('/wakeups/'));
+  assert.equal(mockDb.uploadedFiles.length, 1);
+  assert.equal(mockDb.uploadedFiles[0].contentType, 'audio/wav');
+  assert.equal(mockDb.tables.messages.length, 1);
+  assert.ok(String(mockDb.tables.messages[0].audio_url || '').includes('.wav'));
+  assert.equal(pushesSent, 1);
+
+  // Now simulate 429 from TTS engine: text message and Web Push must still succeed
+  const failingTtsAi = {
+    models: {
+      generateContent: async () => {
+        const err = new Error('429 RESOURCE_EXHAUSTED');
+        (err as { status?: number }).status = 429;
+        throw err;
+      },
+    },
+  };
+  const resFallback = await executeScheduledWakeupRow(baseSchedule, {
+    ai: mockAi,
+    ttsAi: failingTtsAi,
+    supabaseAdmin: mockDb.supabaseAdmin,
+    webPushModule: {
+      sendNotification: async () => {
+        pushesSent += 1;
+      },
+    },
+    vapidConfigured: true,
+    now: new Date('2026-12-11T08:35:05Z'),
+    advanceNextRun: false,
+  });
+
+  assert.equal(resFallback.voiceNote, undefined);
+  assert.equal(mockDb.tables.messages.length, 2);
+  assert.equal(pushesSent, 2);
+});
+
+test('runWorkspaceSentinelCycle triages Gmail with gemini-decision-1, falls back to Gemma, deduplicates events, and enforces 3-min throttle', async () => {
+  clearWorkspaceSentinelThrottleForTests();
+  const mockDb = createMockSupabaseTableStore({
+    google_workspace_tokens: [{ user_id: 'u-snt' }],
+    souls: [
+      {
+        id: 'soul-snt',
+        user_id: 'u-snt',
+        name: 'Aiden',
+        updated_at: '2026-12-11T08:00:00Z',
+        data: { name: 'Aiden', proactive: { actOnItsOwn: true } },
+      },
+    ],
+    user_settings: [{ user_id: 'u-snt', settings: { activeSoulId: 'soul-snt' } }],
+    personas: [{ user_id: 'u-snt', name: 'Jordan' }],
+    push_subscriptions: [
+      {
+        user_id: 'u-snt',
+        endpoint: 'https://push.example/snt',
+        subscription: { endpoint: 'https://push.example/snt', keys: { p256dh: 'k', auth: 'a' } },
+      },
+    ],
+  });
+
+  const decisionCalls: Array<{ model: string }> = [];
+  const pushUrls: string[] = [];
+
+  const mockFetch = (async (url: string | URL | Request) => {
+    const u = String(url);
+    if (u.includes('/calendar/v3/')) {
+      return new Response(
+        JSON.stringify({
+          items: [
+            {
+              id: 'cal-ev-1',
+              summary: 'Design Review',
+              start: { dateTime: '2026-12-11T10:15:00Z' },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes('/gmail/v1/users/me/messages?')) {
+      return new Response(
+        JSON.stringify({ messages: [{ id: 'gm-1' }, { id: 'gm-2' }] }),
+        { status: 200 }
+      );
+    }
+    if (u.includes('/messages/gm-1')) {
+      return new Response(
+        JSON.stringify({
+          snippet: 'Hey Jordan, flight gate changed to B12.',
+          payload: {
+            headers: [
+              { name: 'From', value: 'Airline Alert <alerts@airline.example>' },
+              { name: 'Subject', value: 'Urgent: Gate Change' },
+            ],
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (u.includes('/messages/gm-2')) {
+      return new Response(
+        JSON.stringify({
+          snippet: 'Weekly tech digest.',
+          payload: {
+            headers: [
+              { name: 'From', value: 'Digest <news@digest.example>' },
+              { name: 'Subject', value: 'Weekly Roundup' },
+            ],
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  }) as unknown as typeof fetch;
+
+  const mockDecisionsAi = {
+    decisions: {
+      create: async (params: { model: string; input: string }) => {
+        decisionCalls.push({ model: params.model });
+        if (params.input.includes('Gate Change')) {
+          return { answers: { should_notify: { type: 'noul', noul: 0.92, confidence: 0.92 } } };
+        }
+        return { answers: { should_notify: { type: 'noul', noul: 0.08, confidence: 0.92 } } };
+      },
+    },
+  };
+
+  const mockAi = {
+    models: {
+      generateContent: async (req: { model: string; contents: unknown }) => {
+        const text = typeof req.contents === 'string' ? req.contents : JSON.stringify(req.contents);
+        if (text.includes('strict JSON')) {
+          return { text: '{"notify": true}' };
+        }
+        return { text: 'Heads up Jordan — check that update right away.' };
+      },
+    },
+  };
+
+  const t0 = new Date('2026-12-11T10:00:00Z');
+  const firstRun = await runWorkspaceSentinelCycle({
+    ai: mockAi,
+    decisionsAi: mockDecisionsAi,
+    supabaseAdmin: mockDb.supabaseAdmin,
+    getAccessToken: async () => 'fake-google-token',
+    fetchFn: mockFetch,
+    webPushModule: {
+      sendNotification: async (_sub, payload) => {
+        const parsed = JSON.parse(String(payload || '{}')) as { data?: { url?: string } };
+        pushUrls.push(String(parsed.data?.url || ''));
+      },
+    },
+    vapidConfigured: true,
+    now: t0,
+  });
+
+  // 1 calendar event + 1 urgent email (gm-2 suppressed because noul=0.08)
+  assert.equal(firstRun.checkedUsers, 1);
+  assert.equal(firstRun.notificationsSent, 2);
+  assert.equal(decisionCalls.length, 2);
+  assert.equal(decisionCalls[0].model, 'gemini-decision-1');
+  assert.equal(mockDb.tables.soul_sentinel_events.length, 3);
+  assert.equal(pushUrls[0], '/?soulId=soul-snt');
+
+  // Within 3 minutes -> throttled
+  const throttled = await runWorkspaceSentinelCycle({
+    ai: mockAi,
+    decisionsAi: mockDecisionsAi,
+    supabaseAdmin: mockDb.supabaseAdmin,
+    getAccessToken: async () => 'fake-google-token',
+    fetchFn: mockFetch,
+    webPushModule: { sendNotification: async () => {} },
+    vapidConfigured: false,
+    now: new Date(t0.getTime() + 60_000),
+  });
+  assert.equal(throttled.checkedUsers, 0);
+
+  // After 3 minutes -> same event_keys deduplicated (0 new notifications)
+  const deduped = await runWorkspaceSentinelCycle({
+    ai: mockAi,
+    decisionsAi: mockDecisionsAi,
+    supabaseAdmin: mockDb.supabaseAdmin,
+    getAccessToken: async () => 'fake-google-token',
+    fetchFn: mockFetch,
+    webPushModule: { sendNotification: async () => {} },
+    vapidConfigured: false,
+    now: new Date(t0.getTime() + 200_000),
+  });
+  assert.equal(deduped.checkedUsers, 1);
+  assert.equal(deduped.notificationsSent, 0);
+
+  // Now simulate new email gm-3 when decisions.create throws -> falls back cleanly to Gemma JSON triage
+  const mockFetch3 = (async (url: string | URL | Request) => {
+    const u = String(url);
+    if (u.includes('/gmail/v1/users/me/messages?')) {
+      return new Response(JSON.stringify({ messages: [{ id: 'gm-3' }] }), { status: 200 });
+    }
+    if (u.includes('/messages/gm-3')) {
+      return new Response(
+        JSON.stringify({
+          snippet: 'Server alert!',
+          payload: { headers: [{ name: 'From', value: 'Ops' }, { name: 'Subject', value: 'DB Down' }] },
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify({ items: [] }), { status: 200 });
+  }) as unknown as typeof fetch;
+
+  const fallbackRun = await runWorkspaceSentinelCycle({
+    ai: mockAi,
+    decisionsAi: {
+      decisions: {
+        create: async () => {
+          throw new Error('Decisions API temporarily unavailable');
+        },
+      },
+    },
+    supabaseAdmin: mockDb.supabaseAdmin,
+    getAccessToken: async () => 'fake-google-token',
+    fetchFn: mockFetch3,
+    webPushModule: { sendNotification: async () => {} },
+    vapidConfigured: false,
+    now: new Date(t0.getTime() + 400_000),
+  });
+  assert.equal(fallbackRun.notificationsSent, 1);
+  clearWorkspaceSentinelThrottleForTests();
+});
+
+test('POST /api/memory/consolidate returns HTTP 499 when operation is aborted', async () => {
+  const mockAi = {
+    models: {
+      generateContent: async () => {
+        const abortErr = new Error('This operation was aborted');
+        abortErr.name = 'AbortError';
+        throw abortErr;
+      },
+    },
+  };
+
+  const app = createSoulEngineApp({
+    verifyJwt: async (jwt: string) => (jwt === 'cons-jwt' ? { userId: 'u-cons' } : null),
+    verifySoulOwnership: async () => true,
+    aiClient: mockAi as unknown as NonNullable<Parameters<typeof createSoulEngineApp>[0]>['aiClient'],
+  });
+  const { baseUrl, close } = await startEphemeralServer(app);
+
+  try {
+    const resp = await fetch(`${baseUrl}/api/memory/consolidate`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer cons-jwt',
+      },
+      body: JSON.stringify({
+        soulName: 'Nova',
+        userName: 'Alex',
+        recentTranscript: 'Alex: Hello\nNova: Hey!',
+        existingMemories: [],
+      }),
+    });
+    assert.equal(resp.status, 499);
+  } finally {
+    await close();
+  }
 });

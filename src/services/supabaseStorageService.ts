@@ -956,6 +956,7 @@ create table if not exists public.soul_schedules (
   timezone text not null default 'UTC',
   prompt text not null default 'Check in warmly based on recent context, upcoming calendar events, and active goals.',
   include_workspace_context boolean not null default true,
+  voice_note_enabled boolean not null default false,
   enabled boolean not null default true,
   last_run_at timestamptz,
   next_run_at timestamptz not null,
@@ -964,6 +965,8 @@ create table if not exists public.soul_schedules (
   primary key (user_id, id),
   foreign key (user_id, soul_id) references public.souls(user_id, id) on delete cascade
 );
+
+alter table public.soul_schedules add column if not exists voice_note_enabled boolean not null default false;
 
 create index if not exists soul_schedules_due_idx
   on public.soul_schedules (enabled, next_run_at asc);
@@ -988,6 +991,40 @@ drop trigger if exists set_soul_schedules_updated_at on public.soul_schedules;
 create trigger set_soul_schedules_updated_at
   before update on public.soul_schedules
   for each row execute function public.set_updated_at();
+
+-- 20. Event-Driven Workspace Sentinel Events
+create table if not exists public.soul_sentinel_events (
+  id text not null,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  soul_id text not null,
+  event_key text not null,
+  source text not null check (source in ('calendar', 'gmail')),
+  notified boolean not null default true,
+  metadata jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  primary key (user_id, id),
+  unique (user_id, event_key),
+  foreign key (user_id, soul_id) references public.souls(user_id, id) on delete cascade
+);
+
+create index if not exists soul_sentinel_events_user_key_idx
+  on public.soul_sentinel_events (user_id, event_key);
+
+create index if not exists soul_sentinel_events_user_created_idx
+  on public.soul_sentinel_events (user_id, created_at desc);
+
+alter table public.soul_sentinel_events enable row level security;
+
+drop policy if exists "Users can view own sentinel events" on public.soul_sentinel_events;
+create policy "Users can view own sentinel events"
+  on public.soul_sentinel_events
+  for all
+  to authenticated
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+grant all on public.soul_sentinel_events to authenticated;
+grant all on public.soul_sentinel_events to service_role;
 
 notify pgrst, 'reload schema';`;
 
