@@ -187,10 +187,12 @@ async function getValidGmailAccessToken(userId: string): Promise<string> {
 async function gmailFetch<T>(
   userId: string,
   path: string,
-  init?: RequestInit
+  init?: RequestInit,
+  deps?: { accessToken?: string; fetchImpl?: typeof fetch }
 ): Promise<T> {
-  const accessToken = await getValidGmailAccessToken(userId);
-  const res = await fetch(`${GMAIL_API_BASE}${path}`, {
+  const accessToken = deps?.accessToken || (await getValidGmailAccessToken(userId));
+  const fetchFn = deps?.fetchImpl || fetch;
+  const res = await fetchFn(`${GMAIL_API_BASE}${path}`, {
     ...init,
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -225,29 +227,34 @@ async function gmailFetch<T>(
 
 export async function gmailSearchThreads(
   userId: string,
-  params: { query?: string; maxResults?: number; pageToken?: string }
+  params: { query?: string; maxResults?: number; pageToken?: string },
+  deps?: { accessToken?: string; fetchImpl?: typeof fetch }
 ) {
+  const query = typeof params.query === 'string' ? params.query.trim() : '';
   const maxResults = Math.min(Math.max(Number(params.maxResults) || 15, 1), 50);
-  const qs = new URLSearchParams({ maxResults: String(maxResults) });
-  if (params.query?.trim()) {
-    qs.set('q', params.query.trim());
+  if (!query) {
+    return {
+      threads: [],
+      count: 0,
+    };
   }
-  if (params.pageToken?.trim()) {
-    qs.set('pageToken', params.pageToken.trim());
-  }
+
+  const pageTokenParam = params.pageToken?.trim()
+    ? `&pageToken=${encodeURIComponent(params.pageToken.trim())}`
+    : '';
+  const searchPath = `/threads?q=${encodeURIComponent(query)}&maxResults=${maxResults}${pageTokenParam}`;
 
   const list = await gmailFetch<{
     threads?: Array<{ id: string; snippet?: string }>;
     nextPageToken?: string;
     resultSizeEstimate?: number;
-  }>(userId, `/threads?${qs.toString()}`);
+  }>(userId, searchPath, undefined, deps);
 
-  const rawThreads = list.threads || [];
+  const rawThreads = Array.isArray(list.threads) ? list.threads : [];
   if (rawThreads.length === 0) {
     return {
       threads: [],
-      nextPageToken: list.nextPageToken || null,
-      resultSizeEstimate: 0,
+      count: 0,
     };
   }
 
@@ -255,7 +262,9 @@ export async function gmailSearchThreads(
     rawThreads.map(async (t) => {
       const thread = await gmailFetch<GmailThreadRaw>(
         userId,
-        `/threads/${encodeURIComponent(t.id)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date`
+        `/threads/${encodeURIComponent(t.id)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date`,
+        undefined,
+        deps
       );
       const messages = thread.messages || [];
       const lastMsg = messages[messages.length - 1];
@@ -280,8 +289,11 @@ export async function gmailSearchThreads(
 
   return {
     threads: hydrated,
-    nextPageToken: list.nextPageToken || null,
-    resultSizeEstimate: list.resultSizeEstimate ?? hydrated.length,
+    count: hydrated.length,
+    ...(list.nextPageToken ? { nextPageToken: list.nextPageToken } : {}),
+    ...(typeof list.resultSizeEstimate === 'number'
+      ? { resultSizeEstimate: list.resultSizeEstimate }
+      : {}),
   };
 }
 

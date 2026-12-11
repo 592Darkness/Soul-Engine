@@ -204,7 +204,7 @@ export function encodeRfc2822Message(params: {
 // ============================================================================
 // 1. Gmail REST Connector (Read Inbox, Create Draft, Send Message)
 // ============================================================================
-const GMAIL_READ_SCOPE = 'https://www.googleapis.com/auth/gmail.readonly';
+const GMAIL_READ_SCOPE = 'https://www.googleapis.com/auth/gmail.modify';
 const GMAIL_COMPOSE_SCOPE = 'https://www.googleapis.com/auth/gmail.compose';
 
 export async function fetchGmailInbox(maxResults = 10): Promise<GmailMessageSummary[]> {
@@ -421,8 +421,8 @@ export async function sendGmailMessage(params: {
 // ============================================================================
 // 2. Google Calendar REST Connector (Fetch Events, Create Event)
 // ============================================================================
-const CALENDAR_READ_SCOPE = 'https://www.googleapis.com/auth/calendar.readonly';
-const CALENDAR_WRITE_SCOPE = 'https://www.googleapis.com/auth/calendar.events';
+const CALENDAR_READ_SCOPE = 'https://www.googleapis.com/auth/calendar';
+const CALENDAR_WRITE_SCOPE = 'https://www.googleapis.com/auth/calendar';
 
 export async function fetchGoogleCalendarEvents(options?: {
   timeMin?: string;

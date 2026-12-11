@@ -78,12 +78,12 @@ import {
   parseActionProposalsFromReply,
   resolveSoulPermissions,
 } from '../utils/liveContextCompiler';
+import { stripUntrustedExternalData } from '../utils/promptSanitizer';
 import {
   completeGoogleTask,
   createGmailDraft,
   createGoogleCalendarEvent,
   createGoogleTask,
-  fetchUrgentUnreadGmailSummary,
   getWorkspaceSnapshot,
   isValidEmailAddress,
   sanitizeEmailRecipient,
@@ -508,8 +508,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
           .join('\n');
         const permissions = resolveSoulPermissions(activeSoul);
         const workspaceSnapshot = getWorkspaceSnapshot();
-        const unreadGmailSnapshot =
-          permissions.gmail !== 'off' ? await fetchUrgentUnreadGmailSummary(5) : '';
         const minutesSinceLastUserMessage = computeMinutesSinceLastUserMessage(messages, now);
         const soulCalendarEvents = calendarEvents.filter((c) => c.soulId === activeSoul.id);
 
@@ -521,7 +519,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
           calendarEvents: soulCalendarEvents,
           workspaceSnapshot,
           permissions,
-          unreadGmailSnapshot,
           timeZone: settings.timeZone,
           now,
         });
@@ -554,7 +551,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
           workspaceSnapshot,
           lastMessageAt: messages[messages.length - 1]?.createdAt,
           minutesSinceLastUserMessage,
-          unreadGmailSnapshot,
           isProactiveOutreach: true,
           timeZone: settings.timeZone,
           now,
@@ -574,7 +570,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
           timeSummary: timeCtx.liveTemporalBlock,
           upcomingSchedule: timeCtx.upcomingEventsText,
           sharedNotes: activeSoul.sharedNotes,
-          unreadGmailSnapshot,
           minutesSinceLastUserMessage,
           systemInstruction,
           model: settings.model,
@@ -878,8 +873,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
           const idx = partial.indexOf('[[PROPOSED_ACTION');
           const visible = idx >= 0 ? partial.slice(0, idx).trimEnd() : partial;
           setStreamingText(
-            stripLeadingTimestampBracket(
-              stripStreamingChatPhotoMarker(stripStreamingVoiceNoteMarker(visible))
+            stripUntrustedExternalData(
+              stripLeadingTimestampBracket(
+                stripStreamingChatPhotoMarker(stripStreamingVoiceNoteMarker(visible))
+              )
             )
           );
         },
@@ -887,7 +884,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       });
 
       const { cleanText, proposals } = parseActionProposalsFromReply(
-        finalReply,
+        stripUntrustedExternalData(finalReply),
         resolveSoulPermissions(speaker)
       );
       const { isVoiceNote: modelRequestedVoiceNote, cleanText: strippedVoiceText } =
@@ -898,7 +895,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         cleanText: strippedPhotoText,
       } = extractChatPhotoDirective(strippedVoiceText);
       let finalCleanReply =
-        stripLeadingTimestampBracket(strippedPhotoText).trim() ||
+        stripUntrustedExternalData(stripLeadingTimestampBracket(strippedPhotoText)).trim() ||
         (proposals.length > 0 ? 'Proposed a Workspace action below for your approval.' : '');
 
       const shouldSendChatPhoto =
@@ -1068,12 +1065,15 @@ export const ChatView: React.FC<ChatViewProps> = ({
       };
       onAppendMessage(target, replyMsg);
 
+      const sanitizedExtractUserMsg = stripUntrustedExternalData(queryHint || '').trim();
+      const sanitizedExtractReply = stripUntrustedExternalData(cleanReply || '').trim();
       if (
         !activeGroup &&
         !options?.oocDirective &&
         !options?.regenerateMessageId &&
         speaker.proactive.autoTrackPrune !== false &&
         onApplyPostTurnExtraction &&
+        (sanitizedExtractUserMsg || sanitizedExtractReply) &&
         !postTurnRanIdsRef.current.has(replyMsg.id)
       ) {
         postTurnRanIdsRef.current.add(replyMsg.id);
@@ -1089,10 +1089,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
           soulId: speaker.id,
           replyMessageId: replyMsg.id,
           persist: true,
-          soulName: speaker.name,
+          soulName: speaker.name || 'Soul',
           userName: persona.name.trim() || 'User',
-          userMessage: queryHint,
-          assistantReply: cleanReply,
+          userMessage: sanitizedExtractUserMsg,
+          assistantReply: sanitizedExtractReply,
           currentDateTimeISO: new Date().toISOString(),
           timeZone: currentTimeZone,
           existingMemories: memories
@@ -1456,10 +1456,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
     const workspaceSnapshot = getWorkspaceSnapshot();
     const soulCalendarEvents = calendarEvents.filter((c) => c.soulId === activeSoul.id);
     const minutesSinceLastUserMessage = computeMinutesSinceLastUserMessage(messages, now);
-    const unreadGmailSnapshot =
-      mode === 'outreach' && permissions.gmail !== 'off'
-        ? await fetchUrgentUnreadGmailSummary(5)
-        : '';
 
     const timeCtx = buildTimeAwarenessContext({
       lastMessageAt: messages[messages.length - 1]?.createdAt,
@@ -1469,7 +1465,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
       calendarEvents: soulCalendarEvents,
       workspaceSnapshot,
       permissions,
-      unreadGmailSnapshot,
       timeZone: settings.timeZone,
       now,
     });
@@ -1488,7 +1483,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
           mode: 'thought',
         });
         if (res.thought) {
-          const cleanThought = stripChatPhotoTags(stripVoiceNoteTags(res.thought));
+          const cleanThought = stripUntrustedExternalData(stripChatPhotoTags(stripVoiceNoteTags(res.thought))).trim();
           if (cleanThought) setThoughtBubble(cleanThought);
         }
       } catch (err) {
@@ -1529,7 +1524,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
         workspaceSnapshot,
         lastMessageAt: messages[messages.length - 1]?.createdAt,
         minutesSinceLastUserMessage,
-        unreadGmailSnapshot,
         isProactiveOutreach: true,
         timeZone: settings.timeZone,
         now,
@@ -1545,7 +1539,6 @@ export const ChatView: React.FC<ChatViewProps> = ({
         timeSummary: timeCtx.liveTemporalBlock,
         upcomingSchedule: timeCtx.upcomingEventsText,
         sharedNotes: activeSoul.sharedNotes,
-        unreadGmailSnapshot,
         minutesSinceLastUserMessage,
         systemInstruction,
         model: settings.model,
@@ -1826,7 +1819,9 @@ export const ChatView: React.FC<ChatViewProps> = ({
   };
 
   const renderWhatsAppText = (raw: string) => {
-    const sanitized = stripChatPhotoTags(stripVoiceNoteTags(raw));
+    const sanitized = stripUntrustedExternalData(
+      stripChatPhotoTags(stripVoiceNoteTags(raw))
+    ).trim();
     const parts = sanitized.split(/(https?:\/\/[^\s)>\]"']+)/gi);
     return (
       <p className="text-[13.5px] sm:text-[15px] leading-[1.5] sm:leading-[1.55] whitespace-pre-wrap break-words">

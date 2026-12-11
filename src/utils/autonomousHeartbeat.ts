@@ -256,73 +256,6 @@ function isMissingColumnError(err: { code?: string; status?: number; message?: s
   );
 }
 
-async function fetchServerUnreadGmailSnapshot(params: {
-  userId: string;
-}): Promise<string> {
-  try {
-    const { deps } = createWorkspaceServerDeps();
-    if (!deps) return '';
-
-    const tokenRes = await getOrRefreshWorkspaceTokenForUser(deps, {
-      userId: params.userId,
-    });
-    const accessToken =
-      tokenRes.status === 200 && typeof tokenRes.body.access_token === 'string'
-        ? tokenRes.body.access_token
-        : '';
-    if (!accessToken) return '';
-
-    const listUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages?maxResults=5&q=${encodeURIComponent(
-      'in:inbox is:unread'
-    )}`;
-    const listResp = await fetch(listUrl, {
-      headers: { Authorization: `Bearer ${accessToken}` },
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!listResp.ok) return '';
-
-    const listData = (await listResp.json()) as {
-      messages?: Array<{ id: string }>;
-    };
-    const rawList = listData.messages || [];
-    if (rawList.length === 0) return '';
-
-    const lines = await Promise.all(
-      rawList.slice(0, 5).map(async (m) => {
-        try {
-          const msgUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${m.id}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Date`;
-          const msgResp = await fetch(msgUrl, {
-            headers: { Authorization: `Bearer ${accessToken}` },
-            signal: AbortSignal.timeout(8_000),
-          });
-          if (!msgResp.ok) return null;
-          const data = (await msgResp.json()) as {
-            snippet?: string;
-            labelIds?: string[];
-            payload?: { headers?: Array<{ name: string; value: string }> };
-          };
-          const headers = data.payload?.headers || [];
-          const from =
-            headers.find((h) => h.name.toLowerCase() === 'from')?.value || 'Unknown Sender';
-          const subject =
-            headers.find((h) => h.name.toLowerCase() === 'subject')?.value || '(No Subject)';
-          const isImportant = Array.isArray(data.labelIds) && data.labelIds.includes('IMPORTANT');
-          const snippet = (data.snippet || '').replace(/\s+/g, ' ').trim().slice(0, 100);
-          return `- ${isImportant ? '[IMPORTANT] ' : ''}From: ${from} | Subject: ${subject}${
-            snippet ? ` | Preview: ${snippet}` : ''
-          }`;
-        } catch {
-          return null;
-        }
-      })
-    );
-
-    return lines.filter((line): line is string => Boolean(line)).join('\n');
-  } catch {
-    return '';
-  }
-}
-
 export interface HeartbeatDependencies {
   ai: GoogleGenAI;
   ttsAi?: GoogleGenAI;
@@ -398,7 +331,6 @@ export async function runAutonomousHeartbeatCycle(
         pushByUser.set(uidKey, list);
       }
 
-      const gmailCacheByUser = new Map<string, Promise<string>>();
       const now = new Date();
 
       for (const rawSoulRow of soulRows) {
@@ -552,20 +484,6 @@ export async function runAutonomousHeartbeatCycle(
             .map((r) => deserializeDiaryRow(r as Parameters<typeof deserializeDiaryRow>[0]))
             .filter((d): d is NonNullable<typeof d> => Boolean(d));
 
-          let unreadGmailSnapshot = '';
-          if (mergedPermissions?.gmail && mergedPermissions.gmail !== 'off') {
-            if (cachedWorkspace) {
-              unreadGmailSnapshot = cachedWorkspace.unreadGmailSnapshot;
-            } else {
-              let gmailPromise = gmailCacheByUser.get(userId);
-              if (!gmailPromise) {
-                gmailPromise = fetchServerUnreadGmailSnapshot({ userId });
-                gmailCacheByUser.set(userId, gmailPromise);
-              }
-              unreadGmailSnapshot = await gmailPromise;
-            }
-          }
-
           const minutesSinceLastUserMessage = computeMinutesSinceLastUserMessage(messages, now);
           const recentTranscript = messages
             .slice(-8)
@@ -610,7 +528,6 @@ export async function runAutonomousHeartbeatCycle(
             calendarEvents,
             lastMessageAt: latestMessageAt,
             minutesSinceLastUserMessage,
-            unreadGmailSnapshot,
             isProactiveOutreach: true,
             timeZone,
             now,
@@ -623,7 +540,6 @@ export async function runAutonomousHeartbeatCycle(
             wakeTime: soul.proactive.wakeTime,
             calendarEvents,
             permissions: soulWithPerms.permissions,
-            unreadGmailSnapshot,
             timeZone,
             now,
           });

@@ -355,7 +355,8 @@ Return ONLY valid JSON with keys:
       (liteErr instanceof GeminiFallbackAllFailedError &&
         (liteErr.upstreamStatus === 429 ||
           liteErr.upstreamStatus === 503 ||
-          liteErr.upstreamStatus === 404));
+          liteErr.upstreamStatus === 404 ||
+          liteErr.upstreamStatus === 400));
     if (isQuotaOrRate && !signal?.aborted) {
       return await runWithGemmaFallback();
     }

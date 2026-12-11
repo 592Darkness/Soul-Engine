@@ -15,11 +15,10 @@ const PROACTIVE_REFRESH_BUFFER_MS = 12 * 60_000;
 const REMINDER_MIN_MINUTES = 15;
 const REMINDER_MAX_MINUTES = 30;
 const GMAIL_READONLY_SCOPES = [
-  'https://www.googleapis.com/auth/gmail.readonly',
+  'https://www.googleapis.com/auth/gmail.modify',
 ];
 const CALENDAR_READONLY_SCOPES = [
-  'https://www.googleapis.com/auth/calendar.readonly',
-  'https://www.googleapis.com/auth/calendar.events',
+  'https://www.googleapis.com/auth/calendar',
 ];
 
 export interface PollerEmailItem {

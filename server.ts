@@ -53,6 +53,8 @@ import {
   normalizeTtsModel,
 } from './src/constants/modelRegistry.ts';
 import {
+  GOOGLE_WORKSPACE_OAUTH_PARAMS,
+  GOOGLE_WORKSPACE_OAUTH_SCOPES,
   createWorkspaceServerDeps,
   exchangeWorkspaceCodeForUser,
   extractBearerJwt,
@@ -83,6 +85,10 @@ import {
   sanitizeFunctionDeclarations,
   wrapFunctionResponsePayload,
 } from './src/utils/serverSecurity.ts';
+import {
+  createUntrustedExternalDataStreamSanitizer,
+  stripUntrustedExternalData,
+} from './src/utils/promptSanitizer.ts';
 
 const SANITIZED_GMAIL_DECLARATIONS = sanitizeFunctionDeclarations(GMAIL_FUNCTION_DECLARATIONS);
 const SANITIZED_CALENDAR_DECLARATIONS = sanitizeFunctionDeclarations(CALENDAR_FUNCTION_DECLARATIONS);
@@ -1188,6 +1194,7 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
         });
 
         const timestampSanitizer = createLeadingTimestampStreamSanitizer();
+        const untrustedDataSanitizer = createUntrustedExternalDataStreamSanitizer();
         const pendingFunctionCalls: Array<{ name: string; args?: Record<string, unknown> }> = [];
         let rawModelContent: { role?: string; parts?: unknown[] } | null = null;
 
@@ -1226,7 +1233,8 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
             }
           }
           if (chunk.text) {
-            const sanitizedDelta = timestampSanitizer.push(chunk.text);
+            const untrustedCleaned = untrustedDataSanitizer.push(chunk.text);
+            const sanitizedDelta = untrustedCleaned ? timestampSanitizer.push(untrustedCleaned) : '';
             if (sanitizedDelta) {
               fullText += sanitizedDelta;
               sendEvent({ chunk: sanitizedDelta });
@@ -1235,7 +1243,11 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
           collectGroundingSources(chunk.candidates);
         }
 
-        const flushedRemainder = timestampSanitizer.flush();
+        const sanitizedFlush = untrustedDataSanitizer.flush();
+        const flushedLeading = sanitizedFlush ? timestampSanitizer.push(sanitizedFlush) : '';
+        const flushedRemainder = stripUntrustedExternalData(
+          `${flushedLeading}${timestampSanitizer.flush()}`
+        );
         if (flushedRemainder && !clientClosed) {
           fullText += flushedRemainder;
           sendEvent({ chunk: flushedRemainder });
@@ -1396,7 +1408,7 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
           contents: normalizedContents,
           config: {
             abortSignal: abortController.signal,
-            systemInstruction: systemInstruction || undefined,
+            systemInstruction: effectiveSystemInstruction || undefined,
             ...(baseTools.length > 0 ? { tools: baseTools } : {}),
           },
         },
@@ -1416,7 +1428,9 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
         finishReason = String(responseReason);
       }
 
-      const fallbackText = stripLeadingTimestampBracket(extractResponseText(fallbackResponse)).trim();
+      const fallbackText = stripUntrustedExternalData(
+        stripLeadingTimestampBracket(extractResponseText(fallbackResponse))
+      ).trim();
       if (fallbackText) {
         fullText = fallbackText;
         sendEvent({ chunk: fallbackText });
@@ -1712,46 +1726,44 @@ app.post(['/api/ai/extract', '/api/memory/post-turn-extract'], aiRateLimit, asyn
       return;
     }
 
-    const {
-      soulName,
-      userName,
-      userMessage,
-      assistantReply,
-      callTranscript,
-      callDurationSec,
-      currentDateTimeISO,
-      timeZone,
-      existingMemories,
-      activeGoals,
-      openThreads,
-      learnedFacts,
-      sharedNotes,
-      activeEvents,
-    } = req.body as {
-      soulName: string;
-      userName: string;
-      userMessage?: string;
-      assistantReply?: string;
-      callTranscript?: string;
-      callDurationSec?: number;
-      currentDateTimeISO?: string;
-      timeZone?: string;
-      existingMemories?: string[];
-      activeGoals?: string[];
-      openThreads?: string[];
-      learnedFacts?: string[];
-      sharedNotes?: string;
-      activeEvents?: Array<{
-        id: string;
-        title: string;
-        dateTimeISO: string;
-        notes?: string;
-        source?: string;
-      }>;
-    };
+    const bodyObj =
+      req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+    const safeStr = (val: unknown, fallback = ''): string =>
+      typeof val === 'string' ? val : val === null || val === undefined ? fallback : String(val);
+    const safeStrArray = (val: unknown): string[] =>
+      Array.isArray(val) ? val.map((item) => safeStr(item).trim()).filter(Boolean) : [];
 
-    if (!assistantReply?.trim() && !userMessage?.trim() && !callTranscript?.trim()) {
-      res.status(400).json({ error: 'User message, assistant reply, or call transcript is required.' });
+    const soulName = safeStr(bodyObj.soulName, 'Soul').trim() || 'Soul';
+    const userName = safeStr(bodyObj.userName, 'User').trim() || 'User';
+    const cleanUserMessage = stripUntrustedExternalData(safeStr(bodyObj.userMessage)).trim();
+    const cleanAssistantReply = stripUntrustedExternalData(safeStr(bodyObj.assistantReply)).trim();
+    const cleanCallTranscript = stripUntrustedExternalData(safeStr(bodyObj.callTranscript)).trim();
+    const callDurationSec =
+      typeof bodyObj.callDurationSec === 'number' && Number.isFinite(bodyObj.callDurationSec)
+        ? bodyObj.callDurationSec
+        : undefined;
+    const currentDateTimeISO = safeStr(bodyObj.currentDateTimeISO).trim() || undefined;
+    const timeZone = safeStr(bodyObj.timeZone).trim() || undefined;
+    const existingMemories = safeStrArray(bodyObj.existingMemories);
+    const activeGoals = safeStrArray(bodyObj.activeGoals);
+    const openThreads = safeStrArray(bodyObj.openThreads);
+    const learnedFacts = safeStrArray(bodyObj.learnedFacts);
+    const sharedNotes = safeStr(bodyObj.sharedNotes);
+    const activeEvents = Array.isArray(bodyObj.activeEvents)
+      ? bodyObj.activeEvents
+          .filter((ev): ev is Record<string, unknown> => Boolean(ev && typeof ev === 'object'))
+          .map((ev) => ({
+            id: safeStr(ev.id).trim(),
+            title: safeStr(ev.title).trim(),
+            dateTimeISO: safeStr(ev.dateTimeISO).trim(),
+            notes: safeStr(ev.notes).trim() || undefined,
+            source: safeStr(ev.source).trim() || undefined,
+          }))
+          .filter((ev) => Boolean(ev.id && ev.title))
+      : [];
+
+    if (!cleanAssistantReply && !cleanUserMessage && !cleanCallTranscript) {
+      res.json(normalizePostTurnExtractionResult({}));
       return;
     }
 
@@ -1761,7 +1773,7 @@ app.post(['/api/ai/extract', '/api/memory/post-turn-extract'], aiRateLimit, asyn
     });
 
     const eventsList =
-      (activeEvents || [])
+      activeEvents
         .slice(0, 15)
         .map(
           (ev) =>
@@ -1769,25 +1781,25 @@ app.post(['/api/ai/extract', '/api/memory/post-turn-extract'], aiRateLimit, asyn
         )
         .join('\n') || 'None';
 
-    const exchangeBlock = callTranscript?.trim()
+    const exchangeBlock = cleanCallTranscript
       ? `Live Voice Call Transcript (Duration: ${typeof callDurationSec === 'number' ? `${callDurationSec}s` : 'live'}; analyze ALL spoken turns):
-${callTranscript.trim()}`
-      : `${userName || 'User'}: ${userMessage || '(no text)'}
-${soulName}: ${assistantReply || '(no text)'}`;
+${cleanCallTranscript}`
+      : `${userName}: ${cleanUserMessage || '(no text)'}
+${soulName}: ${cleanAssistantReply || '(no text)'}`;
 
-    const promptText = `You are a quiet background memory & task lifecycle extractor for "${soulName}" chatting with "${userName || 'User'}".
+    const promptText = `You are a quiet background memory & task lifecycle extractor for "${soulName}" chatting with "${userName}".
 Current local reference time: ${currentDateTimeISO || new Date().toISOString()} (${timeZone || 'America/Guyana'}).
 
 Current Active State:
-- Active Goals: ${(activeGoals || []).join(' | ') || 'None'}
-- Open Threads: ${(openThreads || []).join(' | ') || 'None'}
-- Learned Facts: ${(learnedFacts || []).slice(0, 20).join(' | ') || 'None'}
+- Active Goals: ${activeGoals.join(' | ') || 'None'}
+- Open Threads: ${openThreads.join(' | ') || 'None'}
+- Learned Facts: ${learnedFacts.slice(0, 20).join(' | ') || 'None'}
 - Living Tracker (sharedNotes):
-${sharedNotes?.trim() || '(empty)'}
+${sharedNotes.trim() || '(empty)'}
 - Active Schedule Events:
 ${eventsList}
 - Existing Memories (DO NOT duplicate):
-${(existingMemories || []).slice(0, 24).map((m) => `- ${m}`).join('\n') || 'None'}
+${existingMemories.slice(0, 24).map((m) => `- ${m}`).join('\n') || 'None'}
 
 Latest Exchange to Analyze:
 ${exchangeBlock}
@@ -1903,13 +1915,19 @@ Return ONLY valid JSON with keys:
     try {
       parsed = await runWithLite();
     } catch (liteErr) {
-      const isQuotaOrRate =
-        isRateLimitOrQuotaError(liteErr) ||
-        (liteErr instanceof GeminiFallbackAllFailedError &&
-          (liteErr.upstreamStatus === 429 ||
-            liteErr.upstreamStatus === 503 ||
-            liteErr.upstreamStatus === 404));
-      if (isQuotaOrRate && !ac.signal.aborted) {
+      const liteStatus =
+        (liteErr instanceof GeminiFallbackAllFailedError ? liteErr.upstreamStatus : undefined) ||
+        extractHttpStatus(liteErr) ||
+        formatApiError(liteErr).status;
+      const shouldFallbackToGemma =
+        !ac.signal.aborted &&
+        !isAuthError(liteErr) &&
+        (isRateLimitOrQuotaError(liteErr) ||
+          liteStatus === 429 ||
+          liteStatus === 503 ||
+          liteStatus === 404 ||
+          liteStatus === 400);
+      if (shouldFallbackToGemma) {
         parsed = await runWithGemmaFallback();
       } else {
         throw liteErr;
@@ -1918,7 +1936,8 @@ Return ONLY valid JSON with keys:
 
     res.json(normalizePostTurnExtractionResult(parsed));
   } catch (err) {
-    const status = (err as { status?: number }).status || formatApiError(err).status || 502;
+    const rawStatus = (err as { status?: number }).status || formatApiError(err).status || 502;
+    const status = rawStatus === 400 ? 502 : rawStatus;
     const message = err instanceof Error ? err.message : formatApiError(err).message || 'Post-turn extraction failed';
     console.error(`[API Error] /api/ai/extract failed with status ${status}: ${message}`);
     res.status(status).json({ error: message });
@@ -2094,7 +2113,6 @@ app.post('/api/soul/thought', aiRateLimit, async (req, res) => {
       timeSummary,
       upcomingSchedule,
       sharedNotes,
-      unreadGmailSnapshot,
       minutesSinceLastUserMessage,
       systemInstruction,
       model: reqModel,
@@ -2109,7 +2127,6 @@ app.post('/api/soul/thought', aiRateLimit, async (req, res) => {
       timeSummary?: string;
       upcomingSchedule?: string;
       sharedNotes?: string;
-      unreadGmailSnapshot?: string;
       minutesSinceLastUserMessage?: number | null;
       systemInstruction?: string;
       model?: string;
@@ -2160,7 +2177,7 @@ app.post('/api/soul/thought', aiRateLimit, async (req, res) => {
 
     const resolvedSystemInstruction = systemInstruction?.trim()
       ? systemInstruction.trim()
-      : `You are ${soulName} texting ${userName || 'your friend'} spontaneously on WhatsApp. Obey your persona, formatting rules, and voice completely. Keep it concise, natural, zero asterisks or roleplay, ZERO generic assistant phrasing ("Just a quick reminder", "Thinking of you", "Hope you're doing well"), and NEVER output timestamp brackets like [3:24 PM]. Everything in the schedule or Gmail snapshot belongs strictly to ${userName || 'the user'}, never to you.`;
+      : `You are ${soulName} texting ${userName || 'your friend'} spontaneously on WhatsApp. Obey your persona, formatting rules, and voice completely. Keep it concise, natural, zero asterisks or roleplay, ZERO generic assistant phrasing ("Just a quick reminder", "Thinking of you", "Hope you're doing well"), and NEVER output timestamp brackets like [3:24 PM]. Everything in the schedule belongs strictly to ${userName || 'the user'}, never to you.`;
 
     const promptSections = [
       `Write ${soulName}'s spontaneous unprompted text message to ${userName || 'the user'} right now.`,
@@ -2168,9 +2185,6 @@ app.post('/api/soul/thought', aiRateLimit, async (req, res) => {
       silenceText && !timeSummary?.includes("Minutes since user's last reply") ? silenceText : '',
       upcomingSchedule?.trim() && !timeSummary?.includes('UPCOMING SCHEDULE')
         ? `[${(userName || 'USER').toUpperCase()}'S PERSONAL UPCOMING SCHEDULE]\n${upcomingSchedule.trim()}`
-        : '',
-      unreadGmailSnapshot?.trim() && !timeSummary?.includes('UNREAD GMAIL SNAPSHOT')
-        ? `[${(userName || 'USER').toUpperCase()}'S UNREAD GMAIL SNAPSHOT]\n${unreadGmailSnapshot.trim()}`
         : '',
       sharedNotes?.trim() ? `[LIVING TRACKER & SHARED NOTES]\n${sharedNotes.trim()}` : '',
       activeDirective
@@ -5036,10 +5050,27 @@ app.post('/api/webhook-proxy', proxyRateLimit, async (req, res) => {
 });
 
 // 18. Persistent Google Workspace OAuth Exchange, Token Refresh & Server-Side Proxy Pipeline
-app.post('/api/google/workspace/oauth/init', proxyRateLimit, (_req, res) => {
+app.post('/api/google/workspace/oauth/init', proxyRateLimit, (req, res) => {
   const verifiedUserId = String(res.locals.verifiedUserId || '');
+  const { scopes } = (req.body || {}) as { scopes?: unknown };
+  const requestedScopes =
+    Array.isArray(scopes) && scopes.some((s) => typeof s === 'string' && s.trim())
+      ? Array.from(
+          new Set(
+            scopes
+              .filter((s): s is string => typeof s === 'string')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          )
+        )
+      : [...GOOGLE_WORKSPACE_OAUTH_SCOPES];
   const { state, expiresAt } = signOAuthStateToken({ userId: verifiedUserId });
-  res.json({ state, expiresAt });
+  res.json({
+    state,
+    expiresAt,
+    scopes: requestedScopes,
+    ...GOOGLE_WORKSPACE_OAUTH_PARAMS,
+  });
 });
 
 app.post('/api/google/workspace/exchange', proxyRateLimit, async (req, res) => {
@@ -5067,10 +5098,22 @@ app.post('/api/google/workspace/exchange', proxyRateLimit, async (req, res) => {
       return;
     }
 
+    const normalizedRequestedScopes =
+      Array.isArray(scopes) && scopes.some((s) => typeof s === 'string' && s.trim())
+        ? Array.from(
+            new Set(
+              scopes
+                .filter((s): s is string => typeof s === 'string')
+                .map((s) => s.trim())
+                .filter(Boolean)
+            )
+          )
+        : [...GOOGLE_WORKSPACE_OAUTH_SCOPES];
+
     const result = await exchangeWorkspaceCodeForUser(deps, {
       userId: verifiedUserId,
       code: typeof code === 'string' ? code : '',
-      requestedScopes: Array.isArray(scopes) ? scopes.filter((s): s is string => typeof s === 'string') : undefined,
+      requestedScopes: normalizedRequestedScopes,
       redirectUri: typeof redirectUri === 'string' && redirectUri.trim() ? redirectUri.trim() : 'postmessage',
     });
 

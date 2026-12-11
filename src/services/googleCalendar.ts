@@ -8,8 +8,8 @@ import {
   subscribeOAuthState,
 } from '../utils/googleOAuthManager';
 
-const CALENDAR_READ_SCOPE = 'https://www.googleapis.com/auth/calendar.readonly';
-const CALENDAR_WRITE_SCOPE = 'https://www.googleapis.com/auth/calendar.events';
+const CALENDAR_READ_SCOPE = 'https://www.googleapis.com/auth/calendar';
+const CALENDAR_WRITE_SCOPE = 'https://www.googleapis.com/auth/calendar';
 
 export function getCalendarAccessToken(): string | null {
   return null;

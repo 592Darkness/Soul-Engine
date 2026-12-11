@@ -97,10 +97,11 @@ function setupMockSupabaseSession(userId: string, jwt: string, hasStoredRow = tr
 }
 
 test('Google Workspace service scopes match exact requirements', () => {
-  assert.ok(GOOGLE_WORKSPACE_SERVICES.gmail.scopes.includes('https://www.googleapis.com/auth/gmail.readonly'));
+  assert.ok(GOOGLE_WORKSPACE_SERVICES.gmail.scopes.includes('https://www.googleapis.com/auth/gmail.modify'));
   assert.ok(GOOGLE_WORKSPACE_SERVICES.gmail.scopes.includes('https://www.googleapis.com/auth/gmail.compose'));
-  assert.ok(GOOGLE_WORKSPACE_SERVICES.calendar.scopes.includes('https://www.googleapis.com/auth/calendar.readonly'));
-  assert.ok(GOOGLE_WORKSPACE_SERVICES.calendar.scopes.includes('https://www.googleapis.com/auth/calendar.events'));
+  assert.ok(GOOGLE_WORKSPACE_SERVICES.gmail.scopes.includes('https://www.googleapis.com/auth/gmail.settings.basic'));
+  assert.equal(GOOGLE_WORKSPACE_SERVICES.gmail.scopes.includes('https://www.googleapis.com/auth/gmail.readonly'), false);
+  assert.deepEqual(GOOGLE_WORKSPACE_SERVICES.calendar.scopes, ['https://www.googleapis.com/auth/calendar']);
   assert.ok(GOOGLE_WORKSPACE_SERVICES.tasks.scopes.includes('https://www.googleapis.com/auth/tasks'));
   assert.ok(GOOGLE_WORKSPACE_SERVICES.drive.scopes.includes('https://www.googleapis.com/auth/drive.readonly'));
   assert.ok(GOOGLE_WORKSPACE_SERVICES.contacts.scopes.includes('https://www.googleapis.com/auth/contacts.readonly'));
@@ -111,17 +112,17 @@ test('checkHasGrantedScopes verifies all required scopes accurately', () => {
   const tokenResp: GoogleTokenResponse = {
     access_token: 'test-access-token',
     expires_in: 3600,
-    scope: 'https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/calendar.readonly',
+    scope: 'https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/calendar',
     token_type: 'Bearer',
   };
 
   assert.equal(
-    checkHasGrantedScopes(tokenResp, ['https://www.googleapis.com/auth/gmail.readonly']),
+    checkHasGrantedScopes(tokenResp, ['https://www.googleapis.com/auth/gmail.modify']),
     true
   );
   assert.equal(
     checkHasGrantedScopes(tokenResp, [
-      'https://www.googleapis.com/auth/gmail.readonly',
+      'https://www.googleapis.com/auth/gmail.modify',
       'https://www.googleapis.com/auth/gmail.compose',
     ]),
     false
@@ -158,7 +159,7 @@ test('GIS Authorization Code flow obtains signed state from /api/google/workspac
               requestCode: () => {
                 cfg.callback({
                   code: '4/0AcvDMr-auth-code',
-                  scope: 'https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/tasks',
+                  scope: 'https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/tasks',
                   state: cfg.state,
                 });
               },
@@ -178,9 +179,11 @@ test('GIS Authorization Code flow obtains signed state from /api/google/workspac
     },
   };
 
+  let initPayload: Record<string, unknown> = {};
   globalThis.fetch = (async (url, init) => {
     if (url === '/api/google/workspace/oauth/init') {
       assert.equal(new Headers(init?.headers).get('Authorization'), 'Bearer supabase-jwt-123');
+      initPayload = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
       return new Response(
         JSON.stringify({
           state: 'signed-state-1',
@@ -198,7 +201,7 @@ test('GIS Authorization Code flow obtains signed state from /api/google/workspac
         expires_at: new Date(Date.now() + 3600_000).toISOString(),
         expires_in: 3600,
         scopes: [
-          'https://www.googleapis.com/auth/gmail.readonly',
+          'https://www.googleapis.com/auth/gmail.modify',
           'https://www.googleapis.com/auth/tasks',
         ],
       }),
@@ -210,13 +213,18 @@ test('GIS Authorization Code flow obtains signed state from /api/google/workspac
     clearGoogleTokens();
     const resp = await requestGoogleAccessToken({
       scopes: [
-        'https://www.googleapis.com/auth/gmail.readonly',
+        'https://www.googleapis.com/auth/gmail.modify',
         'https://www.googleapis.com/auth/gmail.compose',
+        'https://www.googleapis.com/auth/gmail.settings.basic',
         'https://www.googleapis.com/auth/tasks',
       ],
       serviceId: 'batch',
     });
 
+    assert.equal(initPayload.access_type, 'offline');
+    assert.equal(initPayload.prompt, 'consent');
+    assert.equal(initPayload.include_granted_scopes, true);
+    assert.ok(Array.isArray(initPayload.scopes));
     assert.equal(capturedConfigs[0]?.ux_mode, 'popup');
     assert.equal(capturedConfigs[0]?.access_type, 'offline');
     assert.equal(capturedConfigs[0]?.prompt, 'consent');

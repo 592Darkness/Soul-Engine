@@ -615,8 +615,8 @@ test('computeMinutesSinceLastUserMessage and buildSoulSystemInstruction inject p
   assert.ok(prompt.includes('Vary your opening hook, phrasing, and cadence across consecutive check-ins'));
   assert.ok(prompt.includes("Minutes since user's last reply: 74 minutes (exceeds 60-minute threshold)"));
   assert.ok(prompt.includes("[USER'S PERSONAL UPCOMING SCHEDULE (Today & Tomorrow — belongs to the user, NOT you)]"));
-  assert.ok(prompt.includes("[USER'S UNREAD GMAIL SNAPSHOT]"));
-  assert.ok(prompt.includes('Contract deadline today'));
+  assert.equal(prompt.includes("[USER'S UNREAD GMAIL SNAPSHOT]"), false);
+  assert.equal(prompt.includes('Contract deadline today'), false);
   assert.equal(isWithinQuietHours('23:00', '07:00', new Date('2026-12-09T03:30:00.000Z'), 'America/Guyana'), true); // 23:30 in Guyana
   assert.equal(isWithinQuietHours('23:00', '07:00', new Date('2026-12-09T16:30:00.000Z'), 'America/Guyana'), false); // 12:30 PM in Guyana
 });

@@ -73,9 +73,9 @@ test('extractBearerJwt and parseGoogleScopes parse valid headers and scope strin
   assert.equal(extractBearerJwt(undefined), null);
 
   assert.deepEqual(
-    parseGoogleScopes('https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/tasks'),
+    parseGoogleScopes('https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/tasks'),
     [
-      'https://www.googleapis.com/auth/gmail.readonly',
+      'https://www.googleapis.com/auth/gmail.modify',
       'https://www.googleapis.com/auth/tasks',
     ]
   );
@@ -102,7 +102,7 @@ test('exchangeWorkspaceCodeForUser exchanges GIS auth code with postmessage redi
           refresh_token: '1//offline-refresh-token',
           expires_in: 3600,
           scope:
-            'https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/calendar.events',
+            'https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/calendar',
           token_type: 'Bearer',
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
@@ -113,7 +113,7 @@ test('exchangeWorkspaceCodeForUser exchanges GIS auth code with postmessage redi
   const result = await exchangeWorkspaceCodeForUser(deps, {
     userId: 'user-1',
     code: '4/0AcvDMr-code',
-    requestedScopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+    requestedScopes: ['https://www.googleapis.com/auth/gmail.modify'],
   });
 
   assert.equal(result.status, 200);
@@ -133,8 +133,8 @@ test('exchangeWorkspaceCodeForUser exchanges GIS auth code with postmessage redi
   assert.equal(stored.access_token, 'ya29.fresh-access');
   assert.equal(stored.expires_at, new Date(1_700_000_000_000 + 3600_000).toISOString());
   assert.deepEqual(stored.scopes, [
-    'https://www.googleapis.com/auth/gmail.readonly',
-    'https://www.googleapis.com/auth/calendar.events',
+    'https://www.googleapis.com/auth/gmail.modify',
+    'https://www.googleapis.com/auth/calendar',
   ]);
 });
 
@@ -145,7 +145,7 @@ test('exchangeWorkspaceCodeForUser preserves existing refresh_token and merges s
       refresh_token: '1//existing-refresh',
       access_token: 'ya29.old',
       expires_at: new Date(1_700_000_000_000).toISOString(),
-      scopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+      scopes: ['https://www.googleapis.com/auth/gmail.modify'],
     },
   });
 
@@ -174,7 +174,7 @@ test('exchangeWorkspaceCodeForUser preserves existing refresh_token and merges s
   const stored = store.get('user-2');
   assert.equal(stored?.refresh_token, '1//existing-refresh');
   assert.deepEqual(stored?.scopes, [
-    'https://www.googleapis.com/auth/gmail.readonly',
+    'https://www.googleapis.com/auth/gmail.modify',
     'https://www.googleapis.com/auth/tasks',
   ]);
 });
@@ -265,7 +265,7 @@ test('getOrRefreshWorkspaceTokenForUser deletes row and marks disconnected on in
       refresh_token: '1//revoked-token',
       access_token: 'ya29.stale',
       expires_at: new Date(now - 5_000).toISOString(),
-      scopes: ['https://www.googleapis.com/auth/gmail.readonly'],
+      scopes: ['https://www.googleapis.com/auth/gmail.modify'],
     },
   });
 

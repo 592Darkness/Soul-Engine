@@ -25,6 +25,7 @@ import {
   computeWavDurationSecFromBase64,
   stripVoiceNoteTags,
 } from '../utils/voiceNoteTriggers';
+import { stripUntrustedExternalData } from '../utils/promptSanitizer';
 import {
   normalizeEmbeddingModel,
   normalizeTextModel,
@@ -468,14 +469,14 @@ export async function streamSoulReply(params: {
             receivedAnyText = true;
             params.onRetryStatus?.(null);
           }
-          fullText = payload.replaceText.replace(/<\/?untrusted_external_data>/gi, '');
+          fullText = stripUntrustedExternalData(payload.replaceText);
           params.onChunk(fullText);
         } else if (payload.chunk) {
           if (!receivedAnyText) {
             receivedAnyText = true;
             params.onRetryStatus?.(null);
           }
-          fullText += payload.chunk.replace(/<\/?untrusted_external_data>/gi, '');
+          fullText = stripUntrustedExternalData(fullText + payload.chunk);
           params.onChunk(fullText);
         }
         if (payload.gmailComposeCard && typeof payload.gmailComposeCard === 'object') {
@@ -496,9 +497,11 @@ export async function streamSoulReply(params: {
         }
         if (payload.done) {
           if (typeof payload.text === 'string' && payload.text.trim()) {
-            fullText = stripVoiceNoteTags(payload.text).replace(
-              /\[?\[SEND_PHOTO(?:\s*:[^\]]*)?\]?\]/gi,
-              ''
+            fullText = stripUntrustedExternalData(
+              stripVoiceNoteTags(payload.text).replace(
+                /\[?\[SEND_PHOTO(?:\s*:[^\]]*)?\]?\]/gi,
+                ''
+              )
             ).trim();
           }
           if (payload.voiceNote) {
@@ -648,7 +651,33 @@ export async function extractPostTurnTracking(params: {
   }>;
   signal?: AbortSignal;
 }): Promise<PostTurnExtractionResult> {
-  const { signal, ...body } = params;
+  const { signal, ...rawBody } = params;
+  const cleanUserMessage = stripUntrustedExternalData(String(rawBody.userMessage || '')).trim();
+  const cleanAssistantReply = stripUntrustedExternalData(String(rawBody.assistantReply || '')).trim();
+  const cleanCallTranscript = stripUntrustedExternalData(String(rawBody.callTranscript || '')).trim();
+  if (!cleanUserMessage && !cleanAssistantReply && !cleanCallTranscript) {
+    return {
+      newMemories: [],
+      newGoals: [],
+      newThreads: [],
+      learnedFacts: [],
+      newCalendarEvents: [],
+      completedGoals: [],
+      resolvedThreads: [],
+      completedEventIds: [],
+      sharedNotesChanged: false,
+      updatedSharedNotes: '',
+      evolutionSummary: '',
+    };
+  }
+  const body = {
+    ...rawBody,
+    soulName: String(rawBody.soulName || '').trim() || 'Soul',
+    userName: String(rawBody.userName || '').trim() || 'User',
+    userMessage: cleanUserMessage,
+    assistantReply: cleanAssistantReply,
+    ...(cleanCallTranscript ? { callTranscript: cleanCallTranscript } : {}),
+  };
   const accessToken = await getSupabaseAccessToken();
   if (!accessToken) {
     throw new FatalApiError('Please sign in to your Soul Engine account first.', 401);

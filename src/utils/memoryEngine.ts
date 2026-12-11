@@ -503,12 +503,6 @@ export function buildTimeAwarenessContext(params: {
   if (openTasksText) {
     liveLines.push('[OPEN GOOGLE TASKS]', openTasksText);
   }
-  if (params.unreadGmailSnapshot?.trim()) {
-    liveLines.push(
-      '[USER\'S UNREAD GMAIL SNAPSHOT]',
-      wrapUntrustedExternalData('gmail_unread', params.unreadGmailSnapshot.trim())
-    );
-  }
   const liveTemporalBlock = liveLines.join('\n');
 
   return {

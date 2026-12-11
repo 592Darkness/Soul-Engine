@@ -16,21 +16,19 @@ export const GOOGLE_WORKSPACE_SERVICES: Record<GoogleWorkspaceServiceId, Service
     id: 'gmail',
     name: 'Gmail',
     category: 'Communication',
-    description: 'Read incoming emails and compose drafted Soul letters and summaries.',
+    description: 'Search, read, organize, and compose emails, drafts, and settings.',
     scopes: [
-      'https://www.googleapis.com/auth/gmail.readonly',
+      'https://www.googleapis.com/auth/gmail.modify',
       'https://www.googleapis.com/auth/gmail.compose',
+      'https://www.googleapis.com/auth/gmail.settings.basic',
     ],
   },
   calendar: {
     id: 'calendar',
     name: 'Google Calendar',
     category: 'Productivity',
-    description: 'Sync scheduled events, sleep routines, study blocks, and reminders.',
-    scopes: [
-      'https://www.googleapis.com/auth/calendar.readonly',
-      'https://www.googleapis.com/auth/calendar.events',
-    ],
+    description: 'Sync, create, update, and manage scheduled events and reminders.',
+    scopes: ['https://www.googleapis.com/auth/calendar'],
   },
   tasks: {
     id: 'tasks',
@@ -719,10 +717,16 @@ export async function requestGoogleAccessToken(options: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${session.jwt}`,
       },
-      body: JSON.stringify({}),
+      body: JSON.stringify({
+        scopes: scopesToRequest,
+        access_type: 'offline',
+        prompt: options.prompt ?? 'consent',
+        include_granted_scopes: true,
+      }),
     });
     const initData = (await initResp.json().catch(() => ({}))) as {
       state?: string;
+      scopes?: string[];
       error?: string;
     };
     if (!initResp.ok || !initData.state) {
@@ -754,7 +758,8 @@ export async function requestGoogleAccessToken(options: {
       clientId,
       ux_mode: 'popup',
       access_type: 'offline',
-      prompt: options.prompt || 'consent',
+      prompt: options.prompt ?? 'consent',
+      include_granted_scopes: true,
       origin: typeof window !== 'undefined' ? window.location.origin : '',
     },
   });

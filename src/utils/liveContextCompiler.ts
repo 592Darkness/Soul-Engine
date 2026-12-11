@@ -174,17 +174,8 @@ export function compileLiveSoulContext(params: {
     let lastSynced: number | null = null;
 
     if (meta.key === 'gmail' && workspace) {
-      const items = workspace.gmail.items.slice(0, 6);
-      itemCount = items.length;
+      // Passive Gmail inbox injection is disabled; Gmail is accessed strictly via explicit tool calls.
       lastSynced = workspace.gmail.lastSynced;
-      if (items.length > 0) {
-        sectionBody = items
-          .map(
-            (m) =>
-              `- From: ${m.from} | Subject: "${m.subject}" | Snippet: ${m.snippet.slice(0, 140)}`
-          )
-          .join('\n');
-      }
     } else if (meta.key === 'calendar' && workspace) {
       const nowMs = Date.now();
       const items = workspace.calendar.items

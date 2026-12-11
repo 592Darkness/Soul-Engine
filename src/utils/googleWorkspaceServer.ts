@@ -7,6 +7,20 @@ import {
 
 export const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 export const TOKEN_REFRESH_BUFFER_MS = 60_000;
+export const GOOGLE_WORKSPACE_OAUTH_SCOPES = [
+  'https://www.googleapis.com/auth/gmail.modify',
+  'https://www.googleapis.com/auth/gmail.compose',
+  'https://www.googleapis.com/auth/gmail.settings.basic',
+  'https://www.googleapis.com/auth/calendar',
+  'https://www.googleapis.com/auth/tasks',
+  'https://www.googleapis.com/auth/drive.readonly',
+  'https://www.googleapis.com/auth/contacts.readonly',
+] as const;
+export const GOOGLE_WORKSPACE_OAUTH_PARAMS = {
+  access_type: 'offline',
+  prompt: 'consent',
+  include_granted_scopes: true,
+} as const;
 
 export interface GoogleWorkspaceTokenRow {
   user_id: string;

@@ -40,9 +40,13 @@ import {
 import { serializeChatContentsForApi } from '../services/geminiClient';
 import {
   UNTRUSTED_DATA_SYSTEM_RULE,
+  createUntrustedExternalDataStreamSanitizer,
   escapeUntrustedDelimiters,
+  stripUntrustedExternalData,
   wrapUntrustedExternalData,
 } from './promptSanitizer';
+import { GOOGLE_WORKSPACE_OAUTH_PARAMS, GOOGLE_WORKSPACE_OAUTH_SCOPES } from './googleWorkspaceServer';
+import { gmailSearchThreads } from '../../server/workspace/gmail';
 import { clearCachedWorkingTtsModelForTests } from './ttsModelFallback';
 
 // Helper to launch ephemeral HTTP server from Express app
@@ -3154,6 +3158,266 @@ test('wrapFunctionResponsePayload wraps primitive and array tool results into { 
   assert.deepEqual(wrapFunctionResponsePayload(null), { result: null });
   assert.deepEqual(wrapFunctionResponsePayload(['a', 'b']), { result: ['a', 'b'] });
   assert.deepEqual(wrapFunctionResponsePayload({ events: [1] }), { events: [1] });
+});
+
+test('stripUntrustedExternalData and stream sanitizer remove full blocks and stray tags across chunk splits', () => {
+  const dirty =
+    'Here is your summary.<untrusted_external_data source="gmail">\nsecret payload\n</untrusted_external_data> All done. </untrusted_external_data><untrusted_external_data source="stray">';
+  assert.equal(stripUntrustedExternalData(dirty), 'Here is your summary. All done. ');
+
+  const sanitizer = createUntrustedExternalDataStreamSanitizer();
+  const chunks = [
+    'Checking ',
+    'your notes.<untru',
+    'sted_external_data source="gmail">\nFrom: Alice\n',
+    '</untrusted_',
+    'external_data> Looks clear!</untr',
+    'usted_external_data>',
+  ];
+  let out = '';
+  for (const c of chunks) {
+    out += sanitizer.push(c);
+  }
+  out += sanitizer.flush();
+  assert.equal(out, 'Checking your notes. Looks clear!');
+});
+
+test('POST /api/ai/chat strips <untrusted_external_data> blocks from streamed SSE output', async () => {
+  const mockAiClient = {
+    models: {
+      generateContentStream: async () => {
+        async function* streamChunks() {
+          yield { text: 'Sure thing.<untrusted_external_data source="gmail">' };
+          yield { text: 'Leaked tool dump' };
+          yield { text: '</untrusted_external_data> Done!', candidates: [{ finishReason: 'STOP' }] };
+        }
+        return streamChunks();
+      },
+      generateContent: async () => ({
+        text: 'Fallback',
+        candidates: [{ finishReason: 'STOP' }],
+      }),
+    },
+  } as unknown as NonNullable<Parameters<typeof createSoulEngineApp>[0]>['aiClient'];
+
+  const app = createSoulEngineApp({
+    verifyJwt: async (jwt: string) => (jwt === 'chat-clean-jwt' ? { userId: 'u-1' } : null),
+    verifySoulOwnership: async () => true,
+    aiClient: mockAiClient,
+  });
+  const { baseUrl, close } = await startEphemeralServer(app);
+
+  try {
+    const resp = await fetch(`${baseUrl}/api/ai/chat`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer chat-clean-jwt',
+      },
+      body: JSON.stringify({
+        contents: [{ role: 'user', parts: [{ text: 'Check my inbox' }] }],
+        soulId: 's-1',
+      }),
+    });
+    assert.equal(resp.status, 200);
+    const sse = await resp.text();
+    assert.ok(!sse.includes('untrusted_external_data'));
+    assert.ok(!sse.includes('Leaked tool dump'));
+    assert.ok(sse.includes('Sure thing.'));
+    assert.ok(sse.includes('Done!'));
+  } finally {
+    await close();
+  }
+});
+
+test('POST /api/ai/extract returns 200 on empty/tool-only turns and omits ThinkingLevel.MINIMAL on gemini-4 fallback', async () => {
+  clearCachedWorkingGeminiModelForTests();
+  const seenCalls: Array<{ model?: string; thinkingLevel?: unknown }> = [];
+
+  const mockAiClient = {
+    models: {
+      generateContent: async (params: { model?: string; config?: { thinkingConfig?: { thinkingLevel?: unknown } } }) => {
+        const thinkingLevel = params.config?.thinkingConfig?.thinkingLevel;
+        seenCalls.push({ model: params.model, thinkingLevel });
+        if (!params.model?.startsWith('gemini-4')) {
+          const err = new Error('429 RESOURCE_EXHAUSTED');
+          (err as { status?: number }).status = 429;
+          throw err;
+        }
+        return {
+          text: JSON.stringify({
+            newMemories: [],
+            newGoals: [],
+            newThreads: [],
+            learnedFacts: [],
+            newCalendarEvents: [],
+            completedGoals: [],
+            resolvedThreads: [],
+            completedEventIds: [],
+            sharedNotesChanged: false,
+            updatedSharedNotes: '',
+            evolutionSummary: 'No changes',
+          }),
+        };
+      },
+    },
+  } as unknown as NonNullable<Parameters<typeof createSoulEngineApp>[0]>['aiClient'];
+
+  const app = createSoulEngineApp({
+    verifyJwt: async (jwt: string) => (jwt === 'extract-jwt' ? { userId: 'u-ext' } : null),
+    verifySoulOwnership: async () => true,
+    aiClient: mockAiClient,
+  });
+  const { baseUrl, close } = await startEphemeralServer(app);
+
+  try {
+    // 1. Empty / stripped-to-empty turn returns 200 instead of 400
+    const emptyResp = await fetch(`${baseUrl}/api/ai/extract`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer extract-jwt',
+      },
+      body: JSON.stringify({
+        soulId: 's-1',
+        userMessage: '',
+        assistantReply: '<untrusted_external_data source="gmail">only tool trace</untrusted_external_data>',
+      }),
+    });
+    assert.equal(emptyResp.status, 200);
+    const emptyJson = (await emptyResp.json()) as { newMemories?: unknown[] };
+    assert.deepEqual(emptyJson.newMemories, []);
+    assert.equal(seenCalls.length, 0);
+
+    // 2. Normal turn falling back to gemini-4-hydrogen omits MINIMAL thinkingLevel and returns 200
+    const okResp = await fetch(`${baseUrl}/api/ai/extract`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer extract-jwt',
+      },
+      body: JSON.stringify({
+        soulId: 's-1',
+        userMessage: 'Remember that I prefer tea over coffee.',
+        assistantReply: 'Got it, tea it is!',
+      }),
+    });
+    assert.equal(okResp.status, 200);
+    const gemini4Calls = seenCalls.filter((c) => c.model?.startsWith('gemini-4'));
+    assert.ok(gemini4Calls.length > 0, 'Expected fallback attempt on gemini-4 model');
+    for (const c of gemini4Calls) {
+      assert.notEqual(c.thinkingLevel, 'MINIMAL');
+    }
+  } finally {
+    clearCachedWorkingGeminiModelForTests();
+    await close();
+  }
+});
+
+test('gmailSearchThreads executes GET /threads?q=... with metadata hydration and returns empty array for 0 matches', async () => {
+  const requestedUrls: string[] = [];
+  const fakeFetch = (async (input: string | URL) => {
+    const url = String(input);
+    requestedUrls.push(url);
+
+    if (url.includes('q=nothing-matches')) {
+      return new Response(JSON.stringify({ resultSizeEstimate: 0 }), { status: 200 });
+    }
+    if (url.includes('users/me/threads?q=invoice')) {
+      return new Response(
+        JSON.stringify({
+          threads: [{ id: 'thread-1' }],
+          resultSizeEstimate: 1,
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.includes('users/me/threads/thread-1?format=metadata')) {
+      return new Response(
+        JSON.stringify({
+          id: 'thread-1',
+          historyId: 'hist-1',
+          messages: [
+            {
+              id: 'msg-1',
+              labelIds: ['INBOX', 'UNREAD'],
+              snippet: 'Invoice #42 attached',
+              payload: {
+                headers: [
+                  { name: 'Subject', value: 'Invoice #42' },
+                  { name: 'From', value: 'billing@example.com' },
+                  { name: 'To', value: 'user@example.com' },
+                  { name: 'Date', value: 'Thu, 10 Dec 2026 10:00:00 +0000' },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response(JSON.stringify({}), { status: 404 });
+  }) as unknown as typeof fetch;
+
+  const zeroRes = await gmailSearchThreads(
+    'user-1',
+    { query: 'nothing-matches', maxResults: 15 },
+    { accessToken: 'tok-123', fetchImpl: fakeFetch }
+  );
+  assert.deepEqual(zeroRes, { threads: [], count: 0 });
+  assert.ok(requestedUrls[0].includes('/gmail/v1/users/me/threads?q=nothing-matches&maxResults=15'));
+
+  const blankRes = await gmailSearchThreads(
+    'user-1',
+    { query: '   ' },
+    { accessToken: 'tok-123', fetchImpl: fakeFetch }
+  );
+  assert.deepEqual(blankRes, { threads: [], count: 0 });
+
+  const matchRes = await gmailSearchThreads(
+    'user-1',
+    { query: 'invoice', maxResults: 15 },
+    { accessToken: 'tok-123', fetchImpl: fakeFetch }
+  );
+  assert.equal(matchRes.count, 1);
+  assert.equal(matchRes.threads[0].id, 'thread-1');
+  assert.equal(matchRes.threads[0].subject, 'Invoice #42');
+  assert.equal(matchRes.threads[0].sender, 'billing@example.com');
+  assert.equal(matchRes.threads[0].recipients, 'user@example.com');
+  assert.equal(matchRes.threads[0].messageCount, 1);
+});
+
+test('POST /api/google/workspace/oauth/init returns upgraded Workspace scopes and offline/consent params', async () => {
+  const app = createSoulEngineApp({
+    verifyJwt: async (jwt: string) => (jwt === 'oauth-init-jwt' ? { userId: 'u-oauth' } : null),
+  });
+  const { baseUrl, close } = await startEphemeralServer(app);
+
+  try {
+    const resp = await fetch(`${baseUrl}/api/google/workspace/oauth/init`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer oauth-init-jwt',
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(resp.status, 200);
+    const data = (await resp.json()) as {
+      state: string;
+      scopes: string[];
+      access_type: string;
+      prompt: string;
+      include_granted_scopes: boolean;
+    };
+    assert.ok(data.state);
+    assert.deepEqual(data.scopes, [...GOOGLE_WORKSPACE_OAUTH_SCOPES]);
+    assert.equal(data.access_type, GOOGLE_WORKSPACE_OAUTH_PARAMS.access_type);
+    assert.equal(data.prompt, GOOGLE_WORKSPACE_OAUTH_PARAMS.prompt);
+    assert.equal(data.include_granted_scopes, GOOGLE_WORKSPACE_OAUTH_PARAMS.include_granted_scopes);
+  } finally {
+    await close();
+  }
 });
 
 

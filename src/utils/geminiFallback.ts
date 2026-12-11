@@ -183,9 +183,26 @@ export async function generateGeminiWithFallback(
 
     const supportsThinkingLevel =
       modelName.startsWith('gemini-3') || modelName.startsWith('gemini-4');
-    const modelConfig = { ...baseConfig };
+    const supportsMinimalThinking =
+      modelName.includes('flash-lite') || modelName === 'gemini-3-flash-preview';
+    const modelConfig: Record<string, unknown> = { ...baseConfig };
     if (!supportsThinkingLevel && 'thinkingConfig' in modelConfig) {
       delete modelConfig.thinkingConfig;
+    } else if (
+      supportsThinkingLevel &&
+      !supportsMinimalThinking &&
+      modelConfig.thinkingConfig &&
+      typeof modelConfig.thinkingConfig === 'object' &&
+      (modelConfig.thinkingConfig as { thinkingLevel?: unknown }).thinkingLevel === 'MINIMAL'
+    ) {
+      if (modelName.startsWith('gemini-4')) {
+        delete modelConfig.thinkingConfig;
+      } else {
+        modelConfig.thinkingConfig = {
+          ...(modelConfig.thinkingConfig as Record<string, unknown>),
+          thinkingLevel: 'LOW',
+        };
+      }
     }
 
     try {
