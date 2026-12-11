@@ -994,7 +994,7 @@ test('POST /api/ai/tts uses gemini-3.8-flash-lite-tts (never legacy models), fal
       body: JSON.stringify({
         text: 'Hey, I left you a voice note.',
         voiceName: 'Aoede',
-        model: 'gemini-2.5-flash-tts',
+        model: 'gemini-2.5-flash-preview-tts',
       }),
     });
 
@@ -1013,7 +1013,7 @@ test('POST /api/ai/tts uses gemini-3.8-flash-lite-tts (never legacy models), fal
       attemptedCalls.map((c) => c.model),
       ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts']
     );
-    assert.equal(attemptedCalls.some((c) => c.model === 'gemini-2.5-flash-tts'), false);
+    assert.equal(attemptedCalls.some((c) => c.model === 'gemini-2.5-flash-preview-tts'), false);
     assert.equal(attemptedCalls[0].voiceName, 'Aoede');
     assert.equal(attemptedCalls[1].voiceName, 'Aoede');
 
@@ -1059,7 +1059,12 @@ test('POST /api/ai/tts uses gemini-3.8-flash-lite-tts (never legacy models), fal
     assert.ok(failJson.error && failJson.error.length > 0);
     assert.deepEqual(
       attemptedCalls.map((c) => c.model),
-      ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts']
+      [
+        'gemini-3.8-flash-lite-tts',
+        'gemini-3.8-flash-tts',
+        'gemini-3.1-flash-tts',
+        'gemini-2.5-flash-tts',
+      ]
     );
   } finally {
     clearCachedWorkingTtsModelForTests();
@@ -3230,16 +3235,20 @@ test('POST /api/ai/chat strips <untrusted_external_data> blocks from streamed SS
   }
 });
 
-test('POST /api/ai/extract returns 200 on empty/tool-only turns and omits ThinkingLevel.MINIMAL on gemini-4 fallback', async () => {
+test('POST /api/ai/extract returns 200 on empty/tool-only turns, omits thinkingConfig on Gemma 4, and falls back to flash-lite on 429', async () => {
   clearCachedWorkingGeminiModelForTests();
-  const seenCalls: Array<{ model?: string; thinkingLevel?: unknown }> = [];
+  const seenCalls: Array<{ model?: string; thinkingLevel?: unknown; hasThinkingConfig: boolean }> = [];
 
   const mockAiClient = {
     models: {
       generateContent: async (params: { model?: string; config?: { thinkingConfig?: { thinkingLevel?: unknown } } }) => {
         const thinkingLevel = params.config?.thinkingConfig?.thinkingLevel;
-        seenCalls.push({ model: params.model, thinkingLevel });
-        if (!params.model?.startsWith('gemini-4')) {
+        seenCalls.push({
+          model: params.model,
+          thinkingLevel,
+          hasThinkingConfig: Boolean(params.config && 'thinkingConfig' in params.config),
+        });
+        if (params.model !== 'gemini-3.5-flash-lite') {
           const err = new Error('429 RESOURCE_EXHAUSTED');
           (err as { status?: number }).status = 429;
           throw err;
@@ -3289,7 +3298,7 @@ test('POST /api/ai/extract returns 200 on empty/tool-only turns and omits Thinki
     assert.deepEqual(emptyJson.newMemories, []);
     assert.equal(seenCalls.length, 0);
 
-    // 2. Normal turn falling back to gemini-4-hydrogen omits MINIMAL thinkingLevel and returns 200
+    // 2. Normal turn tries Gemma 4 without thinkingConfig and falls back cleanly to gemini-3.5-flash-lite
     const okResp = await fetch(`${baseUrl}/api/ai/extract`, {
       method: 'POST',
       headers: {
@@ -3303,11 +3312,12 @@ test('POST /api/ai/extract returns 200 on empty/tool-only turns and omits Thinki
       }),
     });
     assert.equal(okResp.status, 200);
-    const gemini4Calls = seenCalls.filter((c) => c.model?.startsWith('gemini-4'));
-    assert.ok(gemini4Calls.length > 0, 'Expected fallback attempt on gemini-4 model');
-    for (const c of gemini4Calls) {
-      assert.notEqual(c.thinkingLevel, 'MINIMAL');
+    const gemmaCalls = seenCalls.filter((c) => c.model?.startsWith('gemma-'));
+    assert.ok(gemmaCalls.length >= 2, 'Expected Gemma 4 primary attempts');
+    for (const c of gemmaCalls) {
+      assert.equal(c.hasThinkingConfig, false);
     }
+    assert.ok(seenCalls.some((c) => c.model === 'gemini-3.5-flash-lite'));
   } finally {
     clearCachedWorkingGeminiModelForTests();
     await close();

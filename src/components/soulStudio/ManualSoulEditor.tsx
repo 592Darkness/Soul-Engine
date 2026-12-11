@@ -69,6 +69,7 @@ import { PermissionsMatrixPanel } from '../PermissionsMatrixPanel';
 import { PortraitStudioPanel } from '../PortraitStudioPanel';
 import { SoulAvatar } from '../SoulAvatar';
 import { MindMapSeedsEditor } from './MindMapSeedsEditor';
+import { ProactiveWakeupsPanel } from './ProactiveWakeupsPanel';
 import { VoiceAuditionSelector } from './VoiceAuditionSelector';
 
 export type ManualSectionId = 'identity' | 'psychology' | 'voice' | 'visuals' | 'autonomy';
@@ -1974,6 +1975,12 @@ export const ManualSoulEditor: React.FC<ManualSoulEditorProps> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Proactive Scheduled Wake-Ups (Cron) */}
+              <ProactiveWakeupsPanel
+                soulId={existingSoul?.id}
+                soulName={form.name || existingSoul?.name || 'this Soul'}
+              />
 
               {/* Cumulative Mind Map Seeds */}
               <div className="rounded-2xl border border-[#E1E6F0] bg-white shadow-xs dark:border-[#27272F] dark:bg-[#18181B] dark:shadow-none p-4 sm:p-5 space-y-4">

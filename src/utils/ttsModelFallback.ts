@@ -7,6 +7,8 @@ export const VOICE_NOTE_FALLBACK_TTS_MODEL = 'gemini-3.8-flash-tts';
 export const VOICE_NOTE_TTS_CANDIDATE_MODELS: readonly string[] = [
   'gemini-3.8-flash-lite-tts',
   'gemini-3.8-flash-tts',
+  'gemini-3.1-flash-tts',
+  'gemini-2.5-flash-tts',
 ] as const;
 
 let cachedWorkingTtsModel: string | null = null;

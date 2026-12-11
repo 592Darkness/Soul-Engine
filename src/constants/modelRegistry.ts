@@ -13,11 +13,26 @@ export const DEFAULT_LIVE_MODEL = 'gemini-4-live';
 export const DEFAULT_EMBEDDING_MODEL = 'gemini-embedding-2';
 
 export const CHAT_FALLBACK_CANDIDATES = [
-  'gemini-3.8-flash',
   'gemini-4-hydrogen',
+  'gemini-3.8-flash',
   'gemini-3.6-flash',
+  'gemini-3-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-2.5-flash-lite',
+  'gemma-4-31b-it',
+  'gemma-4-26b-it',
+] as const;
+
+export const BACKGROUND_FALLBACK_CANDIDATES = [
+  'gemma-4-31b-it',
+  'gemma-4-26b-it',
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
+] as const;
+
+export const TRANSCRIBE_FALLBACK_CANDIDATES = [
+  'gemini-transcribe-1',
+  'gemini-3.5-transcribe',
 ] as const;
 
 export const FAST_GEMINI_FALLBACK_CANDIDATES = [
@@ -38,20 +53,26 @@ export const TEXT_GENERATION_MODELS: readonly ModelOption[] = [
     id: 'gemini-3.8-flash',
     label: 'Gemini 3.8 Flash',
     description: 'Frontier default for balanced speed, long-horizon nuance, and natural prose',
-    quota: '15 RPM / 500 RPD',
+    quota: '20 RPD',
     isDefault: true,
   },
   {
     id: 'gemini-4-hydrogen',
     label: 'Gemini 4 Hydrogen',
     description: 'Free-tier flagship reasoning and intricate long-form companion depth',
-    quota: '5 RPM / 20 RPD',
+    quota: '20 RPD',
   },
   {
     id: 'gemini-3.6-flash',
     label: 'Gemini 3.6 Flash',
     description: 'Fast, structured multi-turn companion dialogue and vision understanding',
-    quota: '5 RPM / 20 RPD',
+    quota: '20 RPD',
+  },
+  {
+    id: 'gemini-3-flash',
+    label: 'Gemini 3 Flash',
+    description: 'Responsive Gemini 3 reasoning fallback for live chat turns',
+    quota: '20 RPD',
   },
   {
     id: 'gemini-3.5-flash-lite',
@@ -66,15 +87,21 @@ export const TEXT_GENERATION_MODELS: readonly ModelOption[] = [
     quota: '15 RPM / 500 RPD',
   },
   {
+    id: 'gemini-2.5-flash-lite',
+    label: 'Gemini 2.5 Flash-Lite',
+    description: 'High-quota search grounding & lightweight fallback lane',
+    quota: '20 RPD / 1.5K Search RPD',
+  },
+  {
     id: 'gemma-4-31b-it',
     label: 'Gemma 4 31B',
     description: 'Deep open-weights instruction-tuned reasoning model',
     quota: '30 RPM / 14.4K RPD',
   },
   {
-    id: 'gemma-4-26b-a4b-it',
+    id: 'gemma-4-26b-it',
     label: 'Gemma 4 26B',
-    description: 'Ultra-high-volume daily roleplay & companion banter',
+    description: 'Ultra-high-volume daily roleplay & background synthesis',
     quota: '30 RPM / 14.4K RPD',
   },
 ] as const;
@@ -84,14 +111,26 @@ export const VOICE_NOTE_TTS_MODELS: readonly ModelOption[] = [
     id: 'gemini-3.8-flash-lite-tts',
     label: 'Gemini 3.8 Flash-Lite TTS',
     description: 'Primary low-latency locked voice synthesis with expressive speech metadata',
-    quota: '15 RPM / 500 RPD',
+    quota: '10 RPD',
     isDefault: true,
   },
   {
     id: 'gemini-3.8-flash-tts',
     label: 'Gemini 3.8 Flash TTS',
     description: 'High-expressiveness Gemini 3.8 speech fallback',
-    quota: '15 RPM / 500 RPD',
+    quota: '10 RPD',
+  },
+  {
+    id: 'gemini-3.1-flash-tts',
+    label: 'Gemini 3.1 Flash TTS',
+    description: 'Dedicated Gemini 3.1 locked-voice speech fallback',
+    quota: '10 RPD',
+  },
+  {
+    id: 'gemini-2.5-flash-tts',
+    label: 'Gemini 2.5 Flash TTS',
+    description: 'Stable 2.5 locked-voice speech fallback',
+    quota: '10 RPD',
   },
 ] as const;
 
@@ -135,7 +174,8 @@ export const ALLOWED_LIVE_MODEL_IDS = new Set<string>(
 
 const GEMMA_SHORTHAND_ALIASES: Record<string, string> = {
   'gemma-4-31b': 'gemma-4-31b-it',
-  'gemma-4-26b': 'gemma-4-26b-a4b-it',
+  'gemma-4-26b': 'gemma-4-26b-it',
+  'gemma-4-26b-a4b-it': 'gemma-4-26b-it',
 };
 
 export function isExcludedLegacyModel(raw?: unknown): boolean {

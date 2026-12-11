@@ -201,6 +201,7 @@ export interface Soul {
   avatarConfig: AvatarConfig;
   proactive: ProactiveConfig;
   permissions?: SoulServicePermissions;
+  webSearchEnabled?: boolean;
   isImportedCard?: boolean;
   createdAt: number;
   updatedAt: number;
@@ -363,6 +364,41 @@ export interface WorkspaceReconnectCardState {
   serviceLabel: string;
 }
 
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  sizeBytes: number;
+  dataBase64?: string;
+  textContent?: string;
+  storageUrl?: string;
+}
+
+export interface ChatSource {
+  title: string;
+  uri: string;
+  url?: string;
+}
+
+export type SoulScheduleCronType = 'daily' | 'weekdays' | 'weekends' | 'once';
+
+export interface SoulSchedule {
+  id: string;
+  userId: string;
+  soulId: string;
+  label: string;
+  timeOfDay: string;
+  cronType: SoulScheduleCronType;
+  timezone: string;
+  prompt: string;
+  includeWorkspaceContext: boolean;
+  enabled: boolean;
+  lastRunAt?: string | null;
+  nextRunAt: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ChatMessage {
   id: string;
   role: 'user' | 'soul';
@@ -374,10 +410,11 @@ export interface ChatMessage {
   videoUrl?: string;
   audioUrl?: string;
   voiceNote?: VoiceNoteAttachment;
+  attachments?: ChatAttachment[];
   reactions?: string[];
   replyToId?: string;
   isOOC?: boolean;
-  sources?: Array<{ title: string; uri: string }>;
+  sources?: ChatSource[];
   urlPreviews?: UrlPreviewCard[];
   thoughtBubble?: string;
   actionProposals?: ProposedActionState[];

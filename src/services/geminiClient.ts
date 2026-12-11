@@ -1,12 +1,15 @@
 import type {
   AnchorAngle,
   AvatarConfig,
+  ChatAttachment,
   ExpressionState,
   GeminiModelId,
   MemoryCategory,
   MemoryTier,
   MindMapState,
   Soul,
+  SoulSchedule,
+  SoulScheduleCronType,
   SoulVisualAnchors,
   ThinkingMode,
   VoiceName,
@@ -42,6 +45,7 @@ import {
 export interface GroundingSource {
   title: string;
   uri: string;
+  url?: string;
 }
 
 export interface RetryStatusInfo {
@@ -293,6 +297,7 @@ export async function streamSoulReply(params: {
     role: 'user' | 'model';
     parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }>;
   }>;
+  attachments?: ChatAttachment[];
   webSearchEnabled?: boolean;
   hasUrls?: boolean;
   soulId?: string;
@@ -361,6 +366,19 @@ export async function streamSoulReply(params: {
           thinkingMode: params.thinkingMode,
           systemInstruction: params.systemInstruction,
           contents: cleanContents,
+          ...(params.attachments && params.attachments.length > 0
+            ? {
+                attachments: params.attachments.map((att) => ({
+                  id: att.id,
+                  name: att.name,
+                  mimeType: att.mimeType,
+                  sizeBytes: att.sizeBytes,
+                  ...(att.dataBase64 ? { dataBase64: att.dataBase64 } : {}),
+                  ...(att.textContent ? { textContent: att.textContent } : {}),
+                  ...(att.storageUrl ? { storageUrl: att.storageUrl } : {}),
+                })),
+              }
+            : {}),
           webSearchEnabled: params.webSearchEnabled,
           hasUrls: params.hasUrls,
           stream: true,
@@ -491,9 +509,22 @@ export async function streamSoulReply(params: {
         if (payload.workspaceReconnectCard && typeof payload.workspaceReconnectCard === 'object') {
           params.onWorkspaceReconnectCard?.(payload.workspaceReconnectCard as Record<string, unknown>);
         }
-        if (payload.sources && payload.sources.length > 0) {
-          sources = payload.sources;
-          params.onSources?.(sources);
+        if (Array.isArray(payload.sources) && payload.sources.length > 0) {
+          const normalized = payload.sources
+            .map((s): GroundingSource | null => {
+              const targetUrl = String(s.uri || s.url || '').trim();
+              if (!targetUrl) return null;
+              return {
+                title: String(s.title || targetUrl).trim() || targetUrl,
+                uri: targetUrl,
+                url: targetUrl,
+              };
+            })
+            .filter((s): s is GroundingSource => Boolean(s));
+          if (normalized.length > 0) {
+            sources = normalized;
+            params.onSources?.(sources);
+          }
         }
         if (payload.done) {
           if (typeof payload.text === 'string' && payload.text.trim()) {
@@ -1524,4 +1555,104 @@ export async function streamSoulVoice(params: {
   const audioDataUrl = await synthesizeSoulVoice(params);
   const base64 = audioDataUrl.startsWith('data:') ? audioDataUrl.split(',')[1] : audioDataUrl;
   params.onChunk(base64, 24000);
+}
+
+export async function fetchSoulSchedules(
+  soulId?: string,
+  signal?: AbortSignal
+): Promise<SoulSchedule[]> {
+  const query = soulId ? `?soulId=${encodeURIComponent(soulId)}` : '';
+  const data = await fetchJsonWithRetry<{ schedules?: SoulSchedule[] }>(
+    `/api/schedules${query}`,
+    { method: 'GET' },
+    'Could not load proactive schedules.',
+    { signal }
+  );
+  return Array.isArray(data.schedules) ? data.schedules : [];
+}
+
+export async function createSoulSchedule(
+  input: {
+    soulId: string;
+    label: string;
+    timeOfDay: string;
+    cronType: SoulScheduleCronType;
+    timezone: string;
+    prompt: string;
+    includeWorkspaceContext?: boolean;
+    enabled?: boolean;
+  },
+  signal?: AbortSignal
+): Promise<SoulSchedule> {
+  const data = await fetchJsonWithRetry<{ schedule: SoulSchedule }>(
+    '/api/schedules',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(input),
+    },
+    'Could not create proactive schedule.',
+    { signal }
+  );
+  return data.schedule;
+}
+
+export async function updateSoulSchedule(
+  id: string,
+  patch: Partial<
+    Pick<
+      SoulSchedule,
+      | 'label'
+      | 'timeOfDay'
+      | 'cronType'
+      | 'timezone'
+      | 'prompt'
+      | 'includeWorkspaceContext'
+      | 'enabled'
+    >
+  >,
+  signal?: AbortSignal
+): Promise<SoulSchedule> {
+  const data = await fetchJsonWithRetry<{ schedule: SoulSchedule }>(
+    `/api/schedules/${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    },
+    'Could not update proactive schedule.',
+    { signal }
+  );
+  return data.schedule;
+}
+
+export async function deleteSoulSchedule(
+  id: string,
+  signal?: AbortSignal
+): Promise<{ deleted: boolean; id: string }> {
+  return fetchJsonWithRetry<{ deleted: boolean; id: string }>(
+    `/api/schedules/${encodeURIComponent(id)}`,
+    { method: 'DELETE' },
+    'Could not delete proactive schedule.',
+    { signal }
+  );
+}
+
+export async function runSoulScheduleNow(
+  id: string,
+  signal?: AbortSignal
+): Promise<{
+  ok: boolean;
+  skipped?: boolean;
+  messageId?: string;
+  message?: string;
+  pushSent?: number;
+  schedule?: SoulSchedule;
+}> {
+  return fetchJsonWithRetry(
+    `/api/schedules/${encodeURIComponent(id)}/run-now`,
+    { method: 'POST' },
+    'Could not trigger scheduled wake-up.',
+    { signal }
+  );
 }

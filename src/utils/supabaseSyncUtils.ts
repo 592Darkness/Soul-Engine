@@ -288,6 +288,22 @@ export function sanitizeMessageForCloud(msg: ChatMessage): ChatMessage {
   if (isInlineBase64MediaDataUrl(next.imageUrl)) {
     delete next.imageUrl;
   }
+  if (Array.isArray(next.attachments)) {
+    next.attachments = next.attachments.map((att) => {
+      const storageUrlStr =
+        typeof att.storageUrl === 'string' ? att.storageUrl.trim() : '';
+      const safeStorageUrl =
+        storageUrlStr && !/^data:/i.test(storageUrlStr) ? storageUrlStr : '';
+      return {
+        id: String(att.id || ''),
+        name: String(att.name || 'attachment'),
+        mimeType: String(att.mimeType || 'application/octet-stream'),
+        sizeBytes:
+          typeof att.sizeBytes === 'number' && Number.isFinite(att.sizeBytes) ? att.sizeBytes : 0,
+        ...(safeStorageUrl ? { storageUrl: safeStorageUrl } : {}),
+      };
+    });
+  }
   if (next.metadata !== undefined) {
     next.metadata = stripInlineBase64Deep(next.metadata, { deleteStringKey: true });
   }

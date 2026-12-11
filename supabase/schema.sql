@@ -795,6 +795,48 @@ begin
   end if;
 end $$;
 
+-- 19. Proactive Scheduled Soul Wake-Ups (Server Cron Runner)
+create table if not exists public.soul_schedules (
+  id text not null,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  soul_id text not null,
+  label text not null default 'Scheduled Check-In',
+  cron_type text not null default 'daily' check (cron_type in ('daily', 'weekdays', 'weekends', 'once')),
+  time_of_day text not null,
+  timezone text not null default 'UTC',
+  prompt text not null default 'Check in warmly based on recent context, upcoming calendar events, and active goals.',
+  include_workspace_context boolean not null default true,
+  enabled boolean not null default true,
+  last_run_at timestamptz,
+  next_run_at timestamptz not null,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (user_id, id),
+  foreign key (user_id, soul_id) references public.souls(user_id, id) on delete cascade
+);
+
+create index if not exists soul_schedules_due_idx
+  on public.soul_schedules (enabled, next_run_at asc);
+
+create index if not exists soul_schedules_user_soul_idx
+  on public.soul_schedules (user_id, soul_id, created_at asc);
+
+alter table public.soul_schedules enable row level security;
+
+drop policy if exists "Users can manage own soul schedules" on public.soul_schedules;
+create policy "Users can manage own soul schedules"
+  on public.soul_schedules
+  for all
+  to authenticated
+  using (auth.uid() = user_id)
+  with check (auth.uid() = user_id);
+
+grant all on public.soul_schedules to authenticated;
+grant all on public.soul_schedules to service_role;
+
+drop trigger if exists set_soul_schedules_updated_at on public.soul_schedules;
+create trigger set_soul_schedules_updated_at
+  before update on public.soul_schedules
+  for each row execute function public.set_updated_at();
+
 notify pgrst, 'reload schema';
-
-

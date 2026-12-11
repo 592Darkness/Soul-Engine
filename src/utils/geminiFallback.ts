@@ -1,5 +1,6 @@
 import type { ContentListUnion, GenerateContentConfig, GenerateContentResponse, GoogleGenAI } from '@google/genai';
 import {
+  BACKGROUND_FALLBACK_CANDIDATES,
   CHAT_FALLBACK_CANDIDATES,
   FAST_GEMINI_FALLBACK_CANDIDATES,
   isExcludedLegacyModel,
@@ -9,6 +10,7 @@ import { isFatalAuthError } from './ttsModelFallback.ts';
 
 export const GEMINI_FALLBACK_CANDIDATES = FAST_GEMINI_FALLBACK_CANDIDATES;
 export const GEMINI_CHAT_FALLBACK_CANDIDATES = CHAT_FALLBACK_CANDIDATES;
+export const GEMINI_BACKGROUND_FALLBACK_CANDIDATES = BACKGROUND_FALLBACK_CANDIDATES;
 
 export type GeminiFallbackCandidate = (typeof GEMINI_FALLBACK_CANDIDATES)[number];
 
@@ -184,7 +186,10 @@ export async function generateGeminiWithFallback(
     const supportsThinkingLevel =
       modelName.startsWith('gemini-3') || modelName.startsWith('gemini-4');
     const supportsMinimalThinking =
-      modelName.includes('flash-lite') || modelName === 'gemini-3-flash-preview';
+      modelName === 'gemini-3.5-flash-lite' ||
+      modelName === 'gemini-3.1-flash-lite' ||
+      modelName === 'gemini-3-flash' ||
+      modelName === 'gemini-3-flash-preview';
     const modelConfig: Record<string, unknown> = { ...baseConfig };
     if (!supportsThinkingLevel && 'thinkingConfig' in modelConfig) {
       delete modelConfig.thinkingConfig;

@@ -204,7 +204,7 @@ test('POST /api/soul/thought, /api/soul/diary, and /api/memory/consolidate use f
     models: {
       generateContent: async (req: { model: string }) => {
         triedModels.push(req.model);
-        if (failAll || req.model === 'gemini-3.5-flash-lite') {
+        if (failAll || req.model === 'gemma-4-31b-it') {
           throw makeStatusError(`Upstream failure on ${req.model}`, 503);
         }
         return {
@@ -250,7 +250,7 @@ test('POST /api/soul/thought, /api/soul/diary, and /api/memory/consolidate use f
     assert.equal(thoughtRes.status, 200);
     const thoughtJson = (await thoughtRes.json()) as { thought?: string };
     assert.ok(thoughtJson.thought && thoughtJson.thought.length > 0);
-    assert.deepEqual(triedModels, ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite']);
+    assert.deepEqual(triedModels, ['gemma-4-31b-it', 'gemma-4-26b-it']);
 
     // 2. When all models fail, /api/soul/thought returns 502 with structured JSON { error }
     failAll = true;

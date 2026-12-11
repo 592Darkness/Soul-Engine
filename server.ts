@@ -39,6 +39,7 @@ import {
 } from './src/constants/geminiVoices.ts';
 import { describeCadenceRules } from './src/utils/cadenceRules.ts';
 import {
+  BACKGROUND_FALLBACK_CANDIDATES,
   CHAT_FALLBACK_CANDIDATES,
   DEFAULT_EMBEDDING_MODEL,
   DEFAULT_LIVE_MODEL,
@@ -46,6 +47,7 @@ import {
   FAST_GEMINI_FALLBACK_CANDIDATES,
   LIVE_CALL_FALLBACK_CANDIDATES,
   TEXT_GENERATION_MODELS,
+  TRANSCRIBE_FALLBACK_CANDIDATES,
   isExcludedLegacyModel,
   normalizeEmbeddingModel,
   normalizeLiveModel,
@@ -195,6 +197,7 @@ import {
   signOAuthStateToken,
   SlidingWindowRateLimiter,
   validateAudioBase64Payload,
+  validateChatAttachments,
   validateChatRequestPayload,
   validateImageAttachmentMimeAndSize,
   verifyOAuthStateToken,
@@ -236,6 +239,7 @@ import type {
 } from './src/types/soul.ts';
 import {
   generateGeminiWithFallback,
+  GEMINI_BACKGROUND_FALLBACK_CANDIDATES,
   GEMINI_CHAT_FALLBACK_CANDIDATES,
   GEMINI_FALLBACK_CANDIDATES,
   getCachedWorkingGeminiModel,
@@ -250,11 +254,14 @@ import {
 
 export {
   generateGeminiWithFallback,
+  GEMINI_BACKGROUND_FALLBACK_CANDIDATES,
   GEMINI_CHAT_FALLBACK_CANDIDATES,
   GEMINI_FALLBACK_CANDIDATES,
+  BACKGROUND_FALLBACK_CANDIDATES,
   CHAT_FALLBACK_CANDIDATES,
   FAST_GEMINI_FALLBACK_CANDIDATES,
   LIVE_CALL_FALLBACK_CANDIDATES,
+  TRANSCRIBE_FALLBACK_CANDIDATES,
   getCachedWorkingGeminiModel,
   setCachedWorkingGeminiModel,
   clearCachedWorkingGeminiModelForTests,
@@ -418,7 +425,7 @@ function resolveThinkingLevel(
   model: string,
   requested?: string
 ): ThinkingLevel | undefined {
-  if (model.startsWith('gemma-')) {
+  if (model.startsWith('gemma-') || model === 'gemini-2.5-flash-lite') {
     return undefined;
   }
   if (model === 'gemini-3.1-flash-lite' || model === 'gemini-3.5-flash-lite') {
@@ -427,6 +434,432 @@ function resolveThinkingLevel(
   if (requested === 'HIGH') return ThinkingLevel.HIGH;
   if (requested === 'MEDIUM') return ThinkingLevel.MEDIUM;
   return ThinkingLevel.LOW;
+}
+
+export const MAX_BACKGROUND_PROMPT_CHARS = 36_000;
+
+export function enforceBackgroundCharBudget(
+  rawContents: unknown,
+  systemInstruction?: string,
+  maxChars = MAX_BACKGROUND_PROMPT_CHARS
+): unknown {
+  const sysText = typeof systemInstruction === 'string' ? systemInstruction : '';
+  const contentBudget = Math.max(2000, maxChars - sysText.length);
+
+  if (typeof rawContents === 'string') {
+    if (rawContents.length <= contentBudget) {
+      return rawContents;
+    }
+    const lines = rawContents.split('\n');
+    if (lines.length <= 4) {
+      return rawContents.slice(rawContents.length - contentBudget);
+    }
+    const markerIdx = lines.findIndex((line) =>
+      /^(?:Recent Transcript:|Recent messages:|Recent texts:|Latest Exchange to Analyze:|\[RECENT CHAT CONTEXT\])/i.test(
+        line.trim()
+      )
+    );
+    const splitHead =
+      markerIdx >= 0
+        ? Math.min(markerIdx + 1, Math.max(2, lines.length - 4))
+        : Math.max(2, Math.floor(lines.length * 0.25));
+    const headLines = lines.slice(0, splitHead);
+    const tailLines = lines.slice(splitHead);
+    // Drop oldest context lines from the start of tailLines until within budget
+    let startIdx = 0;
+    const headStr = headLines.join('\n');
+    while (startIdx < tailLines.length - 1) {
+      const candidate = `${headStr}\n${tailLines.slice(startIdx).join('\n')}`;
+      if (candidate.length <= contentBudget) {
+        return candidate;
+      }
+      startIdx += 1;
+    }
+    const lastLine = tailLines[tailLines.length - 1] || '';
+    const joined = `${headStr}\n${lastLine}`;
+    return joined.length <= contentBudget
+      ? joined
+      : joined.slice(joined.length - contentBudget);
+  }
+
+  try {
+    const serialized = JSON.stringify(rawContents);
+    if (serialized.length <= contentBudget) {
+      return rawContents;
+    }
+    return serialized.slice(serialized.length - contentBudget);
+  } catch {
+    return rawContents;
+  }
+}
+
+function isGemmaUnsupportedFeatureError(err: unknown): boolean {
+  const status = extractHttpStatus(err);
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return (
+    status === 400 ||
+    /INVALID_ARGUMENT|developer instruction|system.?instruction|json mode|response.?mime.?type|response.?schema|not enabled|unsupported/i.test(
+      msg
+    )
+  );
+}
+
+function parseLooseJsonObject(rawText: string): Record<string, unknown> {
+  const trimmed = (rawText || '').trim();
+  if (!trimmed) return {};
+  try {
+    return JSON.parse(trimmed) as Record<string, unknown>;
+  } catch {
+    const match = trimmed.match(/\{[\s\S]*\}/);
+    if (match) {
+      return JSON.parse(match[0]) as Record<string, unknown>;
+    }
+    throw new Error('Could not parse JSON from model response.');
+  }
+}
+
+export async function generateBackgroundWithFallback(
+  aiClient: { models: { generateContent: (params: any) => Promise<any> } } | GoogleGenAI,
+  payload: {
+    contents: unknown;
+    config?: Record<string, unknown>;
+    jsonSchemaHint?: string;
+  },
+  options?: {
+    route?: string;
+    signal?: AbortSignal;
+    candidateChain?: readonly string[];
+    maxChars?: number;
+  }
+): Promise<Awaited<ReturnType<typeof generateGeminiWithFallback>>> {
+  const route = options?.route || 'background';
+  const maxChars = options?.maxChars ?? MAX_BACKGROUND_PROMPT_CHARS;
+  const candidateChain = options?.candidateChain || BACKGROUND_FALLBACK_CANDIDATES;
+  const baseConfig = { ...(payload.config || {}) };
+  if (options?.signal) {
+    baseConfig.abortSignal = options.signal;
+  }
+
+  const rawSystemInstruction =
+    typeof baseConfig.systemInstruction === 'string' ? baseConfig.systemInstruction : undefined;
+  const budgetedContents = enforceBackgroundCharBudget(
+    payload.contents,
+    rawSystemInstruction,
+    maxChars
+  );
+
+  const expectsJson =
+    baseConfig.responseMimeType === 'application/json' || Boolean(baseConfig.responseSchema);
+
+  let lastErr: unknown = null;
+  let lastStatus = 502;
+
+  for (const modelName of candidateChain) {
+    if (options?.signal?.aborted) {
+      throw new Error('Request was aborted.');
+    }
+
+    const isGemma = modelName.startsWith('gemma-');
+    const buildGemmaCompatibleRequest = () => {
+      const gemmaConfig: Record<string, unknown> = { ...baseConfig };
+      delete gemmaConfig.thinkingConfig;
+      delete gemmaConfig.responseSchema;
+      delete gemmaConfig.responseMimeType;
+      delete gemmaConfig.systemInstruction;
+
+      let gemmaPrompt =
+        typeof budgetedContents === 'string'
+          ? budgetedContents
+          : JSON.stringify(budgetedContents);
+      if (rawSystemInstruction) {
+        gemmaPrompt = `${rawSystemInstruction}\n\n${gemmaPrompt}`;
+      }
+      if (expectsJson) {
+        const hint = payload.jsonSchemaHint ? `\n${payload.jsonSchemaHint}` : '';
+        gemmaPrompt = `${gemmaPrompt}\n\nReturn ONLY a single valid JSON object (no markdown fences or commentary).${hint}`;
+      }
+      gemmaPrompt = String(enforceBackgroundCharBudget(gemmaPrompt, undefined, maxChars));
+      return { contents: gemmaPrompt, config: gemmaConfig };
+    };
+
+    const invokeModel = async (
+      reqContents: unknown,
+      reqConfig: Record<string, unknown>
+    ) => {
+      const response = await aiClient.models.generateContent({
+        model: modelName,
+        contents: reqContents as ContentListUnion,
+        ...(Object.keys(reqConfig).length > 0 ? { config: reqConfig } : {}),
+      });
+      const text = extractResponseText(response).trim();
+      if (!text) {
+        throw new Error(`Model ${modelName} returned an empty response.`);
+      }
+      if (expectsJson) {
+        // Verify JSON is parseable before accepting response; if unparseable, allow fallback
+        parseLooseJsonObject(text);
+      }
+      return Object.assign(response, { modelUsed: modelName });
+    };
+
+    if (isGemma) {
+      const primaryConfig: Record<string, unknown> = { ...baseConfig };
+      delete primaryConfig.thinkingConfig;
+      try {
+        return await invokeModel(budgetedContents, primaryConfig);
+      } catch (err) {
+        if (options?.signal?.aborted || isAbortError(err)) throw err;
+        if (isAuthError(err)) throw err;
+
+        if (isGemmaUnsupportedFeatureError(err)) {
+          try {
+            const compat = buildGemmaCompatibleRequest();
+            return await invokeModel(compat.contents, compat.config);
+          } catch (compatErr) {
+            if (options?.signal?.aborted || isAbortError(compatErr)) throw compatErr;
+            if (isAuthError(compatErr)) throw compatErr;
+            lastErr = compatErr;
+            lastStatus = extractHttpStatus(compatErr) || 502;
+            continue;
+          }
+        }
+
+        lastErr = err;
+        lastStatus = extractHttpStatus(err) || 502;
+        if (!isRetryableGeminiFallbackError(err)) {
+          // If JSON parse failed on Gemma output, still fall through to lite fallback
+          if (!/JSON/i.test(err instanceof Error ? err.message : String(err))) {
+            throw err;
+          }
+        }
+        continue;
+      }
+    }
+
+    // Lite Gemini fallback models (gemini-3.5-flash-lite, gemini-3.1-flash-lite)
+    const liteConfig: Record<string, unknown> = { ...baseConfig };
+    if (modelName === 'gemini-3.5-flash-lite' || modelName === 'gemini-3.1-flash-lite') {
+      liteConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.MINIMAL };
+    } else {
+      delete liteConfig.thinkingConfig;
+    }
+
+    try {
+      return await invokeModel(budgetedContents, liteConfig);
+    } catch (err) {
+      if (options?.signal?.aborted || isAbortError(err)) throw err;
+      if (isAuthError(err)) throw err;
+      lastErr = err;
+      lastStatus = extractHttpStatus(err) || 502;
+      if (!isRetryableGeminiFallbackError(err)) {
+        throw err;
+      }
+    }
+  }
+
+  const rawMsg =
+    lastErr instanceof Error
+      ? lastErr.message
+      : typeof lastErr === 'string'
+        ? lastErr
+        : 'All background model candidates failed';
+  const unwrapped = unwrapApiErrorMessage(rawMsg).trim() || rawMsg;
+  console.error(
+    `[BackgroundFallback] Route: ${route} | Upstream status: ${lastStatus} | Error: ${unwrapped} | Tried: ${candidateChain.join(', ')}`
+  );
+  throw new GeminiFallbackAllFailedError(
+    unwrapped,
+    502,
+    lastStatus,
+    route,
+    [...candidateChain]
+  );
+}
+
+export async function transcribeWithFallback(
+  aiClient: { models: { generateContent: (params: any) => Promise<any> } } | GoogleGenAI,
+  contents: unknown,
+  signal?: AbortSignal
+) {
+  let lastErr: unknown = null;
+  for (const modelName of TRANSCRIBE_FALLBACK_CANDIDATES) {
+    if (signal?.aborted) {
+      throw new Error('Request was aborted.');
+    }
+    try {
+      return await withAutoRetry(
+        () =>
+          aiClient.models.generateContent({
+            model: modelName,
+            contents: contents as ContentListUnion,
+          }),
+        { signal, maxRetries: 1 }
+      );
+    } catch (err) {
+      if (signal?.aborted || isAbortError(err) || isAuthError(err)) {
+        throw err;
+      }
+      lastErr = err;
+      const status = extractHttpStatus(err);
+      if (
+        status === 404 ||
+        status === 429 ||
+        status === 503 ||
+        isRetryableGeminiFallbackError(err)
+      ) {
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Audio transcription failed');
+}
+
+export const SANITIZED_WEB_TOOL_DECLARATIONS = sanitizeFunctionDeclarations([
+  {
+    name: 'web_search',
+    description:
+      'Search the live web using Google Search for real-time news, facts, weather, release dates, documentation, or current information.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description: 'Concise search query to run against live Google Search.',
+        },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'read_url',
+    description:
+      'Fetch and read the cleaned text content of a public http:// or https:// web page URL.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        url: {
+          type: Type.STRING,
+          description: 'Full public http:// or https:// URL to fetch and read.',
+        },
+      },
+      required: ['url'],
+    },
+  },
+]);
+
+export const SANITIZED_READ_URL_DECLARATION = sanitizeFunctionDeclarations([
+  {
+    name: 'read_url',
+    description:
+      'Fetch and read the cleaned text content of a public http:// or https:// web page URL.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        url: {
+          type: Type.STRING,
+          description: 'Full public http:// or https:// URL to fetch and read.',
+        },
+      },
+      required: ['url'],
+    },
+  },
+]);
+
+export interface GroundedWebSource {
+  title: string;
+  url: string;
+  uri: string;
+}
+
+export async function executeWebSearch(
+  aiClient: { models: { generateContent: (params: any) => Promise<any> } } | GoogleGenAI,
+  query: string,
+  signal?: AbortSignal
+): Promise<{ answer: string; sources: GroundedWebSource[] }> {
+  const cleanQuery = String(query || '').trim();
+  if (!cleanQuery) {
+    return { answer: '', sources: [] };
+  }
+  const resp = await aiClient.models.generateContent({
+    model: 'gemini-2.5-flash-lite',
+    contents: cleanQuery,
+    config: {
+      tools: [{ googleSearch: {} }],
+      ...(signal ? { abortSignal: signal } : {}),
+    },
+  });
+  const answer = extractResponseText(resp).trim();
+  const chunks = (
+    resp?.candidates?.[0]?.groundingMetadata?.groundingChunks as
+      | Array<{ web?: { uri?: string; title?: string } }>
+      | undefined
+  ) || [];
+  const seen = new Set<string>();
+  const sources: GroundedWebSource[] = [];
+  for (const chunk of chunks) {
+    const uri = String(chunk?.web?.uri || '').trim();
+    if (!uri || seen.has(uri)) continue;
+    seen.add(uri);
+    sources.push({
+      title: String(chunk?.web?.title || uri).trim() || uri,
+      url: uri,
+      uri,
+    });
+  }
+  return { answer, sources };
+}
+
+export async function executeReadUrl(
+  rawUrl: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{ title: string; url: string; content: string }> {
+  let currentUrl = validateExternalHttpUrl(rawUrl);
+  const timeoutSignal = AbortSignal.timeout(8000);
+  let resp: Response | null = null;
+
+  for (let hop = 0; hop <= 3; hop += 1) {
+    const candidateResp = await fetchFn(currentUrl.toString(), {
+      method: 'GET',
+      redirect: 'manual',
+      signal: timeoutSignal,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (compatible; SoulEngineReader/1.0; +https://soulengine.app)',
+        Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
+      },
+    });
+    if (candidateResp.status >= 300 && candidateResp.status < 400) {
+      const location = candidateResp.headers.get('location');
+      if (!location) {
+        resp = candidateResp;
+        break;
+      }
+      currentUrl = validateExternalHttpUrl(new URL(location, currentUrl).toString());
+      continue;
+    }
+    resp = candidateResp;
+    break;
+  }
+
+  if (!resp) {
+    throw new Error('Too many HTTP redirects while reading URL.');
+  }
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch URL (HTTP ${resp.status}).`);
+  }
+
+  const html = await resp.text();
+  const $ = cheerio.load(html);
+  const title = $('title').first().text().replace(/\s+/g, ' ').trim() || currentUrl.hostname;
+  $('script, style, nav, footer, noscript, iframe, svg').remove();
+  const rawBodyText = $('main').text() || $('article').text() || $('body').text() || $.text();
+  const cleanedText = rawBodyText.replace(/\s+/g, ' ').trim().slice(0, 8000);
+  return {
+    title,
+    url: currentUrl.toString(),
+    content: cleanedText,
+  };
 }
 
 export function buildLiveCallCandidateChain(requestedModel?: unknown): string[] {
@@ -1060,27 +1493,65 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
     return;
   }
 
-  const { model: reqModel, thinkingMode, systemInstruction, webSearchEnabled, hasUrls, clientTimeContext, workspaceTools } =
-    req.body as {
-      model?: string;
-      thinkingMode?: string;
-      systemInstruction?: string;
-      webSearchEnabled?: boolean;
-      hasUrls?: boolean;
-      clientTimeContext?: {
-        localDate?: string;
-        dayOfWeek?: string;
-        localTime?: string;
-        timeZone?: string;
-      };
-      workspaceTools?: {
-        gmail?: boolean;
-        calendar?: boolean;
-        tasks?: boolean;
-      };
+  const {
+    model: reqModel,
+    thinkingMode,
+    systemInstruction,
+    webSearchEnabled,
+    hasUrls,
+    clientTimeContext,
+    workspaceTools,
+    attachments: rawAttachments,
+  } = req.body as {
+    model?: string;
+    thinkingMode?: string;
+    systemInstruction?: string;
+    webSearchEnabled?: boolean;
+    hasUrls?: boolean;
+    clientTimeContext?: {
+      localDate?: string;
+      dayOfWeek?: string;
+      localTime?: string;
+      timeZone?: string;
     };
+    workspaceTools?: {
+      gmail?: boolean;
+      calendar?: boolean;
+      tasks?: boolean;
+    };
+    attachments?: unknown;
+  };
 
-  const normalizedContents = payloadCheck.normalizedContents;
+  const attachmentsCheck = validateChatAttachments(rawAttachments);
+  if (!attachmentsCheck.valid) {
+    res.status(400).json({ error: attachmentsCheck.error });
+    return;
+  }
+
+  const normalizedContents = payloadCheck.normalizedContents.map((turn) => ({
+    role: turn.role,
+    parts: [...turn.parts],
+  }));
+
+  if (attachmentsCheck.attachments.length > 0 && normalizedContents.length > 0) {
+    const lastUserTurn = [...normalizedContents].reverse().find((t) => t.role === 'user');
+    if (lastUserTurn) {
+      for (const att of attachmentsCheck.attachments) {
+        if (att.kind === 'inline') {
+          lastUserTurn.parts.push({
+            inlineData: {
+              mimeType: att.mimeType,
+              data: att.data,
+            },
+          });
+        } else {
+          lastUserTurn.parts.push({
+            text: `[Attached File: ${att.name}]\n${att.textContent}`,
+          });
+        }
+      }
+    }
+  }
 
   res.status(200);
   res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -1120,22 +1591,28 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
         /^[a-z0-9][a-z0-9._-]{2,64}$/i.test(normalizedReqModel))
         ? normalizedReqModel
         : DEFAULT_CHAT_MODEL;
-    const baseTools: Array<Record<string, unknown>> = [];
-    if (hasUrls) baseTools.push({ urlContext: {} });
     const verifiedUserId = String(res.locals.verifiedUserId || '');
-    if (verifiedUserId) {
-      const enabledDeclarations = [
-        ...(workspaceTools?.gmail !== false ? SANITIZED_GMAIL_DECLARATIONS : []),
-        ...(workspaceTools?.calendar !== false ? SANITIZED_CALENDAR_DECLARATIONS : []),
-        ...(workspaceTools?.tasks !== false ? SANITIZED_TASKS_DECLARATIONS : []),
-      ];
-      if (enabledDeclarations.length > 0) {
-        baseTools.push({ functionDeclarations: enabledDeclarations });
-      }
-    }
-    const tools: Array<Record<string, unknown>> = webSearchEnabled
-      ? [{ googleSearch: {} }, ...baseTools]
-      : baseTools;
+    const workspaceDeclarations = verifiedUserId
+      ? [
+          ...(workspaceTools?.gmail !== false ? SANITIZED_GMAIL_DECLARATIONS : []),
+          ...(workspaceTools?.calendar !== false ? SANITIZED_CALENDAR_DECLARATIONS : []),
+          ...(workspaceTools?.tasks !== false ? SANITIZED_TASKS_DECLARATIONS : []),
+        ]
+      : [];
+    const baseTools: Array<Record<string, unknown>> =
+      workspaceDeclarations.length > 0
+        ? [{ functionDeclarations: workspaceDeclarations }]
+        : [];
+    const webDeclarations = webSearchEnabled
+      ? SANITIZED_WEB_TOOL_DECLARATIONS
+      : hasUrls
+        ? SANITIZED_READ_URL_DECLARATION
+        : [];
+    const combinedDeclarations = [...webDeclarations, ...workspaceDeclarations];
+    const tools: Array<Record<string, unknown>> =
+      combinedDeclarations.length > 0
+        ? [{ functionDeclarations: combinedDeclarations }]
+        : [];
 
     const clockContextRule = clientTimeContext?.localDate
       ? `\n\n[CURRENT LOCAL CLOCK]\nDate: ${clientTimeContext.localDate} (${clientTimeContext.dayOfWeek || ''})\nTime: ${clientTimeContext.localTime || ''}\nTimezone: ${clientTimeContext.timeZone || 'UTC'}\nUse this exact local clock to resolve relative dates ("today", "tomorrow", "this Friday") without guessing.`
@@ -1147,7 +1624,7 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
       ? `${systemInstruction}${clockContextRule}${gmailSystemRule}`
       : `${clockContextRule}${gmailSystemRule}` || undefined;
 
-    const sourceMap = new Map<string, { title: string; uri: string }>();
+    const sourceMap = new Map<string, { title: string; url: string; uri: string }>();
     let fullText = '';
     let finishReason = '';
 
@@ -1165,6 +1642,7 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
         if (uri && !sourceMap.has(uri)) {
           sourceMap.set(uri, {
             title: gc.web?.title || uri,
+            url: uri,
             uri,
           });
         }
@@ -1253,13 +1731,69 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
           sendEvent({ chunk: flushedRemainder });
         }
 
-        if (pendingFunctionCalls.length === 0 || !verifiedUserId || clientClosed) {
+        if (pendingFunctionCalls.length === 0 || clientClosed) {
+          break;
+        }
+
+        const hasNonWebToolCall = pendingFunctionCalls.some(
+          (fc) => fc.name !== 'web_search' && fc.name !== 'read_url'
+        );
+        if (hasNonWebToolCall && !verifiedUserId) {
           break;
         }
 
         const responseParts = await Promise.all(
           pendingFunctionCalls.map(async (fc) => {
             try {
+              if (fc.name === 'web_search') {
+                const searchRes = await executeWebSearch(
+                  activeAi,
+                  String(fc.args?.query || ''),
+                  abortController.signal
+                );
+                for (const src of searchRes.sources) {
+                  if (src.url && !sourceMap.has(src.url)) {
+                    sourceMap.set(src.url, {
+                      title: src.title || src.url,
+                      url: src.url,
+                      uri: src.url,
+                    });
+                  }
+                }
+                if (sourceMap.size > 0) {
+                  sendEvent({ sources: Array.from(sourceMap.values()).slice(0, 6) });
+                }
+                return {
+                  functionResponse: {
+                    name: fc.name,
+                    response: wrapFunctionResponsePayload(searchRes),
+                  },
+                };
+              }
+
+              if (fc.name === 'read_url') {
+                const readRes = await executeReadUrl(
+                  String(fc.args?.url || ''),
+                  activeFetch
+                );
+                if (readRes.url && !sourceMap.has(readRes.url)) {
+                  sourceMap.set(readRes.url, {
+                    title: readRes.title || readRes.url,
+                    url: readRes.url,
+                    uri: readRes.url,
+                  });
+                }
+                if (sourceMap.size > 0) {
+                  sendEvent({ sources: Array.from(sourceMap.values()).slice(0, 6) });
+                }
+                return {
+                  functionResponse: {
+                    name: fc.name,
+                    response: wrapFunctionResponsePayload(readRes),
+                  },
+                };
+              }
+
               const scopeCheck = await checkWorkspaceScopesForTool(verifiedUserId, fc.name);
               if (!scopeCheck.ok) {
                 sendEvent({ workspaceReconnectCard: scopeCheck.card });
@@ -1444,11 +1978,15 @@ app.post(['/api/ai/chat', '/api/chat', '/api/chat/stream'], aiRateLimit, async (
       }
     }
 
-    if (sourceMap.size > 0) {
-      sendEvent({ sources: Array.from(sourceMap.values()).slice(0, 6) });
+    const collectedSources = Array.from(sourceMap.values()).slice(0, 6);
+    if (collectedSources.length > 0) {
+      sendEvent({ sources: collectedSources });
     }
 
-    sendEvent({ done: true });
+    sendEvent({
+      done: true,
+      ...(collectedSources.length > 0 ? { sources: collectedSources } : {}),
+    });
     if (!res.writableEnded) res.end();
   } catch (err) {
     if (!isAbortError(err) && !clientClosed) {
@@ -1510,7 +2048,7 @@ app.post('/api/memory/consolidate', aiRateLimit, async (req, res) => {
       if (!res.writableEnded) ac.abort();
     });
 
-    const response = await generateGeminiWithFallback(
+    const response = await generateBackgroundWithFallback(
       activeAi,
       {
         contents: `Analyze this recent WhatsApp-style text thread between ${userName || 'User'} and ${soulName}.
@@ -1534,6 +2072,7 @@ Existing 6-Layer Mind Map:
 
 Recent Transcript:
 ${recentTranscript}`,
+        jsonSchemaHint: '{"memories":[{"summary":string,"category":"fact"|"episode"|"preference"|"relationship","tier":"medium"|"long","importance":1|2|3}],"cascadedSummary"?:string,"learnedContext":string,"mindMapPatch":{"coreBeliefs"?:string[],"emotionalTrajectory"?:string,"activeGoals"?:string[],"resolvedGoals"?:string[],"relationshipDynamic"?:string,"openThreads"?:string[],"resolvedThreads"?:string[],"learnedFacts"?:string[],"evolutionSummary"?:string}}',
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
           responseMimeType: 'application/json',
@@ -1580,7 +2119,8 @@ ${recentTranscript}`,
       }
     );
 
-    const parsed = JSON.parse((response.text || '{}').trim()) as {
+    const parsed = (parseStructuredJsonObject(response) ||
+      parseLooseJsonObject(extractResponseText(response) || '{}')) as {
       memories?: Array<{
         summary?: string;
         category?: string;
@@ -1701,20 +2241,6 @@ app.post('/api/memory/graduate', aiRateLimit, async (req, res) => {
   }
 });
 
-function parseLooseJsonObject(rawText: string): Record<string, unknown> {
-  const trimmed = (rawText || '').trim();
-  if (!trimmed) return {};
-  try {
-    return JSON.parse(trimmed) as Record<string, unknown>;
-  } catch {
-    const match = trimmed.match(/\{[\s\S]*\}/);
-    if (match) {
-      return JSON.parse(match[0]) as Record<string, unknown>;
-    }
-    throw new Error('Could not parse JSON from model response.');
-  }
-}
-
 // 2b. Autonomous Post-Turn Living Tracker, Mind Map & Event Pruning (High-RPD Lite Model)
 app.post(['/api/ai/extract', '/api/memory/post-turn-extract'], aiRateLimit, async (req, res) => {
   try {
@@ -1815,85 +2341,11 @@ Instructions:
 5. Set emotionalTrajectory to a concise updated emotional trajectory note (<= ${MAX_MIND_MAP_WORDS_PER_ANCHOR} words) ONLY if the emotional tone or bond notably shifted, else "".
 6. Set evolutionSummary to a brief 1-sentence log note if any item was added or pruned, else "".`;
 
-    const runWithLite = async () => {
-      const response = await generateGeminiWithFallback(
-        activeAi,
-        {
-          contents: promptText,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                newMemories: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      summary: { type: Type.STRING },
-                      category: { type: Type.STRING },
-                      tier: { type: Type.STRING },
-                      importance: { type: Type.INTEGER },
-                    },
-                    required: ['summary', 'category', 'tier', 'importance'],
-                  },
-                },
-                newGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
-                newThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
-                learnedFacts: { type: Type.ARRAY, items: { type: Type.STRING } },
-                newCalendarEvents: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.OBJECT,
-                    properties: {
-                      title: { type: Type.STRING },
-                      dateTimeISO: { type: Type.STRING },
-                      endDateTimeISO: { type: Type.STRING },
-                      notes: { type: Type.STRING },
-                    },
-                    required: ['title', 'dateTimeISO'],
-                  },
-                },
-                completedGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
-                resolvedThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
-                completedEventIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-                sharedNotesChanged: { type: Type.BOOLEAN },
-                updatedSharedNotes: { type: Type.STRING },
-                emotionalTrajectory: { type: Type.STRING },
-                evolutionSummary: { type: Type.STRING },
-              },
-              required: [
-                'newMemories',
-                'newGoals',
-                'newThreads',
-                'learnedFacts',
-                'newCalendarEvents',
-                'completedGoals',
-                'resolvedThreads',
-                'completedEventIds',
-                'sharedNotesChanged',
-                'updatedSharedNotes',
-                'evolutionSummary',
-              ],
-            },
-          },
-        },
-        {
-          route: '/api/ai/extract',
-          signal: ac.signal,
-        }
-      );
-      return parseLooseJsonObject(response.text || '{}');
-    };
-
-    const runWithGemmaFallback = async () => {
-      const response = await activeAi.models.generateContent({
-        model: 'gemma-4-31b-it',
-        contents: `${promptText}
-
-Return ONLY valid JSON with keys:
-{
+    const response = await generateBackgroundWithFallback(
+      activeAi,
+      {
+        contents: promptText,
+        jsonSchemaHint: `{
   "newMemories": [{"summary": string, "category": "fact"|"episode"|"preference"|"relationship", "tier": "medium"|"long", "importance": 1|2|3}],
   "newGoals": string[],
   "newThreads": string[],
@@ -1907,32 +2359,74 @@ Return ONLY valid JSON with keys:
   "emotionalTrajectory": string,
   "evolutionSummary": string
 }`,
-      });
-      return parseLooseJsonObject(response.text || '{}');
-    };
-
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = await runWithLite();
-    } catch (liteErr) {
-      const liteStatus =
-        (liteErr instanceof GeminiFallbackAllFailedError ? liteErr.upstreamStatus : undefined) ||
-        extractHttpStatus(liteErr) ||
-        formatApiError(liteErr).status;
-      const shouldFallbackToGemma =
-        !ac.signal.aborted &&
-        !isAuthError(liteErr) &&
-        (isRateLimitOrQuotaError(liteErr) ||
-          liteStatus === 429 ||
-          liteStatus === 503 ||
-          liteStatus === 404 ||
-          liteStatus === 400);
-      if (shouldFallbackToGemma) {
-        parsed = await runWithGemmaFallback();
-      } else {
-        throw liteErr;
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              newMemories: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    summary: { type: Type.STRING },
+                    category: { type: Type.STRING },
+                    tier: { type: Type.STRING },
+                    importance: { type: Type.INTEGER },
+                  },
+                  required: ['summary', 'category', 'tier', 'importance'],
+                },
+              },
+              newGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
+              newThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
+              learnedFacts: { type: Type.ARRAY, items: { type: Type.STRING } },
+              newCalendarEvents: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    dateTimeISO: { type: Type.STRING },
+                    endDateTimeISO: { type: Type.STRING },
+                    notes: { type: Type.STRING },
+                  },
+                  required: ['title', 'dateTimeISO'],
+                },
+              },
+              completedGoals: { type: Type.ARRAY, items: { type: Type.STRING } },
+              resolvedThreads: { type: Type.ARRAY, items: { type: Type.STRING } },
+              completedEventIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+              sharedNotesChanged: { type: Type.BOOLEAN },
+              updatedSharedNotes: { type: Type.STRING },
+              emotionalTrajectory: { type: Type.STRING },
+              evolutionSummary: { type: Type.STRING },
+            },
+            required: [
+              'newMemories',
+              'newGoals',
+              'newThreads',
+              'learnedFacts',
+              'newCalendarEvents',
+              'completedGoals',
+              'resolvedThreads',
+              'completedEventIds',
+              'sharedNotesChanged',
+              'updatedSharedNotes',
+              'evolutionSummary',
+            ],
+          },
+        },
+      },
+      {
+        route: '/api/ai/extract',
+        signal: ac.signal,
       }
-    }
+    );
+
+    const parsed =
+      parseStructuredJsonObject(response) ||
+      parseLooseJsonObject(extractResponseText(response) || '{}');
 
     res.json(normalizePostTurnExtractionResult(parsed));
   } catch (err) {
@@ -2007,7 +2501,7 @@ app.post('/api/soul/diary', aiRateLimit, async (req, res) => {
     res.on('close', () => {
       if (!res.writableEnded) ac.abort();
     });
-    const response = await generateGeminiWithFallback(
+    const response = await generateBackgroundWithFallback(
       activeAi,
       {
         contents: `Write a short, grounded first-person private daily diary entry for ${soulName} reflecting on their day and recent texts with ${userName || 'their friend'}.
@@ -2015,6 +2509,7 @@ Backstory context: ${backstory}
 Emotional state: ${mindMap?.emotionalTrajectory || 'Reflective'} | Active goals: ${(mindMap?.activeGoals || []).join(', ') || 'Stay present'}
 Recent texts:
 ${recentTranscript || 'Quiet day catching up.'}`,
+        jsonSchemaHint: '{"title": string, "entry": string, "mood": string}',
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
           responseMimeType: 'application/json',
@@ -2035,7 +2530,10 @@ ${recentTranscript || 'Quiet day catching up.'}`,
       }
     );
 
-    res.json(JSON.parse((response.text || '{}').trim()));
+    res.json(
+      parseStructuredJsonObject(response) ||
+        parseLooseJsonObject(extractResponseText(response) || '{}')
+    );
   } catch (err) {
     const status = (err as { status?: number }).status || formatApiError(err).status || 502;
     const message = err instanceof Error ? err.message : formatApiError(err).message || 'Diary generation failed';
@@ -2064,11 +2562,12 @@ app.post('/api/soul/react', aiRateLimit, async (req, res) => {
     res.on('close', () => {
       if (!res.writableEnded) ac.abort();
     });
-    const response = await generateGeminiWithFallback(
+    const response = await generateBackgroundWithFallback(
       activeAi,
       {
         contents: `You are ${soulName} (${(traits || []).join(', ')}). A friend just texted you: "${userText}".
 Pick ONE WhatsApp reaction emoji from: ["❤️", "😂", "😮", "🔥", "👍", "🥺", "none"] and one facial expression from: ["neutral", "happy", "curious", "thoughtful", "amused", "caring", "surprised"].`,
+        jsonSchemaHint: '{"emoji": "❤️"|"😂"|"😮"|"🔥"|"👍"|"🥺"|"none", "expression": "neutral"|"happy"|"curious"|"thoughtful"|"amused"|"caring"|"surprised"}',
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
           responseMimeType: 'application/json',
@@ -2088,7 +2587,10 @@ Pick ONE WhatsApp reaction emoji from: ["❤️", "😂", "😮", "🔥", "👍"
       }
     );
 
-    res.json(JSON.parse((response.text || '{}').trim()));
+    res.json(
+      parseStructuredJsonObject(response) ||
+        parseLooseJsonObject(extractResponseText(response) || '{}')
+    );
   } catch {
     res.json({ emoji: 'none', expression: 'neutral' });
   }
@@ -2115,7 +2617,6 @@ app.post('/api/soul/thought', aiRateLimit, async (req, res) => {
       sharedNotes,
       minutesSinceLastUserMessage,
       systemInstruction,
-      model: reqModel,
       mode,
       recentTranscript,
     } = req.body as {
@@ -2134,20 +2635,13 @@ app.post('/api/soul/thought', aiRateLimit, async (req, res) => {
       recentTranscript?: string;
     };
 
-    const normalizedReq = reqModel ? normalizeTextModel(reqModel) : undefined;
-    const targetModel =
-      normalizedReq &&
-      (ALLOWED_CHAT_MODELS.has(normalizedReq) || !isExcludedLegacyModel(normalizedReq))
-        ? normalizedReq
-        : undefined;
-
     const ac = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded) ac.abort();
     });
 
     if (mode === 'thought') {
-      const response = await generateGeminiWithFallback(
+      const response = await generateBackgroundWithFallback(
         activeAi,
         {
           contents: `Write a quick 1-sentence unspoken inner thought bubble for ${soulName} right now (mood: ${mood}, ${timeSummary || ''}) about ${userName || 'the user'} or their day. Keep it natural and concise. Never output timestamp brackets like [3:24 PM].`,
@@ -2157,11 +2651,10 @@ app.post('/api/soul/thought', aiRateLimit, async (req, res) => {
         },
         {
           route: '/api/soul/thought',
-          preferredModel: targetModel,
           signal: ac.signal,
         }
       );
-      res.json({ thought: (response.text || '').trim() });
+      res.json({ thought: (extractResponseText(response) || '').trim() });
       return;
     }
 
@@ -2193,7 +2686,7 @@ app.post('/api/soul/thought', aiRateLimit, async (req, res) => {
       `[RECENT CHAT CONTEXT]\n${recentTranscript || 'No recent messages.'}`,
     ].filter(Boolean);
 
-    const response = await generateGeminiWithFallback(
+    const response = await generateBackgroundWithFallback(
       activeAi,
       {
         contents: promptSections.join('\n\n'),
@@ -2204,12 +2697,11 @@ app.post('/api/soul/thought', aiRateLimit, async (req, res) => {
       },
       {
         route: '/api/soul/thought',
-        preferredModel: targetModel,
         signal: ac.signal,
       }
     );
 
-    res.json({ message: stripLeadingTimestampBracket((response.text || '').trim()).trim() });
+    res.json({ message: stripLeadingTimestampBracket((extractResponseText(response) || '').trim()).trim() });
   } catch (err) {
     const status = (err as { status?: number }).status || formatApiError(err).status || 502;
     const message = err instanceof Error ? err.message : formatApiError(err).message || 'Soul thought generation failed';
@@ -4005,24 +4497,22 @@ app.post('/api/voice-clone-analyze', aiRateLimit, async (req, res) => {
     res.on('close', () => {
       if (!res.writableEnded) ac.abort();
     });
-    const transcriptRes = await withAutoRetry(
-      () =>
-        activeAi.models.generateContent({
-          model: 'gemini-3.5-transcribe',
-          contents: {
-            parts: [
-              { inlineData: { mimeType: mimeType || 'audio/webm', data: audioBase64 } },
-              { text: 'Transcribe this voice sample accurately.' },
-            ],
-          },
-        }),
-      { signal: ac.signal }
-    );
-
-    const profileRes = await generateGeminiWithFallback(
+    const transcriptRes = await transcribeWithFallback(
       activeAi,
       {
-        contents: `Based on this uploaded voice sample transcript ("${(transcriptRes.text || '').trim()}") and user description ("${sampleNotes || 'natural voice sample'}"), recommend the closest base preset voiceName from ${JSON.stringify(Array.from(VALID_VOICES))}, a concise voiceStyle description, and a clonedVoiceProfile timbre/cadence instruction for TTS synthesis.`,
+        parts: [
+          { inlineData: { mimeType: mimeType || 'audio/webm', data: audioBase64 } },
+          { text: 'Transcribe this voice sample accurately.' },
+        ],
+      },
+      ac.signal
+    );
+
+    const profileRes = await generateBackgroundWithFallback(
+      activeAi,
+      {
+        contents: `Based on this uploaded voice sample transcript ("${(extractResponseText(transcriptRes) || '').trim()}") and user description ("${sampleNotes || 'natural voice sample'}"), recommend the closest base preset voiceName from ${JSON.stringify(Array.from(VALID_VOICES))}, a concise voiceStyle description, and a clonedVoiceProfile timbre/cadence instruction for TTS synthesis.`,
+        jsonSchemaHint: '{"voiceName": string, "voiceStyle": string, "clonedVoiceProfile": string, "transcript": string}',
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
           responseMimeType: 'application/json',
@@ -4044,8 +4534,12 @@ app.post('/api/voice-clone-analyze', aiRateLimit, async (req, res) => {
       }
     );
 
-    const parsed = JSON.parse((profileRes.text || '{}').trim());
-    parsed.voiceName = normalizeCoreVoice(parsed.voiceName);
+    const parsed =
+      parseStructuredJsonObject(profileRes) ||
+      parseLooseJsonObject(extractResponseText(profileRes) || '{}');
+    parsed.voiceName = normalizeCoreVoice(
+      typeof parsed.voiceName === 'string' ? parsed.voiceName : undefined
+    );
     res.json(parsed);
   } catch (err) {
     const status = (err as { status?: number }).status || formatApiError(err).status || 502;
@@ -4076,26 +4570,23 @@ app.post('/api/transcribe', aiRateLimit, async (req, res) => {
     res.on('close', () => {
       if (!res.writableEnded) ac.abort();
     });
-    const response = await withAutoRetry(
-      () =>
-        activeAi.models.generateContent({
-          model: 'gemini-3.5-transcribe',
-          contents: {
-            parts: [
-              {
-                inlineData: {
-                  mimeType: mimeType || 'audio/webm',
-                  data: audioBase64,
-                },
-              },
-              { text: 'Transcribe this voice message accurately with natural punctuation.' },
-            ],
+    const response = await transcribeWithFallback(
+      activeAi,
+      {
+        parts: [
+          {
+            inlineData: {
+              mimeType: mimeType || 'audio/webm',
+              data: audioBase64,
+            },
           },
-        }),
-      { signal: ac.signal }
+          { text: 'Transcribe this voice message accurately with natural punctuation.' },
+        ],
+      },
+      ac.signal
     );
 
-    res.json({ text: (response.text || '').trim() });
+    res.json({ text: (extractResponseText(response) || '').trim() });
   } catch (err) {
     const status = (err as { status?: number }).status || formatApiError(err).status || 502;
     const message = err instanceof Error ? err.message : formatApiError(err).message || 'Audio transcription failed';
@@ -4657,7 +5148,7 @@ app.post('/api/soul/tour-suggest', aiRateLimit, async (req, res) => {
             .join('\n')
         : 'No prior answers entered yet—craft a vivid, grounded psychological answer.';
 
-    const response = await generateGeminiWithFallback(
+    const response = await generateBackgroundWithFallback(
       activeAi,
       {
         contents: `Help the user draft one rich, human-grounded answer (2-4 crisp sentences, zero cliché) for this Soul interview question, staying consistent with everything they already wrote.
@@ -4667,6 +5158,7 @@ Question: ${questionTitle || ''} — ${questionPrompt}
 
 What the user already wrote about this person:
 ${priorBlock}`,
+        jsonSchemaHint: '{"suggestion": string}',
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
           responseMimeType: 'application/json',
@@ -4685,7 +5177,8 @@ ${priorBlock}`,
       }
     );
 
-    const parsed = JSON.parse((response.text || '{}').trim()) as { suggestion?: string };
+    const parsed = (parseStructuredJsonObject(response) ||
+      parseLooseJsonObject(extractResponseText(response) || '{}')) as { suggestion?: string };
     res.json({ suggestion: (parsed.suggestion || '').trim() });
   } catch (err) {
     if (isAbortError(err)) {
@@ -4724,7 +5217,7 @@ app.post('/api/group/orchestrate', aiRateLimit, async (req, res) => {
       if (!res.writableEnded) ac.abort();
     });
 
-    const response = await generateGeminiWithFallback(
+    const response = await generateBackgroundWithFallback(
       activeAi,
       {
         contents: `In the group text chat "${roomTitle || 'Group Chat'}" (${roomDirective || 'Casual conversation'}), pick 1 or 2 eligible Souls who would naturally jump in right now based on the latest messages. Only return IDs from the candidate list.
@@ -4733,6 +5226,7 @@ ${candidates.map((c) => `- id: "${c.id}", name: "${c.name}", vibe: "${c.tagline}
 
 Recent messages:
 ${recentTranscript}`,
+        jsonSchemaHint: '{"speakerIds": string[]}',
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
           responseMimeType: 'application/json',
@@ -4751,7 +5245,8 @@ ${recentTranscript}`,
       }
     );
 
-    const parsed = JSON.parse((response.text || '{}').trim()) as { speakerIds?: string[] };
+    const parsed = (parseStructuredJsonObject(response) ||
+      parseLooseJsonObject(extractResponseText(response) || '{}')) as { speakerIds?: string[] };
     const validIds = new Set(candidates.map((c) => c.id));
     const filtered = (parsed.speakerIds || []).filter((id) => validIds.has(id)).slice(0, 2);
     res.json({ speakerIds: filtered.length > 0 ? filtered : [candidates[0].id] });
@@ -5400,6 +5895,269 @@ app.post('/api/push/send', pushRateLimit, async (req, res) => {
     res.json({ success: true });
   } catch (err) {
     console.error('[WebPush] Error sending notification:', err);
+    res.status(500).json({ error: sanitizeErrorMessage(err) });
+  }
+});
+
+// 20. Proactive Scheduled Soul Wake-Ups CRUD + Test Now (/api/schedules*)
+app.get('/api/schedules', async (req, res) => {
+  try {
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
+    const supabaseAdmin = getSupabaseAdminClient();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Server Supabase admin client is not configured.' });
+      return;
+    }
+
+    const soulId = typeof req.query.soulId === 'string' ? req.query.soulId.trim() : '';
+    let query = supabaseAdmin
+      .from('soul_schedules')
+      .select('*')
+      .eq('user_id', verifiedUserId)
+      .order('time_of_day', { ascending: true });
+    if (soulId) {
+      query = query.eq('soul_id', soulId);
+    }
+
+    const { data, error } = await query;
+    if (error) {
+      res.status(500).json({ error: sanitizeErrorMessage(error.message) });
+      return;
+    }
+
+    res.json({
+      schedules: (data || []).map((row) => mapScheduleRowToApi(row as Record<string, unknown>)),
+    });
+  } catch (err) {
+    res.status(500).json({ error: sanitizeErrorMessage(err) });
+  }
+});
+
+app.post('/api/schedules', async (req, res) => {
+  try {
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
+    const supabaseAdmin = getSupabaseAdminClient();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Server Supabase admin client is not configured.' });
+      return;
+    }
+
+    if (!(await enforceSoulOwnership(req, res))) {
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const soulId = String(body.soulId || '').trim();
+    const label = String(body.label || '').trim().slice(0, 80);
+    const timeOfDay = normalizeTimeOfDay(body.timeOfDay);
+    const cronType = normalizeScheduleCronType(body.cronType);
+    const timezone = normalizeValidTimezone(body.timezone);
+    const prompt = String(body.prompt || '').trim().slice(0, 2000);
+    const includeWorkspaceContext = Boolean(body.includeWorkspaceContext);
+    const enabled = body.enabled !== false;
+
+    if (!soulId || !label || !timeOfDay) {
+      res.status(400).json({ error: 'soulId, label, and HH:MM timeOfDay are required.' });
+      return;
+    }
+
+    const nextRunAt = computeNextRunAt(timeOfDay, cronType, timezone).toISOString();
+    const id = `sched-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+
+    const { data, error } = await supabaseAdmin
+      .from('soul_schedules')
+      .insert({
+        id,
+        user_id: verifiedUserId,
+        soul_id: soulId,
+        label,
+        time_of_day: timeOfDay,
+        cron_type: cronType,
+        timezone,
+        prompt,
+        include_workspace_context: includeWorkspaceContext,
+        enabled,
+        next_run_at: nextRunAt,
+      })
+      .select('*')
+      .single();
+
+    if (error || !data) {
+      res.status(500).json({ error: sanitizeErrorMessage(error?.message || 'Failed to create schedule.') });
+      return;
+    }
+
+    res.status(201).json({
+      schedule: mapScheduleRowToApi(data as Record<string, unknown>),
+    });
+  } catch (err) {
+    res.status(500).json({ error: sanitizeErrorMessage(err) });
+  }
+});
+
+app.patch('/api/schedules/:id', async (req, res) => {
+  try {
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
+    const scheduleId = String(req.params.id || '').trim();
+    const supabaseAdmin = getSupabaseAdminClient();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Server Supabase admin client is not configured.' });
+      return;
+    }
+
+    const { data: existing, error: loadErr } = await supabaseAdmin
+      .from('soul_schedules')
+      .select('*')
+      .eq('id', scheduleId)
+      .eq('user_id', verifiedUserId)
+      .maybeSingle();
+
+    if (loadErr) {
+      res.status(500).json({ error: sanitizeErrorMessage(loadErr.message) });
+      return;
+    }
+    if (!existing) {
+      res.status(404).json({ error: 'Schedule not found.' });
+      return;
+    }
+
+    const body = (req.body || {}) as Record<string, unknown>;
+    const label =
+      body.label !== undefined
+        ? String(body.label || '').trim().slice(0, 80)
+        : String(existing.label || '');
+    const timeOfDay =
+      body.timeOfDay !== undefined
+        ? normalizeTimeOfDay(body.timeOfDay)
+        : String(existing.time_of_day || '08:30');
+    const cronType =
+      body.cronType !== undefined
+        ? normalizeScheduleCronType(body.cronType)
+        : normalizeScheduleCronType(existing.cron_type);
+    const timezone =
+      body.timezone !== undefined
+        ? normalizeValidTimezone(body.timezone)
+        : normalizeValidTimezone(existing.timezone);
+    const prompt =
+      body.prompt !== undefined
+        ? String(body.prompt || '').trim().slice(0, 2000)
+        : String(existing.prompt || '');
+    const includeWorkspaceContext =
+      body.includeWorkspaceContext !== undefined
+        ? Boolean(body.includeWorkspaceContext)
+        : Boolean(existing.include_workspace_context);
+    const enabled =
+      body.enabled !== undefined ? Boolean(body.enabled) : Boolean(existing.enabled);
+
+    if (!label || !timeOfDay) {
+      res.status(400).json({ error: 'Valid label and HH:MM timeOfDay are required.' });
+      return;
+    }
+
+    const nextRunAt = computeNextRunAt(timeOfDay, cronType, timezone).toISOString();
+
+    const { data, error: updateErr } = await supabaseAdmin
+      .from('soul_schedules')
+      .update({
+        label,
+        time_of_day: timeOfDay,
+        cron_type: cronType,
+        timezone,
+        prompt,
+        include_workspace_context: includeWorkspaceContext,
+        enabled,
+        next_run_at: nextRunAt,
+      })
+      .eq('id', scheduleId)
+      .eq('user_id', verifiedUserId)
+      .select('*')
+      .single();
+
+    if (updateErr || !data) {
+      res.status(500).json({ error: sanitizeErrorMessage(updateErr?.message || 'Failed to update schedule.') });
+      return;
+    }
+
+    res.json({
+      schedule: mapScheduleRowToApi(data as Record<string, unknown>),
+    });
+  } catch (err) {
+    res.status(500).json({ error: sanitizeErrorMessage(err) });
+  }
+});
+
+app.delete('/api/schedules/:id', async (req, res) => {
+  try {
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
+    const scheduleId = String(req.params.id || '').trim();
+    const supabaseAdmin = getSupabaseAdminClient();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Server Supabase admin client is not configured.' });
+      return;
+    }
+
+    const { error } = await supabaseAdmin
+      .from('soul_schedules')
+      .delete()
+      .eq('id', scheduleId)
+      .eq('user_id', verifiedUserId);
+
+    if (error) {
+      res.status(500).json({ error: sanitizeErrorMessage(error.message) });
+      return;
+    }
+
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: sanitizeErrorMessage(err) });
+  }
+});
+
+app.post('/api/schedules/:id/run-now', aiRateLimit, async (req, res) => {
+  try {
+    const verifiedUserId = String(res.locals.verifiedUserId || '');
+    const scheduleId = String(req.params.id || '').trim();
+    const supabaseAdmin = getSupabaseAdminClient();
+    if (!supabaseAdmin) {
+      res.status(503).json({ error: 'Server Supabase admin client is not configured.' });
+      return;
+    }
+
+    const { data: row, error } = await supabaseAdmin
+      .from('soul_schedules')
+      .select('*')
+      .eq('id', scheduleId)
+      .eq('user_id', verifiedUserId)
+      .maybeSingle();
+
+    if (error) {
+      res.status(500).json({ error: sanitizeErrorMessage(error.message) });
+      return;
+    }
+    if (!row) {
+      res.status(404).json({ error: 'Schedule not found.' });
+      return;
+    }
+
+    const result = await executeScheduledWakeupRow(
+      row as SoulScheduleDbRow,
+      {
+        ai: activeAi,
+        supabaseAdmin,
+        webPushModule: webPush,
+        vapidConfigured: Boolean(vapidKeys.publicKey && vapidKeys.privateKey),
+        advanceNextRun: false,
+      }
+    );
+
+    res.json({
+      ok: true,
+      message: result.messageText,
+      schedule: result.updatedSchedule
+        ? mapScheduleRowToApi(result.updatedSchedule as unknown as Record<string, unknown>)
+        : undefined,
+    });
+  } catch (err) {
     res.status(500).json({ error: sanitizeErrorMessage(err) });
   }
 });
@@ -6117,7 +6875,586 @@ async function startServer() {
       ai,
       webPushModule: webPush,
     });
+    startScheduledWakeupLoop({
+      ai,
+      webPushModule: webPush,
+      vapidConfigured: Boolean(vapidKeys.publicKey && vapidKeys.privateKey),
+    });
   });
+}
+
+// ============================================================================
+// Proactive Scheduled Soul Wake-Ups Worker & Timezone Scheduling Helpers
+// ============================================================================
+export type ScheduleCronType = 'daily' | 'weekdays' | 'weekends' | 'once';
+
+export interface SoulScheduleDbRow {
+  id: string;
+  user_id: string;
+  soul_id: string;
+  label: string;
+  time_of_day: string;
+  cron_type: ScheduleCronType;
+  timezone: string;
+  prompt: string;
+  include_workspace_context: boolean;
+  enabled: boolean;
+  last_run_at: string | null;
+  next_run_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export function normalizeScheduleCronType(raw: unknown): ScheduleCronType {
+  const val = String(raw || '').trim().toLowerCase();
+  if (val === 'weekdays' || val === 'weekends' || val === 'once') {
+    return val;
+  }
+  return 'daily';
+}
+
+export function normalizeTimeOfDay(raw: unknown): string | null {
+  const str = String(raw || '').trim();
+  const match = str.match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) return null;
+  const hh = Number(match[1]);
+  const mm = Number(match[2]);
+  if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return null;
+  }
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+export function normalizeValidTimezone(raw: unknown): string {
+  const candidate = String(raw || '').trim() || 'UTC';
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: candidate });
+    return candidate;
+  } catch {
+    return 'UTC';
+  }
+}
+
+function mapScheduleRowToApi(row: Record<string, unknown>) {
+  return {
+    id: String(row.id || ''),
+    userId: String(row.user_id || ''),
+    soulId: String(row.soul_id || ''),
+    label: String(row.label || ''),
+    timeOfDay: String(row.time_of_day || '08:30'),
+    cronType: normalizeScheduleCronType(row.cron_type),
+    timezone: String(row.timezone || 'UTC'),
+    prompt: String(row.prompt || ''),
+    includeWorkspaceContext: Boolean(row.include_workspace_context),
+    enabled: Boolean(row.enabled),
+    lastRunAt: row.last_run_at ? String(row.last_run_at) : null,
+    nextRunAt: String(row.next_run_at || ''),
+    createdAt: String(row.created_at || ''),
+    updatedAt: String(row.updated_at || ''),
+  };
+}
+
+const WEEKDAY_SHORT_TO_INDEX: Record<string, number> = {
+  sun: 0,
+  mon: 1,
+  tue: 2,
+  wed: 3,
+  thu: 4,
+  fri: 5,
+  sat: 6,
+};
+
+function getZonedDateParts(date: Date, timeZone: string) {
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    weekday: 'short',
+    hour12: false,
+  });
+  const parts = fmt.formatToParts(date);
+  const pick = (type: string) => parts.find((p) => p.type === type)?.value || '';
+  const hourRaw = Number(pick('hour'));
+  return {
+    year: Number(pick('year')),
+    month: Number(pick('month')),
+    day: Number(pick('day')),
+    hour: hourRaw === 24 ? 0 : hourRaw,
+    minute: Number(pick('minute')),
+    second: Number(pick('second')),
+    weekdayIndex: WEEKDAY_SHORT_TO_INDEX[pick('weekday').toLowerCase().slice(0, 3)] ?? 0,
+  };
+}
+
+function zonedWallTimeToUtc(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZone: string
+): Date {
+  let guessMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  for (let i = 0; i < 2; i += 1) {
+    const actual = getZonedDateParts(new Date(guessMs), timeZone);
+    const desiredUtcMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+    const actualAsUtcMs = Date.UTC(
+      actual.year,
+      actual.month - 1,
+      actual.day,
+      actual.hour,
+      actual.minute,
+      0,
+      0
+    );
+    const diffMs = desiredUtcMs - actualAsUtcMs;
+    if (diffMs === 0) break;
+    guessMs += diffMs;
+  }
+  return new Date(guessMs);
+}
+
+export function computeNextRunAt(
+  timeOfDay: string,
+  cronType: ScheduleCronType,
+  timezone: string,
+  fromDate: Date = new Date()
+): Date {
+  const validTz = normalizeValidTimezone(timezone);
+  const normalizedTime = normalizeTimeOfDay(timeOfDay) || '08:30';
+  const [hhStr, mmStr] = normalizedTime.split(':');
+  const targetHour = Number(hhStr);
+  const targetMinute = Number(mmStr);
+  const fromMs = fromDate.getTime();
+  const baseParts = getZonedDateParts(fromDate, validTz);
+
+  for (let dayOffset = 0; dayOffset <= 14; dayOffset += 1) {
+    const calendarCursor = new Date(
+      Date.UTC(baseParts.year, baseParts.month - 1, baseParts.day + dayOffset)
+    );
+    const y = calendarCursor.getUTCFullYear();
+    const m = calendarCursor.getUTCMonth() + 1;
+    const d = calendarCursor.getUTCDate();
+    const candidateUtc = zonedWallTimeToUtc(y, m, d, targetHour, targetMinute, validTz);
+
+    if (candidateUtc.getTime() <= fromMs) {
+      continue;
+    }
+
+    const candidateLocal = getZonedDateParts(candidateUtc, validTz);
+    if (cronType === 'weekdays' && (candidateLocal.weekdayIndex === 0 || candidateLocal.weekdayIndex === 6)) {
+      continue;
+    }
+    if (cronType === 'weekends' && candidateLocal.weekdayIndex !== 0 && candidateLocal.weekdayIndex !== 6) {
+      continue;
+    }
+    return candidateUtc;
+  }
+
+  return new Date(fromMs + 24 * 60 * 60 * 1000);
+}
+
+async function fetchCompactWorkspaceContextForSchedule(
+  userId: string
+): Promise<string> {
+  try {
+    const { deps } = createWorkspaceServerDeps();
+    if (!deps) return '';
+    const tokenRes = await getOrRefreshWorkspaceTokenForUser(deps, { userId });
+    const accessToken =
+      tokenRes.status === 200 && typeof tokenRes.body?.access_token === 'string'
+        ? tokenRes.body.access_token
+        : '';
+    if (!accessToken) return '';
+
+    const parts: string[] = [];
+    const nowIso = new Date().toISOString();
+    const tomorrowIso = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+
+    try {
+      const calResp = await fetch(
+        `https://www.googleapis.com/calendar/v3/calendars/primary/events?singleEvents=true&orderBy=startTime&timeMin=${encodeURIComponent(
+          nowIso
+        )}&timeMax=${encodeURIComponent(tomorrowIso)}&maxResults=6`,
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          signal: AbortSignal.timeout(5000),
+        }
+      );
+      if (calResp.ok) {
+        const calData = (await calResp.json()) as {
+          items?: Array<{ summary?: string; start?: { dateTime?: string; date?: string } }>;
+        };
+        const items = Array.isArray(calData.items) ? calData.items : [];
+        if (items.length > 0) {
+          parts.push(
+            'Upcoming Google Calendar (next 24h):\n' +
+              items
+                .map(
+                  (ev) =>
+                    `- ${ev.summary || '(Untitled)'} @ ${ev.start?.dateTime || ev.start?.date || ''}`
+                )
+                .join('\n')
+          );
+        }
+      }
+    } catch {
+      // Ignore non-fatal calendar fetch errors
+    }
+
+    try {
+      const gmailListResp = await fetch(
+        'https://gmail.googleapis.com/gmail/v1/users/me/threads?q=is:unread&maxResults=5',
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          signal: AbortSignal.timeout(5000),
+        }
+      );
+      if (gmailListResp.ok) {
+        const listJson = (await gmailListResp.json()) as { threads?: Array<{ id?: string }> };
+        const threadIds = (listJson.threads || []).map((t) => t.id).filter(Boolean).slice(0, 5);
+        if (threadIds.length > 0) {
+          const subjects: string[] = [];
+          for (const tid of threadIds) {
+            const tResp = await fetch(
+              `https://gmail.googleapis.com/gmail/v1/users/me/threads/${encodeURIComponent(
+                String(tid)
+              )}?format=metadata&metadataHeaders=Subject&metadataHeaders=From`,
+              {
+                headers: { Authorization: `Bearer ${accessToken}` },
+                signal: AbortSignal.timeout(4000),
+              }
+            );
+            if (!tResp.ok) continue;
+            const tData = (await tResp.json()) as {
+              messages?: Array<{
+                payload?: { headers?: Array<{ name?: string; value?: string }> };
+              }>;
+            };
+            const headers = tData.messages?.[0]?.payload?.headers || [];
+            const subj =
+              headers.find((h) => h.name?.toLowerCase() === 'subject')?.value || '(no subject)';
+            const from =
+              headers.find((h) => h.name?.toLowerCase() === 'from')?.value || 'unknown';
+            subjects.push(`- ${subj} (from ${from})`);
+          }
+          if (subjects.length > 0) {
+            parts.push('Unread Gmail summary:\n' + subjects.join('\n'));
+          }
+        }
+      }
+    } catch {
+      // Ignore non-fatal gmail fetch errors
+    }
+
+    return parts.join('\n\n');
+  } catch {
+    return '';
+  }
+}
+
+export async function executeScheduledWakeupRow(
+  schedule: SoulScheduleDbRow,
+  deps: {
+    ai: { models: { generateContent: (params: any) => Promise<any> } } | GoogleGenAI;
+    supabaseAdmin: NonNullable<ReturnType<typeof getSupabaseAdminClient>>;
+    webPushModule: {
+      sendNotification: (sub: webPush.PushSubscription, data?: string | Buffer | null) => Promise<unknown>;
+    };
+    vapidConfigured: boolean;
+    now?: Date;
+    advanceNextRun?: boolean;
+  }
+): Promise<{
+  messageText: string;
+  updatedSchedule?: SoulScheduleDbRow;
+}> {
+  const now = deps.now ?? new Date();
+  const nowIso = now.toISOString();
+  const shouldAdvance = deps.advanceNextRun !== false;
+
+  // Claim / advance schedule row BEFORE generating so concurrent runs never double-fire
+  let updatedSchedule: SoulScheduleDbRow | undefined;
+  if (shouldAdvance) {
+    const patch =
+      schedule.cron_type === 'once'
+        ? { last_run_at: nowIso, enabled: false }
+        : {
+            last_run_at: nowIso,
+            next_run_at: computeNextRunAt(
+              schedule.time_of_day,
+              schedule.cron_type,
+              schedule.timezone,
+              new Date(now.getTime() + 1000)
+            ).toISOString(),
+          };
+    const { data: claimed } = await deps.supabaseAdmin
+      .from('soul_schedules')
+      .update(patch)
+      .eq('id', schedule.id)
+      .eq('user_id', schedule.user_id)
+      .select('*')
+      .maybeSingle();
+    if (claimed) {
+      updatedSchedule = claimed as SoulScheduleDbRow;
+    }
+  } else {
+    const { data: touched } = await deps.supabaseAdmin
+      .from('soul_schedules')
+      .update({ last_run_at: nowIso })
+      .eq('id', schedule.id)
+      .eq('user_id', schedule.user_id)
+      .select('*')
+      .maybeSingle();
+    if (touched) {
+      updatedSchedule = touched as SoulScheduleDbRow;
+    }
+  }
+
+  const [{ data: soulRow }, { data: recentMsgRows }, { data: memoryRows }, { data: personaRows }] =
+    await Promise.all([
+      deps.supabaseAdmin
+        .from('souls')
+        .select('id, name, data')
+        .eq('user_id', schedule.user_id)
+        .eq('id', schedule.soul_id)
+        .maybeSingle(),
+      deps.supabaseAdmin
+        .from('messages')
+        .select('role, content, created_at')
+        .eq('user_id', schedule.user_id)
+        .eq('soul_id', schedule.soul_id)
+        .order('created_at', { ascending: false })
+        .limit(10),
+      deps.supabaseAdmin
+        .from('memories')
+        .select('summary, importance')
+        .eq('user_id', schedule.user_id)
+        .eq('soul_id', schedule.soul_id)
+        .order('importance', { ascending: false })
+        .limit(12),
+      deps.supabaseAdmin
+        .from('personas')
+        .select('name')
+        .eq('user_id', schedule.user_id)
+        .limit(1),
+    ]);
+
+  const soulData =
+    soulRow?.data && typeof soulRow.data === 'object'
+      ? (soulRow.data as Record<string, unknown>)
+      : {};
+  const soulName = String(soulRow?.name || soulData.name || 'Soul').trim() || 'Soul';
+  const userName = String(personaRows?.[0]?.name || 'there').trim() || 'there';
+  const tagline = typeof soulData.tagline === 'string' ? soulData.tagline : '';
+  const systemPromptOverride =
+    typeof soulData.systemPromptOverride === 'string' ? soulData.systemPromptOverride : '';
+
+  const recentTranscript = (recentMsgRows || [])
+    .slice()
+    .reverse()
+    .map((m) => `${m.role === 'user' ? userName : soulName}: ${String(m.content || '')}`)
+    .join('\n');
+
+  const topMemories = (memoryRows || [])
+    .map((m) => `- ${String(m.summary || '')}`)
+    .join('\n');
+
+  const workspaceSummary = schedule.include_workspace_context
+    ? await fetchCompactWorkspaceContextForSchedule(schedule.user_id)
+    : '';
+
+  const localTimeStr = (() => {
+    try {
+      return now.toLocaleString('en-US', {
+        timeZone: normalizeValidTimezone(schedule.timezone),
+        weekday: 'long',
+        month: 'short',
+        day: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+    } catch {
+      return now.toUTCString();
+    }
+  })();
+
+  const promptText = [
+    `Send a natural, in-character proactive WhatsApp check-in to ${userName}.`,
+    `Scheduled Wake-Up Label: ${schedule.label}`,
+    `Current Local Time (${schedule.timezone}): ${localTimeStr}`,
+    schedule.prompt ? `Wake-Up Instruction: ${schedule.prompt}` : '',
+    topMemories ? `Key Memories:\n${topMemories}` : '',
+    workspaceSummary ? `Read-Only Workspace Context:\n${workspaceSummary}` : '',
+    recentTranscript ? `Recent Messages:\n${recentTranscript}` : '',
+    'Keep it warm, concise, human, zero roleplay asterisks, and zero timestamp brackets.',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const sysInstruction = [
+    `You are ${soulName}${tagline ? ` (${tagline})` : ''}.`,
+    systemPromptOverride,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const candidateChain = workspaceSummary
+    ? (['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemma-4-31b-it'] as const)
+    : BACKGROUND_FALLBACK_CANDIDATES;
+
+  const aiResp = await generateBackgroundWithFallback(
+    deps.ai,
+    {
+      contents: promptText,
+      config: {
+        systemInstruction: sysInstruction,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+      },
+    },
+    {
+      route: 'worker:scheduled-wakeup',
+      candidateChain,
+    }
+  );
+
+  const cleanText = stripUntrustedExternalData(
+    stripLeadingTimestampBracket(extractResponseText(aiResp).trim())
+  ).trim();
+
+  if (cleanText) {
+    const msgId = `sched-msg-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+    const createdAtMs = Date.now();
+    await deps.supabaseAdmin.from('messages').insert({
+      id: msgId,
+      user_id: schedule.user_id,
+      soul_id: schedule.soul_id,
+      role: 'soul',
+      content: cleanText,
+      data: {
+        id: msgId,
+        role: 'soul',
+        speakerSoulId: schedule.soul_id,
+        variants: [cleanText],
+        activeVariantIndex: 0,
+        createdAt: createdAtMs,
+      },
+      created_at: new Date(createdAtMs).toISOString(),
+    });
+
+    if (deps.vapidConfigured) {
+      const { data: pushRows } = await deps.supabaseAdmin
+        .from('push_subscriptions')
+        .select('endpoint, subscription')
+        .eq('user_id', schedule.user_id);
+
+      const targetUrl = `/?soulId=${encodeURIComponent(schedule.soul_id)}`;
+      const pushPayload = JSON.stringify({
+        title: soulName,
+        body: cleanText.slice(0, 140),
+        icon: '/icon-192x192.png',
+        badge: '/icon-192x192.png',
+        tag: `soul-schedule-${schedule.soul_id}`,
+        data: {
+          url: targetUrl,
+          soulId: schedule.soul_id,
+          scheduleId: schedule.id,
+        },
+      });
+
+      for (const pRow of pushRows || []) {
+        try {
+          await deps.webPushModule.sendNotification(
+            pRow.subscription as webPush.PushSubscription,
+            pushPayload
+          );
+        } catch (pushErr) {
+          const status = extractHttpStatus(pushErr);
+          if (status === 404 || status === 410) {
+            await deps.supabaseAdmin
+              .from('push_subscriptions')
+              .delete()
+              .eq('user_id', schedule.user_id)
+              .eq('endpoint', String(pRow.endpoint));
+          }
+        }
+      }
+    }
+  }
+
+  return { messageText: cleanText, updatedSchedule };
+}
+
+let isScheduledWakeupRunning = false;
+
+export async function runScheduledWakeupCycle(deps: {
+  ai: { models: { generateContent: (params: any) => Promise<any> } } | GoogleGenAI;
+  webPushModule: {
+    sendNotification: (sub: webPush.PushSubscription, data?: string | Buffer | null) => Promise<unknown>;
+  };
+  vapidConfigured: boolean;
+  supabaseAdmin?: ReturnType<typeof getSupabaseAdminClient>;
+  now?: Date;
+}): Promise<{ checked: number; executed: number }> {
+  const supabaseAdmin = deps.supabaseAdmin ?? getSupabaseAdminClient();
+  if (!supabaseAdmin) {
+    return { checked: 0, executed: 0 };
+  }
+  const now = deps.now ?? new Date();
+  const { data: dueRows, error } = await supabaseAdmin
+    .from('soul_schedules')
+    .select('*')
+    .eq('enabled', true)
+    .lte('next_run_at', now.toISOString())
+    .order('next_run_at', { ascending: true })
+    .limit(20);
+
+  if (error || !dueRows || dueRows.length === 0) {
+    return { checked: 0, executed: 0 };
+  }
+
+  let executed = 0;
+  for (const row of dueRows) {
+    try {
+      const res = await executeScheduledWakeupRow(row as SoulScheduleDbRow, {
+        ai: deps.ai,
+        supabaseAdmin,
+        webPushModule: deps.webPushModule,
+        vapidConfigured: deps.vapidConfigured,
+        now,
+        advanceNextRun: true,
+      });
+      if (res.messageText) {
+        executed += 1;
+      }
+    } catch (err) {
+      console.error('[ScheduledWakeup] Failed running schedule row:', err);
+    }
+  }
+
+  return { checked: dueRows.length, executed };
+}
+
+export function startScheduledWakeupLoop(deps: {
+  ai: GoogleGenAI;
+  webPushModule: typeof webPush;
+  vapidConfigured: boolean;
+}) {
+  return setInterval(async () => {
+    if (isScheduledWakeupRunning) return;
+    isScheduledWakeupRunning = true;
+    try {
+      await runScheduledWakeupCycle(deps);
+    } catch (err) {
+      console.error('[ScheduledWakeup] Loop error:', err);
+    } finally {
+      isScheduledWakeupRunning = false;
+    }
+  }, 60_000);
 }
 
 const isMainModule = (() => {

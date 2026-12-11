@@ -9,6 +9,10 @@ export const ALLOWED_IMAGE_MIME_TYPES = new Set([
   'image/gif',
 ]);
 
+export const ALLOWED_DOCUMENT_MIME_TYPES = new Set([
+  'application/pdf',
+]);
+
 export const ALLOWED_AUDIO_MIME_TYPES = new Set([
   'audio/webm',
   'audio/wav',
@@ -23,8 +27,10 @@ export const ALLOWED_AUDIO_MIME_TYPES = new Set([
 
 export const MAX_STANDARD_JSON_BYTES = 1024 * 1024; // 1 MB
 export const MAX_MULTIMODAL_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MB decoded per image
-export const MAX_MULTIMODAL_TOTAL_IMAGE_BYTES = 8 * 1024 * 1024; // 8 MB decoded total per turn
+export const MAX_DOCUMENT_ATTACHMENT_BYTES = 8 * 1024 * 1024; // 8 MB decoded per PDF
+export const MAX_MULTIMODAL_TOTAL_IMAGE_BYTES = 16 * 1024 * 1024; // 16 MB decoded total per turn (images + PDFs)
 export const MAX_MULTIMODAL_IMAGES_PER_REQUEST = 6;
+export const MAX_TEXT_ATTACHMENT_CHARS = 24_000;
 export const MAX_AUDIO_UPLOAD_BYTES = 8 * 1024 * 1024; // 8 MB decoded audio
 
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
@@ -479,6 +485,119 @@ export function validateImageAttachmentMimeAndSize(
     };
   }
   return { valid: true, decodedBytes };
+}
+
+export function validateInlineAttachmentMimeAndSize(
+  rawMimeType: unknown,
+  rawBase64Data: unknown
+): { valid: true; decodedBytes: number } | { valid: false; error: string } {
+  const mime = String(rawMimeType || '').trim().toLowerCase();
+  if (ALLOWED_IMAGE_MIME_TYPES.has(mime)) {
+    return validateImageAttachmentMimeAndSize(mime, rawBase64Data);
+  }
+  if (!ALLOWED_DOCUMENT_MIME_TYPES.has(mime)) {
+    return {
+      valid: false,
+      error: `Unsupported attachment MIME type "${mime || 'unknown'}". Allowed formats: PNG, JPEG, WebP, GIF, and PDF.`,
+    };
+  }
+  if (typeof rawBase64Data !== 'string' || !rawBase64Data.trim()) {
+    return { valid: false, error: 'PDF attachment data must be a non-empty base64 string.' };
+  }
+  const cleanB64 = normalizeBase64Payload(rawBase64Data);
+  if (!/^[A-Za-z0-9+/=]+$/.test(cleanB64)) {
+    return { valid: false, error: 'PDF attachment contains invalid base64 characters.' };
+  }
+  const decodedBytes = estimateBase64DecodedBytes(cleanB64);
+  if (decodedBytes <= 0 || decodedBytes > MAX_DOCUMENT_ATTACHMENT_BYTES) {
+    return {
+      valid: false,
+      error: `PDF attachment exceeds maximum allowed size (${Math.round(MAX_DOCUMENT_ATTACHMENT_BYTES / (1024 * 1024))} MB).`,
+    };
+  }
+  return { valid: true, decodedBytes };
+}
+
+export type NormalizedChatAttachmentPayload =
+  | {
+      kind: 'inline';
+      name: string;
+      mimeType: string;
+      data: string;
+      decodedBytes: number;
+    }
+  | {
+      kind: 'text';
+      name: string;
+      mimeType: string;
+      textContent: string;
+    };
+
+export function validateChatAttachments(
+  rawAttachments: unknown
+):
+  | { valid: true; attachments: NormalizedChatAttachmentPayload[] }
+  | { valid: false; error: string } {
+  if (rawAttachments === undefined || rawAttachments === null) {
+    return { valid: true, attachments: [] };
+  }
+  if (!Array.isArray(rawAttachments)) {
+    return { valid: false, error: 'attachments must be an array.' };
+  }
+  if (rawAttachments.length > MAX_MULTIMODAL_IMAGES_PER_REQUEST) {
+    return {
+      valid: false,
+      error: `Too many attachments in a single request (max ${MAX_MULTIMODAL_IMAGES_PER_REQUEST}).`,
+    };
+  }
+
+  const normalized: NormalizedChatAttachmentPayload[] = [];
+  let totalBinaryBytes = 0;
+
+  for (const item of rawAttachments) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      return { valid: false, error: 'Each attachment must be a valid object.' };
+    }
+    const rec = item as Record<string, unknown>;
+    const name = String(rec.name || 'attachment').trim().slice(0, 180) || 'attachment';
+    const mimeType = String(rec.mimeType || '').trim().toLowerCase() || 'text/plain';
+
+    if (typeof rec.textContent === 'string') {
+      const textContent = rec.textContent.slice(0, MAX_TEXT_ATTACHMENT_CHARS);
+      if (textContent.trim().length > 0) {
+        normalized.push({
+          kind: 'text',
+          name,
+          mimeType,
+          textContent,
+        });
+      }
+      continue;
+    }
+
+    if (typeof rec.dataBase64 === 'string' && rec.dataBase64.trim()) {
+      const check = validateInlineAttachmentMimeAndSize(mimeType, rec.dataBase64);
+      if (!check.valid) {
+        return { valid: false, error: check.error };
+      }
+      totalBinaryBytes += check.decodedBytes;
+      if (totalBinaryBytes > MAX_MULTIMODAL_TOTAL_IMAGE_BYTES) {
+        return {
+          valid: false,
+          error: `Total binary attachments exceed ${Math.round(MAX_MULTIMODAL_TOTAL_IMAGE_BYTES / (1024 * 1024))} MB.`,
+        };
+      }
+      normalized.push({
+        kind: 'inline',
+        name,
+        mimeType,
+        data: normalizeBase64Payload(rec.dataBase64),
+        decodedBytes: check.decodedBytes,
+      });
+    }
+  }
+
+  return { valid: true, attachments: normalized };
 }
 
 export interface NormalizedChatPartText {
@@ -1007,7 +1126,7 @@ export function validateChatRequestPayload(body: unknown): ChatRequestValidation
         }
         const inline = rawInline as Record<string, unknown>;
         const rawMime = inline.mimeType !== undefined ? inline.mimeType : inline.mime_type;
-        const check = validateImageAttachmentMimeAndSize(rawMime, inline.data);
+        const check = validateInlineAttachmentMimeAndSize(rawMime, inline.data);
         if (!check.valid) {
           return {
             valid: false,

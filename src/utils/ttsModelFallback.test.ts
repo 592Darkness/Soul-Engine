@@ -53,7 +53,7 @@ test('executeLockedVoiceTtsWithFallback migrates legacy TTS and falls back on 40
       voiceName: 'Aoede',
       speechStyle: 'Close-mic intimate cadence',
       spokenText: 'Just wanted to leave you a quick note.',
-      preferredModel: 'gemini-2.5-flash-tts',
+      preferredModel: 'gemini-2.5-flash-preview-tts',
     },
     async (args) => {
       calls.push({
@@ -126,6 +126,8 @@ test('error classifiers and candidate constants handle 404/NOT_FOUND and 429 cle
   assert.deepEqual([...VOICE_NOTE_TTS_CANDIDATE_MODELS], [
     'gemini-3.8-flash-lite-tts',
     'gemini-3.8-flash-tts',
+    'gemini-3.1-flash-tts',
+    'gemini-2.5-flash-tts',
   ]);
   assert.equal(VOICE_NOTE_FALLBACK_TTS_MODEL, 'gemini-3.8-flash-tts');
 

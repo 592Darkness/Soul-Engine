@@ -8,7 +8,9 @@ import {
   Code2,
   Edit3,
   ExternalLink,
+  FileText,
   GitBranch,
+  Globe,
   ImagePlus,
   Layers,
   Loader2,
@@ -16,6 +18,7 @@ import {
   MicOff,
   MoreVertical,
   PanelRightOpen,
+  Paperclip,
   Phone,
   Plus,
   RefreshCw,
@@ -44,6 +47,7 @@ import {
 import type {
   AppSettings,
   CalendarEvent,
+  ChatAttachment,
   ChatBranch,
   ChatMessage,
   ChatShortcut,
@@ -57,7 +61,14 @@ import type {
   Soul,
   UserPersona,
 } from '../types/soul';
-import { tryUploadSoulAsset } from '../services/supabaseStorageService';
+import { tryUploadChatAttachment, tryUploadSoulAsset } from '../services/supabaseStorageService';
+import {
+  ACCEPTED_CHAT_ATTACHMENT_TYPES,
+  MAX_CHAT_ATTACHMENTS_PER_MESSAGE,
+  formatAttachmentSize,
+  processSingleChatAttachment,
+  type PendingChatAttachment,
+} from '../utils/chatAttachments';
 import {
   MAX_ACTIVE_NON_PINNED_MEMORIES,
   buildGeminiContents,
@@ -229,6 +240,10 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [oocMode, setOocMode] = useState(false);
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
   const [pendingImageUrl, setPendingImageUrl] = useState<string | null>(null);
+  const [pendingAttachments, setPendingAttachments] = useState<PendingChatAttachment[]>([]);
+  const [isProcessingAttachment, setIsProcessingAttachment] = useState(false);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<{ src: string; alt: string } | null>(null);
   const [attachOpen, setAttachOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
@@ -266,6 +281,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       text: string;
       replyToId?: string;
       oocDirective?: string;
+      attachments?: ChatAttachment[];
     }>
   >([]);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -716,6 +732,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
       oocDirective?: string;
       signal?: AbortSignal;
       keepBusy?: boolean;
+      attachments?: ChatAttachment[];
     }
   ): Promise<ChatMessage | null> => {
     if (!target) return null;
@@ -846,13 +863,16 @@ export const ChatView: React.FC<ChatViewProps> = ({
         contents:
           contents.length > 0
             ? contents
-            : [{ role: 'user', parts: [{ text: queryHint || 'Hey!' }] }],
-        webSearchEnabled: settings.webSearchEnabled,
+            : [{ role: 'user', parts: [{ text: queryHint || 'Please inspect the attached file(s).' }] }],
+        attachments: options?.attachments,
+        webSearchEnabled: activeGroup
+          ? settings.webSearchEnabled
+          : (speaker.webSearchEnabled ?? settings.webSearchEnabled),
         hasUrls: urls.length > 0,
         soulId: activeGroup ? undefined : speaker.id,
         soulName: speaker.name,
         userName: persona.name.trim() || 'User',
-        userMessage: queryHint,
+        userMessage: queryHint || (options?.attachments?.length ? 'Please inspect the attached file(s).' : ''),
         replyMessageId: replyMsgId,
         timeZone: resolveLocalTimeZone(),
         skipExtraction: Boolean(
@@ -1148,14 +1168,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
     initialHistory: ChatMessage[],
     text: string,
     replyToId?: string,
-    oocDirective?: string
+    oocDirective?: string,
+    attachments?: ChatAttachment[]
   ) => {
     if (!target) return;
     const expectedTargetKey = target.type === 'soul' ? `soul:${target.soulId}` : `group:${target.groupId}`;
     let pipelineToken = pipelineRunIdRef.current;
 
     if (oocDirective && fallbackSoul) {
-      await generateResponseForSoul(fallbackSoul, initialHistory, oocDirective, { oocDirective });
+      await generateResponseForSoul(fallbackSoul, initialHistory, oocDirective, {
+        oocDirective,
+        attachments,
+      });
       pipelineToken = pipelineRunIdRef.current;
     } else if (activeGroup) {
       if (groupSouls.length === 0) {
@@ -1188,6 +1212,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
               const reply = await generateResponseForSoul(targetSoul, runningHistory, text, {
                 signal: groupController.signal,
                 keepBusy: i < directTargets.length - 1,
+                attachments: i === 0 ? attachments : undefined,
               });
               if (reply) runningHistory = [...runningHistory, reply];
             }
@@ -1201,6 +1226,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             if (speaker) {
               await generateResponseForSoul(speaker, runningHistory, text, {
                 signal: groupController.signal,
+                attachments,
               });
             }
           } else {
@@ -1251,6 +1277,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 const reply = await generateResponseForSoul(sp, runningHistory, text, {
                   signal: groupController.signal,
                   keepBusy: i < finalSpeakers.length - 1,
+                  attachments: i === 0 ? attachments : undefined,
                 });
                 if (reply) runningHistory = [...runningHistory, reply];
               }
@@ -1273,7 +1300,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
         }
       }
     } else if (activeSoul) {
-      await generateResponseForSoul(activeSoul, initialHistory, text);
+      await generateResponseForSoul(activeSoul, initialHistory, text, { attachments });
       pipelineToken = pipelineRunIdRef.current;
     }
 
@@ -1288,7 +1315,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
           latestMessagesRef.current,
           nextItem.text,
           nextItem.replyToId,
-          nextItem.oocDirective
+          nextItem.oocDirective,
+          nextItem.attachments
         );
       }
     }
@@ -1299,7 +1327,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
     voiceNoteAudio.stop();
 
     const text = draft.trim();
-    if (!target || (!text && !pendingImageUrl)) return;
+    const sentAttachments = [...pendingAttachments];
+    if (!target || (!text && !pendingImageUrl && sentAttachments.length === 0)) return;
     const currentTargetKey =
       target.type === 'soul' ? `soul:${target.soulId}` : `group:${target.groupId}`;
 
@@ -1328,21 +1357,61 @@ export const ChatView: React.FC<ChatViewProps> = ({
       return;
     }
 
+    const attachmentPayloads: ChatAttachment[] = sentAttachments.map((att) => ({
+      id: att.id,
+      name: att.name,
+      mimeType: att.mimeType,
+      sizeBytes: att.sizeBytes,
+      ...(att.dataBase64 ? { dataBase64: att.dataBase64 } : {}),
+      ...(att.textContent ? { textContent: att.textContent } : {}),
+      ...(att.storageUrl ? { storageUrl: att.storageUrl } : {}),
+    }));
+
+    const fallbackLabel =
+      sentAttachments.length > 0
+        ? sentAttachments.every((a) => a.mimeType.startsWith('image/'))
+          ? 'Sent a photo'
+          : `Attached ${sentAttachments.map((a) => a.name).join(', ')}`
+        : 'Sent a photo';
+
     const userMsg: ChatMessage = {
       id: uid('msg'),
       role: 'user',
-      variants: [text || 'Sent a photo'],
+      variants: [text || fallbackLabel],
       activeVariantIndex: 0,
       createdAt: Date.now(),
       ...(pendingImageUrl ? { imageUrl: pendingImageUrl } : {}),
+      ...(attachmentPayloads.length > 0 ? { attachments: attachmentPayloads } : {}),
       ...(replyTo ? { replyToId: replyTo.id } : {}),
     };
 
     const replyToSnapshot = replyTo;
     setDraft('');
     setPendingImageUrl(null);
+    setPendingAttachments([]);
     setReplyTo(null);
     onAppendMessage(target, userMsg);
+
+    // Upload raw attachment blobs to Supabase Storage in the background so synced rows retain durable URLs
+    if (sentAttachments.some((a) => a.uploadBlob)) {
+      const currentTarget = target;
+      void Promise.all(
+        sentAttachments.map(async (att) => {
+          if (!att.uploadBlob || att.storageUrl) return { id: att.id, storageUrl: att.storageUrl };
+          const uploadedUrl = await tryUploadChatAttachment(att.uploadBlob, att.name);
+          return { id: att.id, storageUrl: uploadedUrl || undefined };
+        })
+      ).then((results) => {
+        const byId = new Map(results.filter((r) => Boolean(r.storageUrl)).map((r) => [r.id, r.storageUrl!]));
+        if (byId.size === 0) return;
+        onUpdateMessage(currentTarget, userMsg.id, (m) => ({
+          ...m,
+          attachments: (m.attachments || []).map((a) =>
+            byId.has(a.id) ? { ...a, storageUrl: byId.get(a.id) } : a
+          ),
+        }));
+      });
+    }
 
     const urls = extractUrls(text);
     if (urls.length > 0) {
@@ -1364,13 +1433,20 @@ export const ChatView: React.FC<ChatViewProps> = ({
         targetKey: currentTargetKey,
         text,
         replyToId: replyToSnapshot?.id,
+        attachments: attachmentPayloads.length > 0 ? attachmentPayloads : undefined,
       });
       setQueuedCount(pendingTurnQueueRef.current.length);
       return;
     }
 
     const runningHistory = [...messages, userMsg];
-    await executeReplyPipeline(runningHistory, text, replyToSnapshot?.id);
+    await executeReplyPipeline(
+      runningHistory,
+      text,
+      replyToSnapshot?.id,
+      undefined,
+      attachmentPayloads.length > 0 ? attachmentPayloads : undefined
+    );
 
     if (activeSoul && !activeGroup && text) {
       fetchSoulReaction({
@@ -1684,25 +1760,66 @@ export const ChatView: React.FC<ChatViewProps> = ({
     }
   };
 
-  const handlePhotoAttach = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    e.target.value = '';
-    void tryUploadSoulAsset('chat', file, file.name).then((remoteUrl) => {
-      if (remoteUrl) {
-        setPendingImageUrl(remoteUrl);
-        setAttachOpen(false);
+  const addAttachmentFiles = async (rawFiles: File[]) => {
+    if (rawFiles.length === 0) return;
+    setErrorMsg(null);
+    setAttachOpen(false);
+    setIsProcessingAttachment(true);
+    try {
+      const remainingSlots = Math.max(0, MAX_CHAT_ATTACHMENTS_PER_MESSAGE - pendingAttachments.length);
+      if (remainingSlots <= 0) {
+        setErrorMsg(`Up to ${MAX_CHAT_ATTACHMENTS_PER_MESSAGE} attachments can be queued per message.`);
         return;
       }
-      const reader = new FileReader();
-      reader.onload = () => {
-        if (typeof reader.result === 'string') {
-          setPendingImageUrl(reader.result);
-          setAttachOpen(false);
+      const nextItems: PendingChatAttachment[] = [];
+      for (const file of rawFiles.slice(0, remainingSlots)) {
+        try {
+          const processed = await processSingleChatAttachment(file);
+          nextItems.push(processed);
+        } catch (err) {
+          setErrorMsg(err instanceof Error ? err.message : `Could not attach "${file.name}".`);
         }
-      };
-      reader.readAsDataURL(file);
-    });
+      }
+      if (nextItems.length > 0) {
+        setPendingAttachments((prev) => [...prev, ...nextItems].slice(0, MAX_CHAT_ATTACHMENTS_PER_MESSAGE));
+      }
+    } finally {
+      setIsProcessingAttachment(false);
+    }
+  };
+
+  const handlePhotoAttach = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (files.length === 0) return;
+    void addAttachmentFiles(files);
+  };
+
+  const handleComposerPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const files = items
+      .filter((item) => item.kind === 'file')
+      .map((item) => item.getAsFile())
+      .filter((f): f is File => Boolean(f));
+    if (files.length === 0) return;
+    const plainText = e.clipboardData?.getData('text/plain') || '';
+    if (!plainText) {
+      e.preventDefault();
+    }
+    void addAttachmentFiles(files);
+  };
+
+  const effectiveWebSearchEnabled = activeSoul
+    ? (activeSoul.webSearchEnabled ?? settings.webSearchEnabled)
+    : settings.webSearchEnabled;
+
+  const handleToggleWebSearch = () => {
+    const next = !effectiveWebSearchEnabled;
+    if (activeSoul) {
+      onUpdateSoulPatch(activeSoul.id, { webSearchEnabled: next });
+    } else {
+      onUpdateSettings({ webSearchEnabled: next });
+    }
   };
 
   const cycleDisplayPreset = () => {
@@ -1848,7 +1965,40 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const isFocused = settings.displayPreset === 'focused' && !activeGroup && Boolean(activeSoul);
 
   return (
-    <div className="relative flex flex-col h-full min-h-0 bg-[#F7F9FC] dark:bg-[#0E0E11] text-[#111318] dark:text-[#F2F2F5]">
+    <div
+      onDragOver={(e) => {
+        if (Array.from(e.dataTransfer?.types || []).includes('Files')) {
+          e.preventDefault();
+          if (!isDragOver) setIsDragOver(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          setIsDragOver(false);
+        }
+      }}
+      onDrop={(e) => {
+        if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+          e.preventDefault();
+          setIsDragOver(false);
+          void addAttachmentFiles(Array.from(e.dataTransfer.files));
+        } else {
+          setIsDragOver(false);
+        }
+      }}
+      className="relative flex flex-col h-full min-h-0 bg-[#F7F9FC] dark:bg-[#0E0E11] text-[#111318] dark:text-[#F2F2F5]"
+    >
+      {isDragOver && (
+        <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/65 backdrop-blur-xs pointer-events-none">
+          <div className="rounded-2xl border-2 border-dashed border-[#D94A56] bg-[#18181B]/95 px-6 py-5 text-center shadow-xl">
+            <Paperclip className="w-6 h-6 text-[#D94A56] mx-auto mb-2" />
+            <div className="text-sm font-semibold text-white">Drop files to attach</div>
+            <div className="text-xs text-[#A1A1AA] mt-0.5">
+              Screenshots, photos, PDFs (up to 8 MB), or code &amp; text documents
+            </div>
+          </div>
+        </div>
+      )}
       {/* Immersive Living Portrait Background Stage */}
       {isImmersive && activeSoul && (
         <div className="absolute inset-0 z-0 pointer-events-none opacity-85">
@@ -2435,11 +2585,81 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     {/* Inline Image Attachment */}
                     {msg.imageUrl && (
                       <div className="relative mb-2">
-                        <img
-                          src={msg.imageUrl}
-                          alt="Chat attachment"
-                          className="max-h-72 w-full rounded-xl object-cover"
-                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setLightboxImage({ src: msg.imageUrl!, alt: 'Chat attachment' })
+                          }
+                          aria-label="Enlarge attached photo"
+                          className="block w-full rounded-xl overflow-hidden focus:outline-none focus:ring-2 focus:ring-[#D94A56]"
+                        >
+                          <img
+                            src={msg.imageUrl}
+                            alt="Chat attachment"
+                            className="max-h-72 w-full rounded-xl object-cover hover:opacity-95 transition-opacity"
+                          />
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Multimodal File & Image Attachments */}
+                    {msg.attachments && msg.attachments.length > 0 && (
+                      <div className="mb-2 space-y-1.5">
+                        {msg.attachments.map((att) => {
+                          const isImg = att.mimeType.startsWith('image/');
+                          const imgSrc =
+                            att.storageUrl ||
+                            (isImg && att.dataBase64
+                              ? `data:${att.mimeType};base64,${att.dataBase64}`
+                              : '');
+                          if (isImg && imgSrc) {
+                            return (
+                              <button
+                                key={att.id}
+                                type="button"
+                                onClick={() => setLightboxImage({ src: imgSrc, alt: att.name })}
+                                aria-label={`Enlarge ${att.name}`}
+                                className="block w-full rounded-xl overflow-hidden focus:outline-none focus:ring-2 focus:ring-[#D94A56]"
+                              >
+                                <img
+                                  src={imgSrc}
+                                  alt={att.name}
+                                  className="max-h-72 w-full rounded-xl object-cover hover:opacity-95 transition-opacity"
+                                />
+                              </button>
+                            );
+                          }
+                          const chipBody = (
+                            <div
+                              className={`flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-xs ${
+                                isUser
+                                  ? 'border-white/25 bg-black/15 text-white'
+                                  : 'border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#0E0E11] text-[#111318] dark:text-[#F2F2F5]'
+                              }`}
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <FileText className="w-3.5 h-3.5 shrink-0 opacity-85" />
+                                <span className="truncate font-medium">{att.name}</span>
+                              </div>
+                              <span className="text-[10px] opacity-80 font-mono-tabular shrink-0">
+                                {formatAttachmentSize(att.sizeBytes)}
+                              </span>
+                            </div>
+                          );
+                          return att.storageUrl ? (
+                            <a
+                              key={att.id}
+                              href={att.storageUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="block hover:opacity-90 transition-opacity"
+                            >
+                              {chipBody}
+                            </a>
+                          ) : (
+                            <div key={att.id}>{chipBody}</div>
+                          );
+                        })}
                       </div>
                     )}
 
@@ -2617,12 +2837,13 @@ export const ChatView: React.FC<ChatViewProps> = ({
                         {msg.sources.map((src, sIdx) => (
                           <a
                             key={sIdx}
-                            href={src.uri}
+                            href={src.url || src.uri}
                             target="_blank"
                             rel="noreferrer"
-                            className="text-[10px] underline opacity-80 hover:opacity-100"
+                            className="inline-flex items-center gap-1 rounded-md border border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#0E0E11] px-2 py-0.5 text-[10px] text-[#3B4252] dark:text-[#D4D4DF] hover:border-[#D94A56] transition-colors max-w-full"
                           >
-                            {src.title}
+                            <Globe className="w-2.5 h-2.5 text-[#D94A56] shrink-0" />
+                            <span className="truncate max-w-[210px]">{src.title}</span>
                           </a>
                         ))}
                       </div>
@@ -3121,42 +3342,91 @@ export const ChatView: React.FC<ChatViewProps> = ({
           </div>
         )}
 
-        {/* Active mode indicators (only rendered when active) */}
-        {(oocMode || replyTo || pendingImageUrl) && (
-          <div className="max-w-2xl mx-auto flex items-center justify-between gap-2 rounded-xl border border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#0E0E11] px-3 py-1.5 text-xs">
-            <div className="flex items-center gap-2 min-w-0">
-              {oocMode && (
-                <span className="px-2 py-0.5 rounded bg-amber-600 text-white font-semibold shrink-0">
-                  OOC Direction
-                </span>
-              )}
-              {replyTo && (
-                <span className="truncate text-[#5F677A] dark:text-[#9898A6]">
-                  Replying to: {stripVoiceNoteTags(getActiveMessageText(replyTo))}
-                </span>
-              )}
-              {pendingImageUrl && (
-                <div className="flex items-center gap-2">
-                  <img
-                    src={pendingImageUrl}
-                    alt="Upload preview"
-                    className="h-8 w-8 rounded-lg object-cover"
-                  />
-                  <span>Photo ready (Vision)</span>
+        {/* Active mode indicators & attachment queue (only rendered when active) */}
+        {(oocMode || replyTo || pendingImageUrl || pendingAttachments.length > 0 || isProcessingAttachment) && (
+          <div className="max-w-2xl mx-auto space-y-1.5">
+            {(oocMode || replyTo || pendingImageUrl) && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#0E0E11] px-3 py-1.5 text-xs">
+                <div className="flex items-center gap-2 min-w-0">
+                  {oocMode && (
+                    <span className="px-2 py-0.5 rounded bg-amber-600 text-white font-semibold shrink-0">
+                      OOC Direction
+                    </span>
+                  )}
+                  {replyTo && (
+                    <span className="truncate text-[#5F677A] dark:text-[#9898A6]">
+                      Replying to: {stripVoiceNoteTags(getActiveMessageText(replyTo))}
+                    </span>
+                  )}
+                  {pendingImageUrl && (
+                    <div className="flex items-center gap-2">
+                      <img
+                        src={pendingImageUrl}
+                        alt="Upload preview"
+                        className="h-8 w-8 rounded-lg object-cover"
+                      />
+                      <span>Photo ready (Vision)</span>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                setOocMode(false);
-                setReplyTo(null);
-                setPendingImageUrl(null);
-              }}
-              aria-label="Clear mode or attachment"
-            >
-              <X className="w-4 h-4 text-[#5F677A] dark:text-[#9898A6]" />
-            </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOocMode(false);
+                    setReplyTo(null);
+                    setPendingImageUrl(null);
+                  }}
+                  aria-label="Clear mode or reply"
+                >
+                  <X className="w-4 h-4 text-[#5F677A] dark:text-[#9898A6]" />
+                </button>
+              </div>
+            )}
+
+            {(pendingAttachments.length > 0 || isProcessingAttachment) && (
+              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#0E0E11] px-2.5 py-2 text-xs">
+                {pendingAttachments.map((att) => (
+                  <div
+                    key={att.id}
+                    className="flex items-center gap-2 rounded-lg border border-[#E1E6F0] dark:border-[#272730] bg-white dark:bg-[#18181B] px-2 py-1 max-w-[230px]"
+                  >
+                    {att.previewDataUrl ? (
+                      <img
+                        src={att.previewDataUrl}
+                        alt={att.name}
+                        className="h-7 w-7 rounded object-cover shrink-0"
+                      />
+                    ) : (
+                      <FileText className="w-4 h-4 text-[#D94A56] shrink-0" />
+                    )}
+                    <div className="min-w-0">
+                      <div className="truncate font-medium text-[#111318] dark:text-[#F2F2F5]">
+                        {att.name}
+                      </div>
+                      <div className="text-[10px] text-[#5F677A] dark:text-[#9898A6] font-mono-tabular">
+                        {formatAttachmentSize(att.sizeBytes)}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPendingAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                      }
+                      aria-label={`Remove ${att.name}`}
+                      className="p-0.5 rounded hover:bg-black/5 dark:hover:bg-white/10 text-[#5F677A] dark:text-[#9898A6]"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+                {isProcessingAttachment && (
+                  <div className="flex items-center gap-1.5 text-[11px] text-[#5F677A] dark:text-[#9898A6] px-1">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#D94A56]" />
+                    <span>Preparing file…</span>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -3170,7 +3440,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 className="px-2.5 py-1.5 rounded-lg border border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#16161B] text-[#111318] dark:text-[#F2F2F5] hover:border-[#D94A56] flex items-center gap-1.5"
               >
                 <ImagePlus className="w-3.5 h-3.5 text-[#D94A56]" />
-                <span>Send Photo</span>
+                <span>Attach Image / File</span>
               </button>
 
               <button
@@ -3215,20 +3485,51 @@ export const ChatView: React.FC<ChatViewProps> = ({
         <input
           ref={photoInputRef}
           type="file"
-          accept="image/*"
+          multiple
+          accept={ACCEPTED_CHAT_ATTACHMENT_TYPES}
           onChange={handlePhotoAttach}
           className="hidden"
         />
 
         {/* Minimal WhatsApp/iMessage Composer Row */}
-        <div className="max-w-2xl mx-auto flex items-end gap-2">
+        <div className="max-w-2xl mx-auto flex items-end gap-1.5 sm:gap-2">
           <button
             type="button"
             onClick={() => setAttachOpen((o) => !o)}
             aria-label="Open media and quick actions"
-            className="min-h-[44px] min-w-[44px] shrink-0 rounded-2xl border border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#1C1C22] text-[#5F677A] dark:text-[#9898A6] flex items-center justify-center hover:text-[#D94A56]"
+            className="min-h-[44px] min-w-[40px] sm:min-w-[44px] shrink-0 rounded-2xl border border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#1C1C22] text-[#5F677A] dark:text-[#9898A6] flex items-center justify-center hover:text-[#D94A56]"
           >
             <Plus className={`w-5 h-5 transition-transform ${attachOpen ? 'rotate-45' : ''}`} />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => photoInputRef.current?.click()}
+            disabled={isProcessingAttachment}
+            aria-label="Attach screenshot, PDF, or file"
+            title="Attach screenshot, photo, PDF, or code/text file"
+            className="min-h-[44px] min-w-[40px] sm:min-w-[44px] shrink-0 rounded-2xl border border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#1C1C22] text-[#5F677A] dark:text-[#9898A6] flex items-center justify-center hover:text-[#D94A56] disabled:opacity-40"
+          >
+            <Paperclip className="w-4 h-4 sm:w-5 sm:h-5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={handleToggleWebSearch}
+            aria-label="Toggle live web search"
+            aria-pressed={effectiveWebSearchEnabled}
+            title={
+              effectiveWebSearchEnabled
+                ? 'Live Web Search is ON for this Soul'
+                : 'Enable Live Web Search for this Soul'
+            }
+            className={`min-h-[44px] min-w-[40px] sm:min-w-[44px] shrink-0 rounded-2xl flex items-center justify-center border transition-colors ${
+              effectiveWebSearchEnabled
+                ? 'bg-[#D94A56]/15 border-[#D94A56] text-[#D94A56]'
+                : 'border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#1C1C22] text-[#5F677A] dark:text-[#9898A6] hover:text-[#D94A56]'
+            }`}
+          >
+            <Globe className="w-4 h-4 sm:w-5 sm:h-5" />
           </button>
 
           <button
@@ -3236,7 +3537,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             onClick={() => void toggleVoiceRecording()}
             disabled={isTranscribing || isStreaming}
             aria-label={isRecording ? 'Stop recording voice note' : 'Record voice note'}
-            className={`min-h-[44px] min-w-[44px] shrink-0 rounded-2xl flex items-center justify-center border transition-colors ${
+            className={`min-h-[44px] min-w-[40px] sm:min-w-[44px] shrink-0 rounded-2xl flex items-center justify-center border transition-colors ${
               isRecording
                 ? 'bg-[#D94A56] text-white border-[#D94A56]'
                 : 'border-[#E1E6F0] dark:border-[#272730] bg-[#F4F6FB] dark:bg-[#1C1C22] text-[#5F677A] dark:text-[#9898A6] hover:text-[#D94A56]'
@@ -3253,6 +3554,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 e.target.style.height = 'auto';
                 e.target.style.height = `${Math.min(e.target.scrollHeight, 132)}px`;
               }}
+              onPaste={handleComposerPaste}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
@@ -3274,7 +3576,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             />
           </div>
 
-          {isStreaming && !draft.trim() && !pendingImageUrl ? (
+          {isStreaming && !draft.trim() && !pendingImageUrl && pendingAttachments.length === 0 ? (
             <button
               type="button"
               onClick={cancelActivePipeline}
@@ -3287,7 +3589,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             <button
               type="button"
               onClick={() => void handleSend()}
-              disabled={!draft.trim() && !pendingImageUrl}
+              disabled={(!draft.trim() && !pendingImageUrl && pendingAttachments.length === 0) || isProcessingAttachment}
               aria-label="Send message"
               className="min-h-[44px] min-w-[44px] shrink-0 rounded-2xl bg-[#D94A56] hover:bg-[#C33B47] text-white flex items-center justify-center disabled:opacity-40 shadow-sm"
             >
@@ -3296,6 +3598,32 @@ export const ChatView: React.FC<ChatViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Image Lightbox Modal */}
+      {lightboxImage && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightboxImage.alt}
+          onClick={() => setLightboxImage(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4"
+        >
+          <button
+            type="button"
+            onClick={() => setLightboxImage(null)}
+            aria-label="Close image preview"
+            className="absolute top-4 right-4 min-h-[40px] min-w-[40px] rounded-xl bg-[#18181B] border border-[#27272F] text-white flex items-center justify-center hover:border-[#D94A56]"
+          >
+            <X className="w-5 h-5" />
+          </button>
+          <img
+            src={lightboxImage.src}
+            alt={lightboxImage.alt}
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[88vh] max-w-[92vw] rounded-2xl object-contain shadow-2xl border border-[#27272F]"
+          />
+        </div>
+      )}
 
       {/* Confirm Clear Chat History */}
       <ConfirmModal
